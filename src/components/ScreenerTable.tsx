@@ -1,0 +1,185 @@
+'use client';
+
+import { useMemo, useState } from 'react';
+import type { ScanResult, Timeframe } from '@/types';
+import { TIMEFRAMES } from '@/lib/timeframes';
+import { filterResults, sortResults, type SortKey } from '@/lib/scanner/results';
+import { TrendBadge } from './TrendBadge';
+import { ChartLinks } from './ChartLinks';
+
+function formatPrice(value: number): string {
+  if (!Number.isFinite(value)) return '—';
+  if (value >= 1000) return value.toFixed(2);
+  if (value >= 1) return value.toFixed(4);
+  return value.toPrecision(4);
+}
+
+function formatVolume(value: number): string {
+  if (value >= 1e9) return `${(value / 1e9).toFixed(1)}B`;
+  if (value >= 1e6) return `${(value / 1e6).toFixed(1)}M`;
+  if (value >= 1e3) return `${(value / 1e3).toFixed(1)}K`;
+  return value.toFixed(0);
+}
+
+const controlClass =
+  'rounded border border-[var(--color-border-subtle)] bg-[var(--color-surface-raised)] px-2 py-1 text-sm';
+
+export function ScreenerTable({
+  results,
+  watchlist,
+  onToggleWatch,
+}: {
+  results: ScanResult[];
+  watchlist: string[];
+  onToggleWatch: (symbol: string) => void;
+}) {
+  const [timeframe, setTimeframe] = useState<Timeframe | ''>('');
+  const [direction, setDirection] = useState<'UP' | 'DOWN' | ''>('');
+  const [search, setSearch] = useState('');
+  const [sortKey, setSortKey] = useState<SortKey>('recency');
+
+  const rows = useMemo(() => {
+    const filtered = filterResults(results, {
+      timeframe: timeframe || undefined,
+      direction: direction || undefined,
+      search: search || undefined,
+    });
+    return sortResults(filtered, sortKey);
+  }, [results, timeframe, direction, search, sortKey]);
+
+  return (
+    // `min-w-0` stops the grid/flex track from growing to the table's min-content width,
+    // which would push the whole page into horizontal scroll on a narrow viewport.
+    <section className="flex min-w-0 flex-col gap-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          className={controlClass}
+          placeholder="Search symbol"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          aria-label="Search symbol"
+        />
+        <select
+          className={controlClass}
+          value={timeframe}
+          onChange={(e) => setTimeframe(e.target.value as Timeframe | '')}
+          aria-label="Filter by timeframe"
+        >
+          <option value="">All timeframes</option>
+          {TIMEFRAMES.map((tf) => (
+            <option key={tf} value={tf}>
+              {tf}
+            </option>
+          ))}
+        </select>
+        <select
+          className={controlClass}
+          value={direction}
+          onChange={(e) => setDirection(e.target.value as 'UP' | 'DOWN' | '')}
+          aria-label="Filter by direction"
+        >
+          <option value="">Both directions</option>
+          <option value="UP">Up only</option>
+          <option value="DOWN">Down only</option>
+        </select>
+        <select
+          className={controlClass}
+          value={sortKey}
+          onChange={(e) => setSortKey(e.target.value as SortKey)}
+          aria-label="Sort results"
+        >
+          <option value="recency">Freshest cross</option>
+          <option value="volume">24h volume</option>
+          <option value="change">24h change</option>
+        </select>
+        <span className="ml-auto text-sm text-[var(--color-text-muted)]">
+          {rows.length} of {results.length} forming
+        </span>
+      </div>
+
+      <div className="overflow-x-auto rounded border border-[var(--color-border-subtle)]">
+        <table className="w-full min-w-[52rem] border-collapse text-sm">
+          <thead className="bg-[var(--color-surface-raised)] text-left text-xs uppercase tracking-wide text-[var(--color-text-muted)]">
+            <tr>
+              <th className="px-3 py-2 font-medium">Watch</th>
+              <th className="px-3 py-2 font-medium">Symbol</th>
+              <th className="px-3 py-2 text-right font-medium">Price</th>
+              <th className="px-3 py-2 text-right font-medium">24h</th>
+              <th className="px-3 py-2 text-right font-medium">Volume</th>
+              <th className="px-3 py-2 font-medium">Forming on</th>
+              <th className="px-3 py-2 font-medium">Chart</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.length === 0 && (
+              <tr>
+                <td colSpan={7} className="px-3 py-8 text-center text-[var(--color-text-muted)]">
+                  No pairs are forming a trend under the current filters.
+                </td>
+              </tr>
+            )}
+            {rows.map((row) => {
+              const watched = watchlist.includes(row.symbol);
+              const primary = row.formingTimeframes[0] ?? '1h';
+
+              return (
+                <tr
+                  key={row.symbol}
+                  className="border-t border-[var(--color-border-subtle)] hover:bg-[var(--color-surface-hover)]"
+                >
+                  <td className="px-3 py-2">
+                    <button
+                      type="button"
+                      onClick={() => onToggleWatch(row.symbol)}
+                      aria-pressed={watched}
+                      aria-label={watched ? `Unwatch ${row.symbol}` : `Watch ${row.symbol}`}
+                      className={
+                        watched
+                          ? 'text-[var(--color-warn)]'
+                          : 'text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)]'
+                      }
+                    >
+                      {watched ? '★' : '☆'}
+                    </button>
+                  </td>
+                  <td className="px-3 py-2 font-medium">{row.symbol}</td>
+                  <td className="px-3 py-2 text-right tabular">{formatPrice(row.lastPrice)}</td>
+                  <td
+                    className={[
+                      'px-3 py-2 text-right tabular',
+                      row.priceChangePercent24h >= 0
+                        ? 'text-[var(--color-up)]'
+                        : 'text-[var(--color-down)]',
+                    ].join(' ')}
+                  >
+                    {row.priceChangePercent24h >= 0 ? '+' : ''}
+                    {row.priceChangePercent24h.toFixed(2)}%
+                  </td>
+                  <td className="px-3 py-2 text-right tabular text-[var(--color-text-muted)]">
+                    {formatVolume(row.quoteVolume24h)}
+                  </td>
+                  <td className="px-3 py-2">
+                    <span className="flex flex-wrap gap-1">
+                      {row.formingTimeframes.map((tf) => {
+                        const analysis = row.analyses[tf];
+                        return analysis ? <TrendBadge key={tf} analysis={analysis} /> : null;
+                      })}
+                    </span>
+                  </td>
+                  <td className="px-3 py-2">
+                    <ChartLinks
+                      symbol={row.symbol}
+                      baseAsset={row.baseAsset}
+                      quoteAsset={row.quoteAsset}
+                      timeframe={primary}
+                    />
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}

@@ -1,0 +1,347 @@
+'use client';
+
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import type {
+  Alert,
+  PersistedState,
+  ScanProgress,
+  ScanResult,
+  ScannerSettings,
+  Timeframe,
+} from '@/types';
+import { BinanceClient } from '@/lib/binance/client';
+import { KlineCache } from '@/lib/binance/klineCache';
+import { KlineStream, type ConnectionStatus } from '@/lib/binance/klineStream';
+import { ScanEngine } from '@/lib/scanner/scanEngine';
+import { AlertDeduper, evaluateAlerts } from '@/lib/alerts/alertEngine';
+import {
+  deliverAlert,
+  notificationPayload,
+  notificationPermission,
+  type NotificationPermissionState,
+} from '@/lib/alerts/delivery';
+import { permissionStore } from '@/lib/alerts/permissionStore';
+import { persistedStore } from '@/lib/storage/persistedStore';
+import { addSymbol, removeSymbol } from '@/lib/storage/watchlist';
+import type { RateLimitState } from '@/lib/binance/rateLimiter';
+
+const MAX_FEED_ENTRIES = 200;
+
+export interface ScannerBanner {
+  kind: 'info' | 'warn' | 'error';
+  message: string;
+}
+
+export interface UseScannerValue {
+  results: ScanResult[];
+  progress: ScanProgress;
+  universeSize: number;
+  rateLimit: RateLimitState | null;
+  connection: ConnectionStatus;
+  watchlist: string[];
+  settings: ScannerSettings;
+  alerts: Alert[];
+  banner: ScannerBanner | null;
+  notificationPermission: NotificationPermissionState;
+  errors: string[];
+
+  start: () => void;
+  pause: () => void;
+  resume: () => void;
+  toggleWatch: (symbol: string) => void;
+  updateSettings: (patch: Partial<ScannerSettings>) => void;
+  enableNotifications: () => Promise<void>;
+  clearAlerts: () => void;
+  dismissBanner: () => void;
+  importState: (state: PersistedState) => void;
+  exportState: () => PersistedState;
+}
+
+let alertCounter = 0;
+function nextAlertId(): string {
+  alertCounter += 1;
+  return `alert-${alertCounter}`;
+}
+
+export function useScanner(): UseScannerValue {
+  // The watchlist lives in localStorage, which is external state: reading it through
+  // useSyncExternalStore avoids a load-then-setState effect and gives a stable
+  // server snapshot for hydration.
+  const store = useSyncExternalStore(
+    persistedStore.subscribe,
+    persistedStore.getSnapshot,
+    persistedStore.getServerSnapshot,
+  );
+  const persisted: PersistedState = store.state;
+
+  const [results, setResults] = useState<ScanResult[]>([]);
+  const [progress, setProgress] = useState<ScanProgress>({
+    phase: 'idle',
+    processed: 0,
+    total: 0,
+    errored: 0,
+    lastCompletedAt: null,
+  });
+  const [universeSize, setUniverseSize] = useState(0);
+  const [rateLimit, setRateLimit] = useState<RateLimitState | null>(null);
+  const [connection, setConnection] = useState<ConnectionStatus>('idle');
+  const [alerts, setAlerts] = useState<Alert[]>([]);
+  const [localBanner, setLocalBanner] = useState<ScannerBanner | null>(null);
+  const [errors, setErrors] = useState<string[]>([]);
+
+  const permission: NotificationPermissionState = useSyncExternalStore(
+    permissionStore.subscribe,
+    permissionStore.getSnapshot,
+    permissionStore.getServerSnapshot,
+  );
+
+  // A storage problem reported by the store outranks a transient local message.
+  const banner: ScannerBanner | null = useMemo(
+    () => (store.problem ? { kind: 'warn', message: store.problem } : localBanner),
+    [store.problem, localBanner],
+  );
+
+  const engineRef = useRef<ScanEngine | null>(null);
+  const streamRef = useRef<KlineStream | null>(null);
+  const deduperRef = useRef<AlertDeduper>(new AlertDeduper());
+  const clientRef = useRef<BinanceClient | null>(null);
+
+  const pushAlert = useCallback((alert: Alert) => {
+    setAlerts((current) => [alert, ...current].slice(0, MAX_FEED_ENTRIES));
+  }, []);
+
+  const raiseAlerts = useCallback(
+    (
+      symbol: string,
+      timeframe: Timeframe,
+      previous: Parameters<typeof evaluateAlerts>[0]['previous'],
+      current: Parameters<typeof evaluateAlerts>[0]['current'],
+    ) => {
+      const { settings, symbols } = persistedStore.getSnapshot().state;
+      const watched = symbols.includes(symbol);
+
+      for (const candidate of evaluateAlerts({
+        symbol,
+        timeframe,
+        previous,
+        current,
+        isWatched: watched,
+        settings,
+      })) {
+        const decision = deduperRef.current.decide(candidate, settings);
+        if (!decision.deliver && decision.reason === 'duplicate') continue;
+
+        const alert: Alert = {
+          ...candidate,
+          id: nextAlertId(),
+          firedAt: Date.now(),
+          suppressed: !decision.deliver,
+          suppressedReason: decision.deliver ? undefined : decision.reason,
+        };
+
+        pushAlert(alert);
+        if (!decision.deliver) continue;
+
+        deliverAlert(
+          alert,
+          {
+            showInApp: () => {
+              /* The feed entry above is the in-app channel. */
+            },
+            postNotification: (a) => {
+              const { title, options } = notificationPayload(a);
+              new Notification(title, options);
+            },
+          },
+          settings.notificationsEnabled ? notificationPermission() : 'denied',
+        );
+      }
+    },
+    [pushAlert],
+  );
+
+  // Build the engine and stream once; they are long-lived and driven by refs.
+  useEffect(() => {
+    const client = new BinanceClient();
+    clientRef.current = client;
+    const cache = new KlineCache();
+
+    const engine = new ScanEngine({
+      client,
+      cache,
+      callbacks: {
+        onResult: () => setResults(engine.getResults()),
+        onProgress: setProgress,
+        onCycleComplete: (list) => setResults(list),
+        onUniverseChange: (universe) => setUniverseSize(universe.length),
+        onError: (message) => setErrors((current) => [message, ...current].slice(0, 50)),
+      },
+    });
+    engineRef.current = engine;
+
+    const stream = new KlineStream({
+      onCandleClose: ({ symbol, timeframe, candle }) => {
+        const { previous, current } = engine.applyClosedCandle(symbol, timeframe, candle);
+        if (current) raiseAlerts(symbol, timeframe, previous, current);
+        setResults(engine.getResults());
+      },
+      onStatusChange: setConnection,
+      onReconnected: () => {
+        // The REST sweep backfills whatever closed while the socket was down.
+        engine.resyncIfStale();
+      },
+    });
+    streamRef.current = stream;
+
+    const unsubscribe = client.queue.subscribe(setRateLimit);
+
+    return () => {
+      unsubscribe();
+      stream.close();
+      engine.stop();
+      engineRef.current = null;
+      streamRef.current = null;
+    };
+  }, [raiseAlerts]);
+
+  // Keep stream subscriptions aligned with the watchlist and enabled timeframes.
+  useEffect(() => {
+    streamRef.current?.setSubscriptions(persisted.symbols, persisted.settings.enabledTimeframes);
+  }, [persisted.symbols, persisted.settings.enabledTimeframes]);
+
+  useEffect(() => {
+    engineRef.current?.updateSettings(persisted.settings);
+  }, [persisted.settings]);
+
+  // A throttled background tab misses interval ticks; refocus forces a resync.
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') engineRef.current?.resyncIfStale();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onVisible);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onVisible);
+    };
+  }, []);
+
+  const start = useCallback(() => {
+    engineRef.current?.start(persistedStore.getSnapshot().state.settings);
+  }, []);
+
+  const pause = useCallback(() => engineRef.current?.pause(), []);
+  const resume = useCallback(() => engineRef.current?.resume(), []);
+
+  const updateSettings = useCallback((patch: Partial<ScannerSettings>) => {
+    persistedStore.update((current) => ({
+      ...current,
+      settings: { ...current.settings, ...patch },
+    }));
+  }, []);
+
+  const enableNotifications = useCallback(async () => {
+    const result = await permissionStore.request();
+    updateSettings({ notificationsEnabled: result === 'granted' });
+
+    if (result === 'denied') {
+      setLocalBanner({
+        kind: 'warn',
+        message:
+          'Notifications are blocked. Alerts will only be visible while this tab is open — there is no sound channel.',
+      });
+    }
+  }, [updateSettings]);
+
+  const toggleWatch = useCallback(
+    (symbol: string) => {
+      const normalized = symbol.trim().toUpperCase();
+      const current = persistedStore.getSnapshot().state;
+      const watched = current.symbols.includes(normalized);
+
+      const outcome = watched
+        ? removeSymbol(current.symbols, normalized)
+        : addSymbol(current.symbols, normalized);
+
+      if (!outcome.ok) {
+        setLocalBanner({ kind: 'warn', message: outcome.message });
+        return;
+      }
+
+      if (watched) deduperRef.current.forget(normalized);
+
+      // Ask for notification permission on the first watch, never on page load.
+      const isFirstWatch = !watched && current.symbols.length === 0;
+
+      persistedStore.update((state) => ({ ...state, symbols: outcome.symbols }));
+
+      if (isFirstWatch && notificationPermission() === 'default') {
+        void enableNotifications();
+      }
+    },
+    [enableNotifications],
+  );
+
+  const clearAlerts = useCallback(() => setAlerts([]), []);
+
+  const dismissBanner = useCallback(() => {
+    persistedStore.clearProblem();
+    setLocalBanner(null);
+  }, []);
+
+  const importState = useCallback((state: PersistedState) => {
+    persistedStore.update(() => state);
+    setLocalBanner({ kind: 'info', message: 'Watchlist imported.' });
+  }, []);
+
+  const exportState = useCallback(() => persistedStore.getSnapshot().state, []);
+
+  return useMemo(
+    () => ({
+      results,
+      progress,
+      universeSize,
+      rateLimit,
+      connection,
+      watchlist: persisted.symbols,
+      settings: persisted.settings,
+      alerts,
+      banner,
+      notificationPermission: permission,
+      errors,
+      start,
+      pause,
+      resume,
+      toggleWatch,
+      updateSettings,
+      enableNotifications,
+      clearAlerts,
+      dismissBanner,
+      importState,
+      exportState,
+    }),
+    [
+      results,
+      progress,
+      universeSize,
+      rateLimit,
+      connection,
+      persisted.symbols,
+      persisted.settings,
+      alerts,
+      banner,
+      permission,
+      errors,
+      start,
+      pause,
+      resume,
+      toggleWatch,
+      updateSettings,
+      enableNotifications,
+      clearAlerts,
+      dismissBanner,
+      importState,
+      exportState,
+    ],
+  );
+}
