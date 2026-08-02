@@ -143,6 +143,43 @@ describe('filterResults', () => {
   it('returns everything when no filter is set', () => {
     expect(filterResults(rows, {})).toHaveLength(3);
   });
+
+  it('isolates multi-timeframe confirmed symbols', () => {
+    const confirmed = buildScanResult(
+      info('ADAUSDT'),
+      { '1h': analysis('1h', 'FORMING_UP', 1), '4h': analysis('4h', 'ESTABLISHED_UP', 20) },
+      1,
+      mtf('UP', ['1h', '4h']),
+    );
+
+    expect(filterResults([...rows, confirmed], { mtfOnly: true }).map((r) => r.symbol)).toEqual([
+      'ADAUSDT',
+    ]);
+  });
+});
+
+describe('isAllInsufficientHistory', () => {
+  it('is true only when every timeframe lacked history', () => {
+    expect(
+      isAllInsufficientHistory({
+        '1h': analysis('1h', 'NEUTRAL', 0, { insufficient: true }),
+        '4h': analysis('4h', 'NEUTRAL', 0, { insufficient: true }),
+      }),
+    ).toBe(true);
+  });
+
+  it('is false when at least one timeframe was classified', () => {
+    expect(
+      isAllInsufficientHistory({
+        '1h': analysis('1h', 'NEUTRAL', 0, { insufficient: true }),
+        '4h': analysis('4h', 'NEUTRAL'),
+      }),
+    ).toBe(false);
+  });
+
+  it('is false for an empty analysis map', () => {
+    expect(isAllInsufficientHistory({})).toBe(false);
+  });
 });
 
 describe('sortResults', () => {
