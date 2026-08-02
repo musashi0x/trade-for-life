@@ -4,6 +4,7 @@ import { useRef, useState } from 'react';
 import type { PersistedState, ScannerSettings, Timeframe } from '@/types';
 import { TIMEFRAMES } from '@/lib/timeframes';
 import { parseImport, serializeExport } from '@/lib/storage/persistence';
+import { validateEmaPeriods } from '@/lib/indicators/trend';
 import type { NotificationPermissionState } from '@/lib/alerts/delivery';
 
 const inputClass =
@@ -15,6 +16,38 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
       <span className="text-[var(--color-text-muted)]">{label}</span>
       {children}
     </label>
+  );
+}
+
+function TimeframeToggles({
+  selected,
+  onToggle,
+}: {
+  selected: readonly Timeframe[];
+  onToggle: (tf: Timeframe) => void;
+}) {
+  return (
+    <div className="mt-1 flex flex-wrap gap-2">
+      {TIMEFRAMES.map((tf) => {
+        const on = selected.includes(tf);
+        return (
+          <button
+            key={tf}
+            type="button"
+            onClick={() => onToggle(tf)}
+            aria-pressed={on}
+            className={[
+              'rounded border px-2 py-1 text-xs',
+              on
+                ? 'border-[var(--color-accent)] text-[var(--color-accent)]'
+                : 'border-[var(--color-border-subtle)] text-[var(--color-text-muted)]',
+            ].join(' ')}
+          >
+            {tf}
+          </button>
+        );
+      })}
+    </div>
   );
 }
 
@@ -35,6 +68,9 @@ export function SettingsPanel({
 }) {
   const fileRef = useRef<HTMLInputElement>(null);
   const [importError, setImportError] = useState<string | null>(null);
+  // The raw text is held locally so a half-typed period list does not reach the scanner.
+  const [periodsText, setPeriodsText] = useState(settings.emaPeriods.join(', '));
+  const [periodsError, setPeriodsError] = useState<string | null>(null);
 
   const toggleTimeframe = (tf: Timeframe) => {
     const enabled = settings.enabledTimeframes.includes(tf);
@@ -43,6 +79,34 @@ export function SettingsPanel({
       : [...settings.enabledTimeframes, tf];
     // At least one timeframe must stay on, otherwise the scan has nothing to do.
     if (next.length > 0) onChange({ enabledTimeframes: next });
+  };
+
+  const toggleCrossTimeframe = (tf: Timeframe) => {
+    const on = settings.crossAlertTimeframes.includes(tf);
+    onChange({
+      crossAlertTimeframes: on
+        ? settings.crossAlertTimeframes.filter((t) => t !== tf)
+        : [...settings.crossAlertTimeframes, tf],
+    });
+  };
+
+  const commitPeriods = (text: string) => {
+    setPeriodsText(text);
+
+    const parsed = text
+      .split(',')
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0)
+      .map(Number);
+
+    if (parsed.some((n) => !Number.isFinite(n))) {
+      setPeriodsError('Enter EMA periods as comma-separated numbers.');
+      return;
+    }
+
+    const validation = validateEmaPeriods(parsed);
+    setPeriodsError(validation.ok ? null : (validation.message ?? 'Invalid EMA periods.'));
+    if (validation.ok) onChange({ emaPeriods: parsed });
   };
 
   const handleExport = () => {
@@ -69,27 +133,23 @@ export function SettingsPanel({
     <section className="flex flex-col gap-3 rounded border border-[var(--color-border-subtle)] p-3">
       <h2 className="font-medium">Settings</h2>
 
-      <Field label="EMA fast">
-        <input
-          type="number"
-          className={inputClass}
-          value={settings.emaFastPeriod}
-          min={2}
-          max={400}
-          onChange={(e) => onChange({ emaFastPeriod: Number(e.target.value) })}
-        />
-      </Field>
-
-      <Field label="EMA slow">
-        <input
-          type="number"
-          className={inputClass}
-          value={settings.emaSlowPeriod}
-          min={3}
-          max={400}
-          onChange={(e) => onChange({ emaSlowPeriod: Number(e.target.value) })}
-        />
-      </Field>
+      <div className="text-sm">
+        <label className="flex items-center justify-between gap-3">
+          <span className="text-[var(--color-text-muted)]">EMA ribbon</span>
+          <input
+            type="text"
+            inputMode="numeric"
+            className="w-40 rounded border border-[var(--color-border-subtle)] bg-[var(--color-surface)] px-2 py-1 text-sm"
+            value={periodsText}
+            onChange={(e) => commitPeriods(e.target.value)}
+          />
+        </label>
+        <p className="mt-1 text-xs text-[var(--color-text-muted)]">
+          Ascending, at least two. The first two are the trigger pair used for crossovers and
+          convergence; the whole ribbon must line up before a trend counts.
+        </p>
+        {periodsError && <p className="mt-1 text-xs text-[var(--color-down)]">{periodsError}</p>}
+      </div>
 
       <Field label="Formation window (candles)">
         <input
@@ -134,27 +194,50 @@ export function SettingsPanel({
 
       <div className="text-sm">
         <span className="text-[var(--color-text-muted)]">Timeframes</span>
-        <div className="mt-1 flex flex-wrap gap-2">
-          {TIMEFRAMES.map((tf) => {
-            const enabled = settings.enabledTimeframes.includes(tf);
-            return (
-              <button
-                key={tf}
-                type="button"
-                onClick={() => toggleTimeframe(tf)}
-                aria-pressed={enabled}
-                className={[
-                  'rounded border px-2 py-1 text-xs',
-                  enabled
-                    ? 'border-[var(--color-accent)] text-[var(--color-accent)]'
-                    : 'border-[var(--color-border-subtle)] text-[var(--color-text-muted)]',
-                ].join(' ')}
-              >
+        <TimeframeToggles selected={settings.enabledTimeframes} onToggle={toggleTimeframe} />
+      </div>
+
+      <Field label="Timeframes needed to confirm">
+        <input
+          type="number"
+          className={inputClass}
+          value={settings.minAlignedTimeframes}
+          min={1}
+          max={settings.enabledTimeframes.length}
+          onChange={(e) => onChange({ minAlignedTimeframes: Number(e.target.value) })}
+        />
+      </Field>
+
+      <div className="text-sm">
+        <label className="flex items-center justify-between gap-3">
+          <span className="text-[var(--color-text-muted)]">Anchor timeframe</span>
+          <select
+            className={inputClass}
+            value={settings.anchorTimeframe}
+            onChange={(e) => onChange({ anchorTimeframe: e.target.value as Timeframe })}
+          >
+            {TIMEFRAMES.map((tf) => (
+              <option key={tf} value={tf}>
                 {tf}
-              </button>
-            );
-          })}
-        </div>
+              </option>
+            ))}
+          </select>
+        </label>
+        <p className="mt-1 text-xs text-[var(--color-text-muted)]">
+          A confirmation must include at least one timeframe this long or longer. Without it, 5m and
+          15m — which line up on the same one-hour move — would count as two agreeing timeframes.
+        </p>
+      </div>
+
+      <div className="text-sm">
+        <span className="text-[var(--color-text-muted)]">Crossover alerts (watchlist)</span>
+        <TimeframeToggles
+          selected={settings.crossAlertTimeframes}
+          onToggle={toggleCrossTimeframe}
+        />
+        <p className="mt-1 text-xs text-[var(--color-text-muted)]">
+          Short timeframes close often enough to flood the feed, so 5m and 15m are off by default.
+        </p>
       </div>
 
       <label className="flex items-center gap-2 text-sm">

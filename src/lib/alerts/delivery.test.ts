@@ -4,9 +4,9 @@ import type { Alert } from '@/types';
 
 const alert: Alert = {
   id: 'a1',
-  type: 'TREND_FORMATION',
+  type: 'MTF_TREND',
   symbol: 'BTCUSDT',
-  timeframe: '1h',
+  timeframes: ['1h', '4h'],
   direction: 'UP',
   candleOpenTime: 1_000,
   emaDistance: 0.002,
@@ -98,15 +98,27 @@ describe('deliverAlert', () => {
 });
 
 describe('notificationPayload', () => {
-  it('titles the notification with the symbol and describes it in the body', () => {
+  it('titles the notification with the symbol and names every covered timeframe', () => {
     const { title, options } = notificationPayload(alert);
 
     expect(title).toBe('BTCUSDT');
-    expect(options.body).toBe('BTCUSDT forming up trend on 1h');
+    expect(options.body).toBe('BTCUSDT up trend confirmed on 1h + 4h');
   });
 
-  it('tags by symbol, timeframe and type so repeats collapse', () => {
-    expect(notificationPayload(alert).options.tag).toBe('BTCUSDT-1h-TREND_FORMATION');
+  it('tags a multi-timeframe alert on the shared scope so repeats collapse', () => {
+    expect(notificationPayload(alert).options.tag).toBe('BTCUSDT-*-MTF_TREND');
+  });
+
+  it('tags a single-timeframe alert on its own timeframe', () => {
+    const cross: Alert = {
+      ...alert,
+      type: 'EMA_CROSS',
+      timeframe: '4h',
+      timeframes: ['4h'],
+      withStructure: true,
+    };
+
+    expect(notificationPayload(cross).options.tag).toBe('BTCUSDT-4h-EMA_CROSS');
   });
 
   it('requests a silent notification, since this app has no audio channel', () => {

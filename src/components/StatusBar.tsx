@@ -81,6 +81,15 @@ export function StatusBar({
         </span>
       )}
 
+      {!scanning && progress.lastCompletedAt !== null && (
+        // Without these an empty table reads as a broken scan rather than as a quiet
+        // market, which is the common case once a trend needs the whole ribbon to line up.
+        <span className="text-[var(--color-text-muted)]">
+          {progress.excludedNotForming} not forming · {progress.excludedInsufficientHistory} short
+          history
+        </span>
+      )}
+
       {(progress.errored > 0 || errorCount > 0) && (
         <span className="text-[var(--color-down)]">
           {progress.errored} symbol{progress.errored === 1 ? '' : 's'} failed this cycle

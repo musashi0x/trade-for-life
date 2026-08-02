@@ -1,14 +1,33 @@
 import type { ScannerSettings } from '@/types';
 
-export const STORAGE_KEY = 'tfl.watchlist.v1';
-export const STORAGE_VERSION = 1;
+export const STORAGE_KEY = 'tfl.watchlist.v2';
+export const STORAGE_VERSION = 2;
+
+/** The key and version the v1 payload was written under, read only to migrate it. */
+export const STORAGE_KEY_V1 = 'tfl.watchlist.v1';
+export const STORAGE_VERSION_V1 = 1;
 
 export const DEFAULT_SETTINGS: ScannerSettings = {
-  emaFastPeriod: 34,
-  emaSlowPeriod: 89,
+  /**
+   * Five lines rather than a pair: a trend is the whole ribbon agreeing, not one
+   * crossover. Index 0 is the trigger line and index 1 the signal line.
+   */
+  emaPeriods: [7, 25, 50, 100, 200],
   formationWindow: 5,
   touchThreshold: 0.0015,
   enabledTimeframes: ['5m', '15m', '1h', '4h', '1d'],
+  minAlignedTimeframes: 2,
+  /**
+   * `5m` and `15m` align together on a single one-hour impulse, so a bare count of two
+   * would confirm one move seen twice. Requiring a frame at or above `1h` in the
+   * confirming set is what separates agreement from correlation.
+   */
+  anchorTimeframe: '1h',
+  /**
+   * Crossover alerts skip `5m` and `15m` by default: their close cadence, not the
+   * crossovers themselves, is what floods a 50-symbol watchlist.
+   */
+  crossAlertTimeframes: ['1h', '4h', '1d'],
   /**
    * Low enough to keep essentially the whole tradable market (~440 of ~480 USDT spot
    * pairs) while dropping dust. Measured steady-state cost at that size is ~276 weight
@@ -24,11 +43,28 @@ export const DEFAULT_SETTINGS: ScannerSettings = {
 
 export const WATCHLIST_MAX_SYMBOLS = 50;
 
-/** Candles requested per kline call. >2x the slow EMA period so the EMA has converged. */
-export const KLINE_LIMIT = 200;
+/**
+ * Candles requested per kline call. 2.5x the longest default EMA period so that line has
+ * converged well past its SMA seed. Binance charges the same weight for any limit in
+ * 101–500, so this is free relative to the previous 200.
+ */
+export const KLINE_LIMIT = 500;
 
 /** Below this many closed candles a symbol/timeframe is treated as insufficient history. */
-export const MIN_CANDLES_FOR_ANALYSIS = 100;
+export const MIN_CANDLES_FOR_ANALYSIS = 250;
+
+/**
+ * Candles required beyond the longest EMA period before a classification is trusted. A
+ * freshly seeded EMA still carries its SMA seed, and reading alignment off it would
+ * report a spurious formation on the first candle where the line becomes defined.
+ */
+export const EMA_SETTLING_MARGIN = 50;
+
+/** Closed candles a symbol/timeframe needs before it can be classified. */
+export function requiredCandles(periods: readonly number[]): number {
+  const longest = periods.length > 0 ? Math.max(...periods) : 0;
+  return Math.max(MIN_CANDLES_FOR_ANALYSIS, longest + EMA_SETTLING_MARGIN);
+}
 
 /** Binance spot REST weight budget per rolling minute, and the ceiling we hold ourselves to. */
 export const BINANCE_WEIGHT_LIMIT_PER_MINUTE = 1200;

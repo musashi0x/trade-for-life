@@ -25,8 +25,8 @@ export interface SymbolInfo {
 
 /**
  * Trend classification for one symbol on one timeframe.
- * `FORMING_*` means the EMA cross is recent enough to still count as a forming trend;
- * `ESTABLISHED_*` means the same EMA ordering but an older cross.
+ * `FORMING_*` means the EMA ribbon became aligned recently enough to still count as a
+ * forming trend; `ESTABLISHED_*` means the same alignment but held for longer.
  */
 export type TrendState =
   | 'FORMING_UP'
@@ -37,7 +37,11 @@ export type TrendState =
 
 export type TrendDirection = 'UP' | 'DOWN';
 
-/** Where the fast EMA crossed the slow EMA, if it did so within the available history. */
+/**
+ * Where the trigger EMA crossed the signal EMA — the two shortest configured periods — if
+ * it did so within the available history. Crossovers no longer drive classification; they
+ * feed the watchlist crossover alert.
+ */
 export interface CrossInfo {
   /** Index into the candle series at which the cross completed. */
   index: number;
@@ -48,22 +52,49 @@ export interface CrossInfo {
   crossCloseTime: number;
 }
 
+/**
+ * Ordering of the whole EMA ribbon on the newest closed candle, and how long that
+ * ordering has held. This is what defines a trend.
+ */
+export interface RibbonAlignment {
+  /** `UP` when every EMA exceeds the next-longer one, `DOWN` for the mirror, else `null`. */
+  direction: TrendDirection | null;
+  /** Closed candles for which `direction` has held continuously, minus one. */
+  candlesSinceAlignment: number;
+  /** Close time of the candle on which the current alignment began. */
+  alignedSinceCloseTime: number | null;
+  /** True when the alignment ran past the searchable window, so the count is a lower bound. */
+  saturated: boolean;
+}
+
 /** The result of classifying one symbol on one timeframe. */
 export interface TimeframeAnalysis {
   timeframe: Timeframe;
   state: TrendState;
-  /** Undefined when no cross exists anywhere in the available history. */
+  /** EMA values on the newest closed candle, index-aligned with the configured periods. */
+  emaValues: number[];
+  alignment: RibbonAlignment;
+  /** Undefined when no trigger-pair cross exists anywhere in the available history. */
   cross?: CrossInfo;
-  fastEma: number;
-  slowEma: number;
-  /** `abs(fastEma - slowEma) / slowEma` on the newest closed candle. */
+  /** True when the trigger pair crossed on the newest closed candle. */
+  crossedOnLastCandle: boolean;
+  /** `abs(trigger - signal) / signal` on the newest closed candle. */
   emaDistance: number;
-  /** True when the EMAs sit inside the configured touch band. */
+  /** True when the trigger and signal EMAs sit inside the configured touch band. */
   inTouchBand: boolean;
   lastClose: number;
   lastCandleOpenTime: number;
   /** True when the series was too short to classify; `state` is then `NEUTRAL`. */
   insufficientHistory: boolean;
+}
+
+/** A symbol's multi-timeframe agreement, or `null` when it has none. */
+export interface MtfConfirmation {
+  direction: TrendDirection;
+  /** The confirming timeframes, ordered shortest interval first. */
+  timeframes: Timeframe[];
+  /** Smallest `candlesSinceAlignment` among the confirming timeframes. */
+  freshestCandlesSinceAlignment: number;
 }
 
 /** One row of the screener: a symbol plus its per-timeframe analyses. */
@@ -76,25 +107,38 @@ export interface ScanResult {
   quoteVolume24h: number;
   /** Keyed by timeframe; only enabled timeframes are present. */
   analyses: Partial<Record<Timeframe, TimeframeAnalysis>>;
-  /** Timeframes currently in a `FORMING_*` state, freshest cross first. */
+  /** Timeframes currently in a `FORMING_*` state, freshest alignment first. */
   formingTimeframes: Timeframe[];
-  /** `candlesSinceCross` of the freshest forming timeframe; used for default ordering. */
-  freshestCandlesSinceCross: number | null;
+  /** `candlesSinceAlignment` of the freshest forming timeframe; the default sort key. */
+  freshestCandlesSinceAlignment: number | null;
+  /** Non-null only while the symbol satisfies multi-timeframe confirmation. */
+  mtf: MtfConfirmation | null;
   updatedAt: number;
 }
 
-export type AlertType = 'TREND_FORMATION' | 'EMA_TOUCH';
+export type AlertType = 'MTF_TREND' | 'EMA_CROSS' | 'EMA_TOUCH';
 
 export interface Alert {
   id: string;
   type: AlertType;
   symbol: string;
-  timeframe: Timeframe;
+  /** Set for single-timeframe alerts only; `MTF_TREND` leaves it undefined. */
+  timeframe?: Timeframe;
+  /** Every timeframe this alert covers. Always populated, shortest interval first. */
+  timeframes: Timeframe[];
   direction: TrendDirection;
-  /** Open time of the candle that triggered this alert; part of the dedup key. */
+  /**
+   * Open time of the candle that triggered this alert; part of the dedup key. For an
+   * alert covering several timeframes this is the latest such open time.
+   */
   candleOpenTime: number;
   emaDistance: number;
   price: number;
+  /**
+   * `EMA_CROSS` only: whether the crossover agrees with the ordering of the two longest
+   * ribbon EMAs. Affects presentation and filtering, never delivery.
+   */
+  withStructure?: boolean;
   firedAt: number;
   /** True when the alert was recorded but not delivered (cooldown or mute). */
   suppressed: boolean;
@@ -103,15 +147,24 @@ export interface Alert {
 
 /** Everything the user can tune. Persisted alongside the watchlist. */
 export interface ScannerSettings {
-  emaFastPeriod: number;
-  emaSlowPeriod: number;
-  /** A cross this many closed candles ago or newer still counts as `FORMING_*`. */
+  /** Ordered, strictly ascending EMA periods. Index 0 is the trigger line, index 1 the signal. */
+  emaPeriods: number[];
+  /** An alignment this many closed candles old or newer still counts as `FORMING_*`. */
   formationWindow: number;
-  /** Relative EMA distance at or below which the EMAs count as touching. */
+  /** Relative trigger-to-signal EMA distance at or below which they count as touching. */
   touchThreshold: number;
   enabledTimeframes: Timeframe[];
+  /** Aligned timeframes required before a symbol counts as multi-timeframe confirmed. */
+  minAlignedTimeframes: number;
+  /**
+   * The confirming set must include at least one timeframe at or above this one, which is
+   * what stops two correlated intraday frames from counting as agreement.
+   */
+  anchorTimeframe: Timeframe;
+  /** Timeframes on which watchlist crossover alerts may fire. */
+  crossAlertTimeframes: Timeframe[];
   minQuoteVolume24h: number;
-  /** When true, trend-formation alerts fire only for watchlist symbols. */
+  /** When true, multi-timeframe trend alerts fire only for watchlist symbols. */
   alertsWatchlistOnly: boolean;
   alertCooldownMs: number;
   muted: boolean;
@@ -132,5 +185,9 @@ export interface ScanProgress {
   processed: number;
   total: number;
   errored: number;
+  /** Scanned but left out of the results because no enabled timeframe was forming. */
+  excludedNotForming: number;
+  /** Scanned but left out because every enabled timeframe lacked enough history. */
+  excludedInsufficientHistory: number;
   lastCompletedAt: number | null;
 }

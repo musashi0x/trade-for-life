@@ -60,7 +60,69 @@ export function upThenDown(upLength: number, downLength: number, start = 100): n
   return closes;
 }
 
-/** A steadily rising series: the fast EMA sits above the slow one for the whole window. */
+/** A steadily rising series: the whole EMA ribbon stays in strict up order throughout. */
 export function monotonicUp(length: number, start = 100, step = 1): number[] {
   return Array.from({ length }, (_, i) => start + i * step);
+}
+
+/** The mirror of `monotonicUp`: the ribbon stays in strict down order throughout. */
+export function monotonicDown(length: number, start = 2_000, step = 1): number[] {
+  return Array.from({ length }, (_, i) => start - i * step);
+}
+
+/**
+ * A long decline followed by a rally steep enough to flip every ribbon line, so the
+ * alignment direction changes a known, small number of candles before the end.
+ *
+ * The rally has to out-run the 200-period EMA, which is why its step is an order of
+ * magnitude larger than the decline's.
+ */
+export function ribbonFlipUp(downLength = 260, upLength = 28, start = 2_000): number[] {
+  const closes: number[] = [];
+  let price = start;
+  for (let i = 0; i < downLength; i++) {
+    price -= 2;
+    closes.push(price);
+  }
+  for (let i = 0; i < upLength; i++) {
+    price += 40;
+    closes.push(price);
+  }
+  return closes;
+}
+
+/** The mirror of `ribbonFlipUp`: a long rise then a rout that flips the whole ribbon down. */
+export function ribbonFlipDown(upLength = 260, downLength = 28, start = 1_000): number[] {
+  const closes: number[] = [];
+  let price = start;
+  for (let i = 0; i < upLength; i++) {
+    price += 2;
+    closes.push(price);
+  }
+  for (let i = 0; i < downLength; i++) {
+    price -= 40;
+    closes.push(price);
+  }
+  return closes;
+}
+
+/**
+ * A long decline with a small late bounce: the trigger pair crosses up while the longer
+ * EMAs stay in their descending order.
+ *
+ * This is the shape the whole change exists for — a fresh 7/25 cross that is not a trend,
+ * and which the ribbon rule must classify `NEUTRAL`.
+ */
+export function tangledAfterCross(downLength = 280, bounceLength = 14, start = 2_000): number[] {
+  const closes: number[] = [];
+  let price = start;
+  for (let i = 0; i < downLength; i++) {
+    price -= 2;
+    closes.push(price);
+  }
+  for (let i = 0; i < bounceLength; i++) {
+    price += 3;
+    closes.push(price);
+  }
+  return closes;
 }

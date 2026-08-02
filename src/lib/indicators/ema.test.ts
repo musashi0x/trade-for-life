@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { ema, emaDistance } from './ema';
+import { alignmentDirectionAt, ema, emaDistance, emaRibbon } from './ema';
+import { monotonicDown, monotonicUp } from './fixtures';
 
 const TOLERANCE = 1e-8;
 
@@ -63,6 +64,76 @@ describe('ema', () => {
     const snapshot = [...input];
     ema(input, 3);
     expect(input).toEqual(snapshot);
+  });
+});
+
+describe('emaRibbon', () => {
+  const periods = [7, 25, 50, 100, 200];
+
+  it('returns one index-aligned series per period', () => {
+    const closes = monotonicUp(300);
+    const { series, insufficientData } = emaRibbon(closes, periods);
+
+    expect(insufficientData).toBe(false);
+    expect(series).toHaveLength(periods.length);
+    for (const line of series) expect(line).toHaveLength(closes.length);
+  });
+
+  it('leaves each line undefined until its own period is reached', () => {
+    const { series } = emaRibbon(monotonicUp(300), periods);
+
+    periods.forEach((period, i) => {
+      expect(series[i]![period - 2]).toBeUndefined();
+      expect(series[i]![period - 1]).toBeDefined();
+    });
+  });
+
+  it('is all-or-nothing when the longest period does not fit', () => {
+    // A partial ribbon has no ordering to read, so a caller must never receive one.
+    const result = emaRibbon(monotonicUp(150), periods);
+
+    expect(result.insufficientData).toBe(true);
+    expect(result.series).toEqual([]);
+  });
+
+  it('is pure: identical input yields identical output', () => {
+    const closes = monotonicUp(300);
+    expect(emaRibbon(closes, periods)).toEqual(emaRibbon(closes, periods));
+  });
+});
+
+describe('alignmentDirectionAt', () => {
+  const periods = [7, 25, 50, 100, 200];
+
+  it('reads a strictly descending-by-period ribbon as UP', () => {
+    const { series } = emaRibbon(monotonicUp(300), periods);
+    expect(alignmentDirectionAt(series, 299)).toBe('UP');
+  });
+
+  it('reads the mirror ordering as DOWN', () => {
+    const { series } = emaRibbon(monotonicDown(300), periods);
+    expect(alignmentDirectionAt(series, 299)).toBe('DOWN');
+  });
+
+  it('reports no direction when any line is undefined at that index', () => {
+    const { series } = emaRibbon(monotonicUp(300), periods);
+    expect(alignmentDirectionAt(series, 150)).toBeNull();
+  });
+
+  it('reports no direction for a tangled ribbon', () => {
+    // 7 above 25, but 50 below 100: ordered in part, aligned nowhere.
+    const series = [[10], [9], [7], [8], [6]];
+    expect(alignmentDirectionAt(series, 0)).toBeNull();
+  });
+
+  it('treats equal adjacent values as unaligned', () => {
+    // Two lines exactly on top of each other is the ambiguous case a trend claim must not
+    // be built on, so strict inequality is required in both directions.
+    expect(alignmentDirectionAt([[5], [5], [4]], 0)).toBeNull();
+  });
+
+  it('needs at least two lines', () => {
+    expect(alignmentDirectionAt([[5]], 0)).toBeNull();
   });
 });
 

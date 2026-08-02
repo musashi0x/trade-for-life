@@ -21,7 +21,9 @@ export function ScannerApp() {
       <header className="flex flex-wrap items-baseline gap-3">
         <h1 className="text-xl font-semibold">EMA Trend Scanner</h1>
         <p className="text-sm text-[var(--color-text-muted)]">
-          Binance USDT spot · EMA {scanner.settings.emaFastPeriod}/{scanner.settings.emaSlowPeriod}
+          Binance USDT spot · EMA {scanner.settings.emaPeriods.join('/')} · confirms on{' '}
+          {scanner.settings.minAlignedTimeframes}+ timeframes including{' '}
+          {scanner.settings.anchorTimeframe}
         </p>
       </header>
 

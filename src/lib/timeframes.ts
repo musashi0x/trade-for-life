@@ -15,6 +15,12 @@ const HOUR = 60 * MINUTE;
 
 export const TIMEFRAMES: Timeframe[] = ['5m', '15m', '1h', '4h', '1d'];
 
+/**
+ * The supported timeframes ordered shortest-first. The single source of truth for "is
+ * this timeframe at or above that one", which the multi-timeframe anchor rule depends on.
+ */
+export const TIMEFRAME_ORDER: readonly Timeframe[] = TIMEFRAMES;
+
 export const TIMEFRAME_META: Record<Timeframe, TimeframeMeta> = {
   '5m': { interval: '5m', durationMs: 5 * MINUTE, tradingViewInterval: '5', label: '5m' },
   '15m': { interval: '15m', durationMs: 15 * MINUTE, tradingViewInterval: '15', label: '15m' },
@@ -50,4 +56,19 @@ export function timeframeDurationMs(value: string): number {
 /** Sorts timeframes longest-first, which is the order the sweep prioritizes. */
 export function byDurationDesc(a: Timeframe, b: Timeframe): number {
   return TIMEFRAME_META[b].durationMs - TIMEFRAME_META[a].durationMs;
+}
+
+/**
+ * Orders timeframes shortest-first. Negative when `a` is shorter than `b`, so
+ * `compareTimeframes(tf, anchor) >= 0` reads as "tf is at or above the anchor".
+ */
+export function compareTimeframes(a: Timeframe, b: Timeframe): number {
+  return TIMEFRAME_META[a].durationMs - TIMEFRAME_META[b].durationMs;
+}
+
+/** The longest of the given timeframes, or `undefined` when none were given. */
+export function longestTimeframe(values: readonly Timeframe[]): Timeframe | undefined {
+  return values.length === 0
+    ? undefined
+    : [...values].sort(compareTimeframes)[values.length - 1];
 }
