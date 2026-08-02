@@ -35,6 +35,7 @@ export function ScreenerTable({
 }) {
   const [timeframe, setTimeframe] = useState<Timeframe | ''>('');
   const [direction, setDirection] = useState<'UP' | 'DOWN' | ''>('');
+  const [mtfOnly, setMtfOnly] = useState(false);
   const [search, setSearch] = useState('');
   const [sortKey, setSortKey] = useState<SortKey>('recency');
 
@@ -42,10 +43,11 @@ export function ScreenerTable({
     const filtered = filterResults(results, {
       timeframe: timeframe || undefined,
       direction: direction || undefined,
+      mtfOnly: mtfOnly || undefined,
       search: search || undefined,
     });
     return sortResults(filtered, sortKey);
-  }, [results, timeframe, direction, search, sortKey]);
+  }, [results, timeframe, direction, mtfOnly, search, sortKey]);
 
   return (
     // `min-w-0` stops the grid/flex track from growing to the table's min-content width,
@@ -88,10 +90,18 @@ export function ScreenerTable({
           onChange={(e) => setSortKey(e.target.value as SortKey)}
           aria-label="Sort results"
         >
-          <option value="recency">Freshest cross</option>
+          <option value="recency">Freshest alignment</option>
           <option value="volume">24h volume</option>
           <option value="change">24h change</option>
         </select>
+        <label className="flex items-center gap-2 text-sm text-[var(--color-text-muted)]">
+          <input
+            type="checkbox"
+            checked={mtfOnly}
+            onChange={(e) => setMtfOnly(e.target.checked)}
+          />
+          Multi-timeframe only
+        </label>
         <span className="ml-auto text-sm text-[var(--color-text-muted)]">
           {rows.length} of {results.length} forming
         </span>
@@ -107,13 +117,14 @@ export function ScreenerTable({
               <th className="px-3 py-2 text-right font-medium">24h</th>
               <th className="px-3 py-2 text-right font-medium">Volume</th>
               <th className="px-3 py-2 font-medium">Forming on</th>
+              <th className="px-3 py-2 font-medium">Multi-TF</th>
               <th className="px-3 py-2 font-medium">Chart</th>
             </tr>
           </thead>
           <tbody>
             {rows.length === 0 && (
               <tr>
-                <td colSpan={7} className="px-3 py-8 text-center text-[var(--color-text-muted)]">
+                <td colSpan={8} className="px-3 py-8 text-center text-[var(--color-text-muted)]">
                   No pairs are forming a trend under the current filters.
                 </td>
               </tr>
@@ -165,6 +176,31 @@ export function ScreenerTable({
                         return analysis ? <TrendBadge key={tf} analysis={analysis} /> : null;
                       })}
                     </span>
+                  </td>
+                  <td className="px-3 py-2">
+                    {row.mtf ? (
+                      <span
+                        className={[
+                          'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-xs font-medium',
+                          row.mtf.direction === 'UP'
+                            ? 'border-[var(--color-up)] text-[var(--color-up)]'
+                            : 'border-[var(--color-down)] text-[var(--color-down)]',
+                        ].join(' ')}
+                        title={`Confirmed ${row.mtf.direction === 'UP' ? 'up' : 'down'} on ${row.mtf.timeframes.join(', ')} — this row alerted`}
+                      >
+                        <span aria-hidden="true">{row.mtf.direction === 'UP' ? '▲' : '▼'}</span>
+                        {row.mtf.timeframes.join('+')}
+                      </span>
+                    ) : (
+                      // Listed but unconfirmed: the row is informational only, and saying
+                      // so is what stops "why didn't this notify me?".
+                      <span
+                        className="text-xs text-[var(--color-text-muted)]"
+                        title="Forming on one timeframe only — no alert was raised"
+                      >
+                        no alert
+                      </span>
+                    )}
                   </td>
                   <td className="px-3 py-2">
                     <ChartLinks

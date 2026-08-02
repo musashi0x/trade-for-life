@@ -1,4 +1,5 @@
 import type {
+  MtfConfirmation,
   ScanProgress,
   ScanResult,
   ScannerSettings,
@@ -9,6 +10,7 @@ import type {
 import { BinanceClient } from '@/lib/binance/client';
 import { KlineCache } from '@/lib/binance/klineCache';
 import { classifyTrend, type TrendConfig } from '@/lib/indicators/trend';
+import { evaluateMtf } from '@/lib/indicators/mtf';
 import { byDurationDesc } from '@/lib/timeframes';
 import {
   MAX_CONCURRENT_REQUESTS,
@@ -16,11 +18,32 @@ import {
   SCAN_INTERVAL_MS,
   UNIVERSE_REFRESH_MS,
 } from '@/lib/constants';
-import { buildScanResult, hasFormingTimeframe } from './results';
+import { buildScanResult, hasFormingTimeframe, isAllInsufficientHistory } from './results';
+
+/**
+ * Everything the alert engine needs to diff one symbol between two evaluations.
+ *
+ * Alerts are symbol-scoped rather than timeframe-scoped now that confirmation spans
+ * timeframes, so the whole analysis map travels together.
+ */
+export interface SymbolUpdate {
+  symbol: string;
+  previous: Partial<Record<Timeframe, TimeframeAnalysis>>;
+  current: Partial<Record<Timeframe, TimeframeAnalysis>>;
+  previousMtf: MtfConfirmation | null;
+  currentMtf: MtfConfirmation | null;
+  result?: ScanResult;
+}
 
 export interface ScanEngineCallbacks {
   /** Fired as each symbol resolves, so rows stream into the table during a sweep. */
   onResult: (result: ScanResult) => void;
+  /**
+   * Fired for every symbol whose analyses were recomputed, on both the sweep and the
+   * candle-close path. The sweep must fire it too: the stream only carries watchlist
+   * symbols, so main-screen multi-timeframe alerts would otherwise never be raised.
+   */
+  onSymbolUpdate?: (update: SymbolUpdate) => void;
   onProgress: (progress: ScanProgress) => void;
   /** Fired at the end of a cycle with the complete, filtered result list. */
   onCycleComplete: (results: ScanResult[]) => void;
@@ -35,14 +58,25 @@ export interface ScanEngineOptions {
   now?: () => number;
 }
 
-function trendConfig(settings: ScannerSettings): TrendConfig {
+function trendConfig(settings: ScannerSettings, alignmentLookback?: number): TrendConfig {
   return {
-    fastPeriod: settings.emaFastPeriod,
-    slowPeriod: settings.emaSlowPeriod,
+    emaPeriods: settings.emaPeriods,
     formationWindow: settings.formationWindow,
     touchThreshold: settings.touchThreshold,
+    alignmentLookback,
   };
 }
+
+/**
+ * How far back a cycle may walk when measuring alignment age.
+ *
+ * The classifier only needs `formationWindow + 1` candles to tell a forming trend from an
+ * established one; everything beyond that is precision on a number the UI shows but does
+ * not act on. When a cycle runs long, that precision is the first thing to drop — the
+ * result is a `saturated` count rather than a wrong state.
+ */
+export const BUDGET_ALIGNMENT_LOOKBACK = (settings: ScannerSettings): number =>
+  settings.formationWindow + 1;
 
 /**
  * Drives the whole-market sweep.
@@ -63,6 +97,13 @@ export class ScanEngine {
   private universeFetchedAt = 0;
   private settings: ScannerSettings | null = null;
   private results = new Map<string, ScanResult>();
+  /**
+   * Every symbol's last analyses and confirmation, including symbols absent from
+   * `results`. A symbol that drops out of the screener still needs its previous state
+   * kept, or re-entering would read as a first sighting and re-alert.
+   */
+  private analysesBySymbol = new Map<string, Partial<Record<Timeframe, TimeframeAnalysis>>>();
+  private mtfBySymbol = new Map<string, MtfConfirmation | null>();
 
   private cycleRunning = false;
   private paused = false;
@@ -72,6 +113,8 @@ export class ScanEngine {
     processed: 0,
     total: 0,
     errored: 0,
+    excludedNotForming: 0,
+    excludedInsufficientHistory: 0,
     lastCompletedAt: null,
   };
 
@@ -95,7 +138,11 @@ export class ScanEngine {
   }
 
   getAnalysis(symbol: string, timeframe: Timeframe): TimeframeAnalysis | undefined {
-    return this.results.get(symbol)?.analyses[timeframe];
+    return this.analysesBySymbol.get(symbol)?.[timeframe];
+  }
+
+  getMtf(symbol: string): MtfConfirmation | null {
+    return this.mtfBySymbol.get(symbol) ?? null;
   }
 
   isRunning(): boolean {
@@ -128,12 +175,17 @@ export class ScanEngine {
     // data itself, so the cache stays valid and only the results are dropped.
     const periodsChanged =
       previous !== null &&
-      (previous.emaFastPeriod !== settings.emaFastPeriod ||
-        previous.emaSlowPeriod !== settings.emaSlowPeriod ||
+      (previous.emaPeriods.join() !== settings.emaPeriods.join() ||
         previous.formationWindow !== settings.formationWindow ||
-        previous.touchThreshold !== settings.touchThreshold);
+        previous.touchThreshold !== settings.touchThreshold ||
+        previous.minAlignedTimeframes !== settings.minAlignedTimeframes ||
+        previous.anchorTimeframe !== settings.anchorTimeframe);
 
-    if (periodsChanged) this.results.clear();
+    if (periodsChanged) {
+      this.results.clear();
+      this.analysesBySymbol.clear();
+      this.mtfBySymbol.clear();
+    }
   }
 
   pause(): void {
@@ -181,6 +233,11 @@ export class ScanEngine {
     for (const symbol of [...this.results.keys()]) {
       if (!live.has(symbol)) this.results.delete(symbol);
     }
+    for (const symbol of [...this.analysesBySymbol.keys()]) {
+      if (live.has(symbol)) continue;
+      this.analysesBySymbol.delete(symbol);
+      this.mtfBySymbol.delete(symbol);
+    }
 
     this.callbacks.onUniverseChange?.(universe);
     return universe;
@@ -191,8 +248,15 @@ export class ScanEngine {
     if (this.cycleRunning || this.paused || !this.settings) return;
 
     const settings = this.settings;
+    const cycleStartedAt = this.now();
     this.cycleRunning = true;
-    this.setProgress({ phase: 'scanning', processed: 0, errored: 0 });
+    this.setProgress({
+      phase: 'scanning',
+      processed: 0,
+      errored: 0,
+      excludedNotForming: 0,
+      excludedInsufficientHistory: 0,
+    });
 
     try {
       const universe = await this.ensureUniverse(settings);
@@ -204,18 +268,27 @@ export class ScanEngine {
 
       let processed = 0;
       let errored = 0;
+      let excludedNotForming = 0;
+      let excludedInsufficientHistory = 0;
       let cursor = 0;
 
       const scanOne = async (info: SymbolInfo): Promise<void> => {
         try {
-          const analyses = await this.analyzeSymbol(info.symbol, timeframes, settings);
-          const result = buildScanResult(info, analyses, this.now());
+          // A cycle that has already overrun its interval stops paying for exact
+          // alignment ages; the states it reports stay correct either way.
+          const overBudget = this.now() - cycleStartedAt > SCAN_INTERVAL_MS;
+          const analyses = await this.analyzeSymbol(
+            info.symbol,
+            timeframes,
+            settings,
+            overBudget ? BUDGET_ALIGNMENT_LOOKBACK(settings) : undefined,
+          );
 
-          if (hasFormingTimeframe(result)) {
-            this.results.set(info.symbol, result);
-            this.callbacks.onResult(result);
-          } else {
-            this.results.delete(info.symbol);
+          const update = this.commit(info, analyses, settings);
+
+          if (!update.result) {
+            if (isAllInsufficientHistory(analyses)) excludedInsufficientHistory += 1;
+            else excludedNotForming += 1;
           }
         } catch (error) {
           // One bad symbol must not abort the sweep; it is counted and skipped.
@@ -226,7 +299,7 @@ export class ScanEngine {
         }
 
         processed += 1;
-        this.setProgress({ processed, errored });
+        this.setProgress({ processed, errored, excludedNotForming, excludedInsufficientHistory });
       };
 
       // Symbols are scanned by a pool of workers rather than one at a time. Awaiting each
@@ -255,9 +328,10 @@ export class ScanEngine {
     symbol: string,
     timeframes: readonly Timeframe[],
     settings: ScannerSettings,
+    alignmentLookback?: number,
   ): Promise<Partial<Record<Timeframe, TimeframeAnalysis>>> {
     const analyses: Partial<Record<Timeframe, TimeframeAnalysis>> = {};
-    const config = trendConfig(settings);
+    const config = trendConfig(settings, alignmentLookback);
 
     for (const timeframe of timeframes) {
       let candles = this.cache.get(symbol, timeframe);
@@ -274,38 +348,71 @@ export class ScanEngine {
   }
 
   /**
-   * Recomputes a single symbol/timeframe after a candle closed on the stream.
-   * Returns the previous and current analysis so the alert engine can diff them.
+   * Stores one symbol's freshly computed analyses, re-evaluates its confirmation, and
+   * publishes both the row and the diff.
+   *
+   * Both entry points funnel through here so a candle close and a sweep produce exactly
+   * the same transitions — otherwise a confirmation completed by the stream and one
+   * completed by the sweep would alert differently.
+   */
+  private commit(
+    info: SymbolInfo,
+    analyses: Partial<Record<Timeframe, TimeframeAnalysis>>,
+    settings: ScannerSettings,
+  ): SymbolUpdate {
+    const previous = this.analysesBySymbol.get(info.symbol) ?? {};
+    const previousMtf = this.mtfBySymbol.get(info.symbol) ?? null;
+    const currentMtf = evaluateMtf(analyses, settings);
+
+    this.analysesBySymbol.set(info.symbol, analyses);
+    this.mtfBySymbol.set(info.symbol, currentMtf);
+
+    const result = buildScanResult(info, analyses, this.now(), currentMtf);
+    const listed = hasFormingTimeframe(result);
+
+    if (listed) {
+      this.results.set(info.symbol, result);
+      this.callbacks.onResult(result);
+    } else {
+      this.results.delete(info.symbol);
+    }
+
+    const update: SymbolUpdate = {
+      symbol: info.symbol,
+      previous,
+      current: analyses,
+      previousMtf,
+      currentMtf,
+      result: listed ? result : undefined,
+    };
+
+    this.callbacks.onSymbolUpdate?.(update);
+    return update;
+  }
+
+  /**
+   * Recomputes a single symbol/timeframe after a candle closed on the stream, then
+   * re-evaluates the symbol's confirmation from the full analysis map — a close on one
+   * timeframe can complete an agreement that the other timeframes were already half of.
    */
   applyClosedCandle(
     symbol: string,
     timeframe: Timeframe,
     candle: Parameters<KlineCache['appendClosedCandle']>[2],
-  ): { previous?: TimeframeAnalysis; current?: TimeframeAnalysis; result?: ScanResult } {
-    if (!this.settings) return {};
+  ): SymbolUpdate | null {
+    if (!this.settings) return null;
 
     const candles = this.cache.appendClosedCandle(symbol, timeframe, candle);
-    if (!candles) return {}; // Nothing cached yet; the next sweep will pick it up.
+    if (!candles) return null; // Nothing cached yet; the next sweep will pick it up.
 
-    const previous = this.results.get(symbol)?.analyses[timeframe];
     const current = classifyTrend(candles, timeframe, trendConfig(this.settings));
 
     const info =
       this.universe.find((s) => s.symbol === symbol) ??
       (this.results.get(symbol) as SymbolInfo | undefined);
-    if (!info) return { previous, current };
+    if (!info) return null;
 
-    const existing = this.results.get(symbol);
-    const analyses = { ...(existing?.analyses ?? {}), [timeframe]: current };
-    const result = buildScanResult(info, analyses, this.now());
-
-    if (hasFormingTimeframe(result)) {
-      this.results.set(symbol, result);
-      this.callbacks.onResult(result);
-    } else {
-      this.results.delete(symbol);
-    }
-
-    return { previous, current, result };
+    const analyses = { ...(this.analysesBySymbol.get(symbol) ?? {}), [timeframe]: current };
+    return this.commit(info, analyses, this.settings);
   }
 }

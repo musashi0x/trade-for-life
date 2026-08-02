@@ -2,13 +2,18 @@ import type { PersistedState, ScannerSettings, Timeframe } from '@/types';
 import {
   DEFAULT_SETTINGS,
   STORAGE_KEY,
+  STORAGE_KEY_V1,
   STORAGE_VERSION,
+  STORAGE_VERSION_V1,
   WATCHLIST_MAX_SYMBOLS,
 } from '@/lib/constants';
 import { isTimeframe } from '@/lib/timeframes';
+import { validateEmaPeriods } from '@/lib/indicators/trend';
+import { clampMinAlignedTimeframes } from '@/lib/indicators/mtf';
 
 export type LoadOutcome =
   | { status: 'ok'; state: PersistedState }
+  | { status: 'migrated'; state: PersistedState }
   | { status: 'empty'; state: PersistedState }
   | { status: 'corrupt'; state: PersistedState; message: string }
   | { status: 'unsupported-version'; state: PersistedState; message: string };
@@ -39,17 +44,39 @@ export function parseSettings(raw: unknown): ScannerSettings {
   const bool = (key: keyof ScannerSettings): boolean =>
     typeof raw[key] === 'boolean' ? (raw[key] as boolean) : (DEFAULT_SETTINGS[key] as boolean);
 
-  const timeframes = Array.isArray(raw.enabledTimeframes)
-    ? (raw.enabledTimeframes.filter(isTimeframe) as Timeframe[])
-    : [];
+  const timeframeList = (key: 'enabledTimeframes' | 'crossAlertTimeframes'): Timeframe[] => {
+    const value = raw[key];
+    const parsed = Array.isArray(value) ? (value.filter(isTimeframe) as Timeframe[]) : [];
+    return parsed.length > 0 ? parsed : [...DEFAULT_SETTINGS[key]];
+  };
+
+  const enabledTimeframes = timeframeList('enabledTimeframes');
+
+  // A period set that fails validation is refused wholesale rather than repaired: a
+  // partially coerced ribbon would silently classify against periods the user never chose.
+  const periods = Array.isArray(raw.emaPeriods) ? (raw.emaPeriods as unknown[]) : null;
+  const emaPeriods =
+    periods !== null &&
+    periods.every((p): p is number => typeof p === 'number') &&
+    validateEmaPeriods(periods).ok
+      ? periods
+      : [...DEFAULT_SETTINGS.emaPeriods];
+
+  const anchorTimeframe = isTimeframe(raw.anchorTimeframe)
+    ? raw.anchorTimeframe
+    : DEFAULT_SETTINGS.anchorTimeframe;
 
   return {
-    emaFastPeriod: num('emaFastPeriod', 2, 400),
-    emaSlowPeriod: num('emaSlowPeriod', 3, 400),
+    emaPeriods,
     formationWindow: num('formationWindow', 1, 100),
     touchThreshold: num('touchThreshold', 0, 1),
-    enabledTimeframes:
-      timeframes.length > 0 ? timeframes : [...DEFAULT_SETTINGS.enabledTimeframes],
+    enabledTimeframes,
+    minAlignedTimeframes: clampMinAlignedTimeframes(
+      num('minAlignedTimeframes', 1, 100),
+      enabledTimeframes.length,
+    ),
+    anchorTimeframe,
+    crossAlertTimeframes: timeframeList('crossAlertTimeframes'),
     minQuoteVolume24h: num('minQuoteVolume24h', 0, Number.MAX_SAFE_INTEGER),
     alertsWatchlistOnly: bool('alertsWatchlistOnly'),
     alertCooldownMs: num('alertCooldownMs', 0, 3_600_000),
@@ -100,6 +127,28 @@ export function parsePersisted(raw: unknown): LoadOutcome {
   };
 }
 
+/**
+ * Upgrades a version 1 payload to version 2.
+ *
+ * The old `emaFastPeriod`/`emaSlowPeriod` pair is dropped rather than mapped into the new
+ * period array: a two-line ribbon cannot express the alignment the new classifier reads,
+ * so carrying it forward would silently keep the user on the noisy behaviour this release
+ * replaces. Everything the user actually curated — symbols, enabled timeframes, volume
+ * floor, cooldown, mute — is preserved. Returns `null` when the payload is not a
+ * recognisable v1 state, so the caller can fall back rather than persist garbage.
+ */
+export function migrateV1ToV2(raw: unknown): PersistedState | null {
+  if (!isRecord(raw) || raw.version !== STORAGE_VERSION_V1) return null;
+
+  return {
+    version: STORAGE_VERSION,
+    symbols: normalizeSymbols(raw.symbols),
+    // `parseSettings` ignores keys it does not know and defaults the ones it cannot find,
+    // which is exactly the v1 -> v2 field mapping.
+    settings: parseSettings(raw.settings),
+  };
+}
+
 export interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
@@ -136,7 +185,7 @@ export function loadState(storage: StorageLike | null = browserStorage()): LoadO
     };
   }
 
-  if (serialized === null) return { status: 'empty', state: defaultState() };
+  if (serialized === null) return loadLegacy(storage);
 
   try {
     return parsePersisted(JSON.parse(serialized));
@@ -147,6 +196,43 @@ export function loadState(storage: StorageLike | null = browserStorage()): LoadO
       message: 'Saved watchlist could not be parsed and has been reset.',
     };
   }
+}
+
+/**
+ * Reads and upgrades a v1 payload when no v2 one exists.
+ *
+ * The v1 value is never removed. It lives under its own key, and leaving it in place
+ * means a failed or half-written migration costs the user nothing — the worst case is
+ * that they start from defaults with their old watchlist still recoverable.
+ */
+function loadLegacy(storage: StorageLike): LoadOutcome {
+  let serialized: string | null;
+  try {
+    serialized = storage.getItem(STORAGE_KEY_V1);
+  } catch {
+    return { status: 'empty', state: defaultState() };
+  }
+
+  if (serialized === null) return { status: 'empty', state: defaultState() };
+
+  let migrated: PersistedState | null = null;
+  try {
+    migrated = migrateV1ToV2(JSON.parse(serialized));
+  } catch {
+    migrated = null;
+  }
+
+  if (migrated === null || parsePersisted(migrated).status !== 'ok') {
+    return {
+      status: 'corrupt',
+      state: defaultState(),
+      message: 'The saved watchlist from the previous version could not be upgraded.',
+    };
+  }
+
+  // Write only after the upgraded payload has validated.
+  saveState(migrated, storage);
+  return { status: 'migrated', state: migrated };
 }
 
 export type SaveOutcome = { ok: true } | { ok: false; message: string };

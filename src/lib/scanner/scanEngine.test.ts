@@ -1,19 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ScanEngine } from './scanEngine';
+import { ScanEngine, type SymbolUpdate } from './scanEngine';
 import { BinanceClient } from '@/lib/binance/client';
 import { KlineCache } from '@/lib/binance/klineCache';
 import { WeightedRequestQueue } from '@/lib/binance/rateLimiter';
 import { evaluateAlerts } from '@/lib/alerts/alertEngine';
 import { DEFAULT_SETTINGS } from '@/lib/constants';
-import { downThenUp, makeCandles, monotonicUp } from '@/lib/indicators/fixtures';
+import {
+  makeCandles,
+  monotonicDown,
+  monotonicUp,
+  ribbonFlipUp,
+} from '@/lib/indicators/fixtures';
 import type { Candle, ScanResult, ScannerSettings, SymbolInfo } from '@/types';
 
 const HOUR = 3_600_000;
 
 const settings: ScannerSettings = {
   ...DEFAULT_SETTINGS,
-  emaFastPeriod: 8,
-  emaSlowPeriod: 21,
   enabledTimeframes: ['1h'],
 };
 
@@ -68,9 +71,10 @@ describe('ScanEngine sweep', () => {
   });
 
   it('lists only symbols forming a trend and drops the rest', async () => {
-    const universe = [symbolInfo('FORMUSDT'), symbolInfo('FLATUSDT')];
+    const universe = [symbolInfo('FORMUSDT'), symbolInfo('OLDUSDT')];
     const { client } = stubClient(
-      { FORMUSDT: downThenUp(100, 8), FLATUSDT: monotonicUp(150) },
+      // A ribbon that just aligned versus one that has been aligned all along.
+      { FORMUSDT: ribbonFlipUp(), OLDUSDT: monotonicUp(300) },
       universe,
     );
 
@@ -94,9 +98,113 @@ describe('ScanEngine sweep', () => {
     engine.stop();
   });
 
+  it('leaves a fresh trigger-pair cross out when the ribbon is tangled', async () => {
+    // A short bounce inside a downtrend crosses 7 over 25 but aligns nothing else.
+    const bounce = [...monotonicDown(280, 2_000, 2), ...Array.from({ length: 14 }, (_, i) => 1_440 + i * 3)];
+    const universe = [symbolInfo('CHOPUSDT')];
+    const { client } = stubClient({ CHOPUSDT: bounce }, universe);
+
+    const completed: ScanResult[][] = [];
+    const engine = new ScanEngine({
+      client,
+      cache: new KlineCache(),
+      callbacks: {
+        onResult: () => {},
+        onProgress: () => {},
+        onCycleComplete: (list) => completed.push(list),
+      },
+    });
+
+    engine.start(settings);
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(completed[0]).toEqual([]);
+    expect(engine.getAnalysis('CHOPUSDT', '1h')!.cross?.direction).toBe('UP');
+    expect(engine.getAnalysis('CHOPUSDT', '1h')!.state).toBe('NEUTRAL');
+    engine.stop();
+  });
+
+  it('tallies why symbols were excluded', async () => {
+    const universe = [symbolInfo('OLDUSDT'), symbolInfo('SHORTUSDT')];
+    const { client } = stubClient(
+      { OLDUSDT: monotonicUp(300), SHORTUSDT: monotonicUp(120) },
+      universe,
+    );
+
+    const engine = new ScanEngine({
+      client,
+      cache: new KlineCache(),
+      callbacks: { onResult: () => {}, onProgress: () => {}, onCycleComplete: () => {} },
+    });
+
+    engine.start(settings);
+    await vi.advanceTimersByTimeAsync(100);
+
+    // Without these an empty table is indistinguishable from a failed scan.
+    expect(engine.getProgress().excludedNotForming).toBe(1);
+    expect(engine.getProgress().excludedInsufficientHistory).toBe(1);
+    engine.stop();
+  });
+
+  it('reports every scanned symbol to the alert path, not just streamed ones', async () => {
+    // Only watchlist symbols are streamed, so main-screen confirmations must arrive here.
+    const universe = [symbolInfo('FORMUSDT')];
+    const { client } = stubClient({ FORMUSDT: ribbonFlipUp() }, universe);
+
+    const updates: SymbolUpdate[] = [];
+    const engine = new ScanEngine({
+      client,
+      cache: new KlineCache(),
+      callbacks: {
+        onResult: () => {},
+        onSymbolUpdate: (u) => updates.push(u),
+        onProgress: () => {},
+        onCycleComplete: () => {},
+      },
+    });
+
+    engine.start(settings);
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(updates.map((u) => u.symbol)).toEqual(['FORMUSDT']);
+    expect(updates[0]!.previousMtf).toBeNull();
+    engine.stop();
+  });
+
+  it('confirms across timeframes and raises exactly one multi-timeframe alert', async () => {
+    const universe = [symbolInfo('FORMUSDT')];
+    const { client } = stubClient({ FORMUSDT: ribbonFlipUp() }, universe);
+
+    const updates: SymbolUpdate[] = [];
+    const engine = new ScanEngine({
+      client,
+      cache: new KlineCache(),
+      callbacks: {
+        onResult: () => {},
+        onSymbolUpdate: (u) => updates.push(u),
+        onProgress: () => {},
+        onCycleComplete: () => {},
+      },
+    });
+
+    engine.start({ ...settings, enabledTimeframes: ['1h', '4h'] });
+    await vi.advanceTimersByTimeAsync(100);
+
+    const update = updates[0]!;
+    expect(update.currentMtf).toMatchObject({ direction: 'UP', timeframes: ['1h', '4h'] });
+
+    const alerts = evaluateAlerts({
+      ...update,
+      isWatched: false,
+      settings: { ...settings, enabledTimeframes: ['1h', '4h'] },
+    });
+    expect(alerts.filter((a) => a.type === 'MTF_TREND')).toHaveLength(1);
+    engine.stop();
+  });
+
   it('counts a failing symbol without aborting the sweep', async () => {
     const universe = [symbolInfo('BADUSDT'), symbolInfo('FORMUSDT')];
-    const { client } = stubClient({ FORMUSDT: downThenUp(100, 8) }, universe);
+    const { client } = stubClient({ FORMUSDT: ribbonFlipUp() }, universe);
 
     const errors: string[] = [];
     const completed: ScanResult[][] = [];
@@ -122,7 +230,7 @@ describe('ScanEngine sweep', () => {
 
   it('reuses the cached series while the candle is still open', async () => {
     const universe = [symbolInfo('FORMUSDT')];
-    const { client, calls } = stubClient({ FORMUSDT: downThenUp(100, 8) }, universe);
+    const { client, calls } = stubClient({ FORMUSDT: ribbonFlipUp() }, universe);
 
     const engine = new ScanEngine({
       client,
@@ -144,16 +252,37 @@ describe('ScanEngine sweep', () => {
     engine.stop();
   });
 
+  it('drops cached results when the ribbon settings change', async () => {
+    const universe = [symbolInfo('FORMUSDT')];
+    const { client } = stubClient({ FORMUSDT: ribbonFlipUp() }, universe);
+
+    const engine = new ScanEngine({
+      client,
+      cache: new KlineCache(),
+      callbacks: { onResult: () => {}, onProgress: () => {}, onCycleComplete: () => {} },
+    });
+
+    engine.start(settings);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(engine.getResults()).toHaveLength(1);
+
+    engine.updateSettings({ ...settings, emaPeriods: [5, 20, 60, 120, 240] });
+
+    expect(engine.getResults()).toHaveLength(0);
+    expect(engine.getAnalysis('FORMUSDT', '1h')).toBeUndefined();
+    engine.stop();
+  });
+
   it('skips a tick while a cycle is still running', async () => {
     const universe = [symbolInfo('FORMUSDT')];
-    const { client } = stubClient({ FORMUSDT: downThenUp(100, 8) }, universe);
+    const { client } = stubClient({ FORMUSDT: ribbonFlipUp() }, universe);
 
     let release: (() => void) | undefined;
     (client.fetchKlines as unknown as ReturnType<typeof vi.fn>).mockImplementation(async () => {
       await new Promise<void>((resolve) => {
         release = resolve;
       });
-      return anchored(downThenUp(100, 8), Date.now() - 1);
+      return anchored(ribbonFlipUp(), Date.now() - 1);
     });
 
     let cycles = 0;
@@ -181,7 +310,7 @@ describe('ScanEngine sweep', () => {
 
   it('stops issuing requests once paused', async () => {
     const universe = Array.from({ length: 20 }, (_, i) => symbolInfo(`S${i}USDT`));
-    const series = Object.fromEntries(universe.map((s) => [s.symbol, monotonicUp(150)]));
+    const series = Object.fromEntries(universe.map((s) => [s.symbol, monotonicUp(300)]));
     const { client, calls } = stubClient(series, universe);
 
     const engine = new ScanEngine({
@@ -211,13 +340,13 @@ describe('ScanEngine candle-close path', () => {
 
   /**
    * The end-to-end alert wiring: a closed candle arrives, the engine reclassifies that
-   * symbol/timeframe, and the previous/current pair it returns is what the alert engine
-   * diffs. This is the path the WebSocket layer drives in the browser.
+   * symbol/timeframe, re-evaluates the whole symbol's confirmation, and publishes the diff
+   * the alert engine reads. This is the path the WebSocket layer drives in the browser.
    */
-  it('reclassifies on candle close and yields a diff that raises a formation alert', async () => {
+  it('reclassifies on candle close and completes a confirmation without a rescan', async () => {
     const universe = [symbolInfo('MOVEUSDT')];
-    // A long decline: no forming state yet, so the first sweep leaves it off the list.
-    const declining = Array.from({ length: 150 }, (_, i) => 200 - i);
+    // A long decline: the ribbon is aligned down, so nothing is forming.
+    const declining = monotonicDown(300, 2_000, 2);
     const { client } = stubClient({ MOVEUSDT: declining }, universe);
 
     const engine = new ScanEngine({
@@ -230,39 +359,33 @@ describe('ScanEngine candle-close path', () => {
     await vi.advanceTimersByTimeAsync(100);
     expect(engine.getResults()).toHaveLength(0);
 
-    // Now push closed candles that rally hard enough to cross the EMAs upward.
-    let last: ReturnType<ScanEngine['applyClosedCandle']> = {};
+    // Now push closed candles that rally hard enough to flip the whole ribbon.
+    let last: SymbolUpdate | null = null;
     let openTime = Date.now();
     let price = declining[declining.length - 1]!;
 
-    for (let i = 0; i < 12; i++) {
-      price += 8;
+    for (let i = 0; i < 60; i++) {
+      price += 40;
       openTime += HOUR;
       last = engine.applyClosedCandle('MOVEUSDT', '1h', {
         openTime,
-        open: price - 8,
+        open: price - 40,
         high: price,
-        low: price - 8,
+        low: price - 40,
         close: price,
         volume: 1,
         closeTime: openTime + HOUR - 1,
       });
-      if (last.current?.state === 'FORMING_UP') break;
+      if (last?.current['1h']?.state === 'FORMING_UP') break;
     }
 
-    expect(last.current?.state).toBe('FORMING_UP');
-
-    const alerts = evaluateAlerts({
-      symbol: 'MOVEUSDT',
-      timeframe: '1h',
-      previous: last.previous,
-      current: last.current!,
-      isWatched: true,
-      settings,
-    });
-
-    expect(alerts.some((a) => a.type === 'TREND_FORMATION' && a.direction === 'UP')).toBe(true);
+    expect(last!.current['1h']!.state).toBe('FORMING_UP');
     expect(engine.getResults().map((r) => r.symbol)).toEqual(['MOVEUSDT']);
+
+    // One enabled timeframe cannot reach the threshold, so no alert is raised — the
+    // screener updates silently, which is exactly the noise reduction being tested.
+    expect(last!.currentMtf).toBeNull();
+    expect(evaluateAlerts({ ...last!, isWatched: false, settings })).toHaveLength(0);
     engine.stop();
   });
 
@@ -285,7 +408,7 @@ describe('ScanEngine candle-close path', () => {
       closeTime: 2,
     });
 
-    expect(outcome).toEqual({});
+    expect(outcome).toBeNull();
     engine.stop();
   });
 });

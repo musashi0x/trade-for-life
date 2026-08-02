@@ -1,84 +1,151 @@
 import type {
   Alert,
   AlertType,
+  MtfConfirmation,
   ScannerSettings,
   Timeframe,
   TimeframeAnalysis,
-  TrendDirection,
 } from '@/types';
 import { ALERT_DEDUP_MAX_KEYS } from '@/lib/constants';
-import { detectTouch, isForming, stateDirection } from '@/lib/indicators/trend';
+import { crossAgreesWithStructure, detectTouch } from '@/lib/indicators/trend';
+import { isAlertingTransition, mtfTransition } from '@/lib/indicators/mtf';
+import { compareTimeframes } from '@/lib/timeframes';
+
+export type AlertCandidate = Omit<Alert, 'id' | 'firedAt' | 'suppressed'>;
 
 export interface AlertContext {
   symbol: string;
-  timeframe: Timeframe;
-  previous?: TimeframeAnalysis;
-  current: TimeframeAnalysis;
+  /** Per-timeframe analyses from the previous evaluation, for transition detection. */
+  previous: Partial<Record<Timeframe, TimeframeAnalysis>>;
+  current: Partial<Record<Timeframe, TimeframeAnalysis>>;
+  previousMtf: MtfConfirmation | null;
+  currentMtf: MtfConfirmation | null;
   isWatched: boolean;
   settings: ScannerSettings;
 }
 
+/**
+ * The timeframe slot of a dedup key. Multi-timeframe alerts are not scoped to one
+ * timeframe, so they occupy a single reserved slot per symbol instead.
+ */
+export type TimeframeScope = Timeframe | '*';
+
 export function dedupKey(
   symbol: string,
-  timeframe: Timeframe,
+  scope: TimeframeScope,
   type: AlertType,
   candleOpenTime: number,
 ): string {
-  return `${symbol}|${timeframe}|${type}|${candleOpenTime}`;
+  return `${symbol}|${scope}|${type}|${candleOpenTime}`;
+}
+
+/** The dedup scope an alert occupies: its own timeframe, or the shared multi slot. */
+export function alertScope(alert: Pick<Alert, 'timeframe'>): TimeframeScope {
+  return alert.timeframe ?? '*';
 }
 
 /**
- * Decides which alerts a single classification update should raise.
+ * Decides which alerts one symbol update should raise.
  *
- * Both rules are transition-based rather than state-based: a symbol that stays
- * `FORMING_UP` for ten candles, or whose EMAs sit inside the touch band for an hour,
- * must alert once, not on every close.
+ * Every rule is transition-based rather than state-based: a symbol that stays
+ * multi-timeframe confirmed for ten candles, or whose EMAs sit inside the touch band for
+ * an hour, must alert once, not on every close.
+ *
+ * The scope split is deliberate. The main screener only ever raises `MTF_TREND`, so a
+ * single timeframe forming a trend on its own is silent — that single-timeframe
+ * crossover is the noise this engine exists to stop reporting. Watchlist symbols are
+ * hand-picked and few, so they additionally get crossover and convergence alerts as an
+ * early signal ahead of confirmation.
  */
-export function evaluateAlerts(context: AlertContext): Omit<Alert, 'id' | 'firedAt' | 'suppressed'>[] {
-  const { symbol, timeframe, previous, current, isWatched, settings } = context;
-  const raised: Omit<Alert, 'id' | 'firedAt' | 'suppressed'>[] = [];
+export function evaluateAlerts(context: AlertContext): AlertCandidate[] {
+  const raised: AlertCandidate[] = [];
 
-  if (current.insufficientHistory) return raised;
-
-  // Trend formation: fires on entering a forming state it was not already in.
-  const wasForming = previous !== undefined && previous.state === current.state;
-  if (isForming(current.state) && !wasForming) {
-    const scopeAllows = !settings.alertsWatchlistOnly || isWatched;
-    const direction = stateDirection(current.state);
-    if (scopeAllows && direction) {
-      raised.push({
-        type: 'TREND_FORMATION',
-        symbol,
-        timeframe,
-        direction,
-        candleOpenTime: current.lastCandleOpenTime,
-        emaDistance: current.emaDistance,
-        price: current.lastClose,
-      });
-    }
-  }
-
-  // EMA touch: watchlist only, and only on the candle the lines enter the band.
-  if (isWatched) {
-    const touch = detectTouch(previous, current, settings.touchThreshold);
-    if (touch.entered) {
-      raised.push({
-        type: 'EMA_TOUCH',
-        symbol,
-        timeframe,
-        direction: directionFromEmas(current),
-        candleOpenTime: current.lastCandleOpenTime,
-        emaDistance: current.emaDistance,
-        price: current.lastClose,
-      });
-    }
+  raiseMtfTrend(context, raised);
+  if (context.isWatched) {
+    raiseCrossovers(context, raised);
+    raiseTouches(context, raised);
   }
 
   return raised;
 }
 
-function directionFromEmas(analysis: TimeframeAnalysis): TrendDirection {
-  return analysis.fastEma >= analysis.slowEma ? 'UP' : 'DOWN';
+function raiseMtfTrend(context: AlertContext, raised: AlertCandidate[]): void {
+  const { currentMtf, previousMtf, settings, isWatched, current, symbol } = context;
+
+  if (!isAlertingTransition(mtfTransition(previousMtf, currentMtf)) || !currentMtf) return;
+  if (settings.alertsWatchlistOnly && !isWatched) return;
+
+  const confirming = currentMtf.timeframes
+    .map((timeframe) => current[timeframe])
+    .filter((analysis): analysis is TimeframeAnalysis => analysis !== undefined);
+  if (confirming.length === 0) return;
+
+  // The shortest confirming timeframe carries the most current price; the newest candle
+  // among all of them is what the dedup key must key on, so one alert covers the set.
+  const freshestPrice = confirming[0]!;
+  const candleOpenTime = Math.max(...confirming.map((a) => a.lastCandleOpenTime));
+
+  raised.push({
+    type: 'MTF_TREND',
+    symbol,
+    timeframes: currentMtf.timeframes,
+    direction: currentMtf.direction,
+    candleOpenTime,
+    emaDistance: freshestPrice.emaDistance,
+    price: freshestPrice.lastClose,
+  });
+}
+
+function raiseCrossovers(context: AlertContext, raised: AlertCandidate[]): void {
+  const { settings, current, symbol } = context;
+
+  for (const timeframe of settings.enabledTimeframes) {
+    if (!settings.crossAlertTimeframes.includes(timeframe)) continue;
+
+    const analysis = current[timeframe];
+    if (!analysis || analysis.insufficientHistory) continue;
+    if (!analysis.crossedOnLastCandle || !analysis.cross) continue;
+
+    const direction = analysis.cross.direction;
+
+    raised.push({
+      type: 'EMA_CROSS',
+      symbol,
+      timeframe,
+      timeframes: [timeframe],
+      direction,
+      candleOpenTime: analysis.lastCandleOpenTime,
+      emaDistance: analysis.emaDistance,
+      price: analysis.lastClose,
+      // Recorded, never enforced: a cross against the long ordering is the earliest
+      // reversal signal the ribbon gives, and suppressing it would make this alert a
+      // slower duplicate of MTF_TREND.
+      withStructure: crossAgreesWithStructure(analysis, direction),
+    });
+  }
+}
+
+function raiseTouches(context: AlertContext, raised: AlertCandidate[]): void {
+  const { settings, current, previous, symbol } = context;
+
+  for (const timeframe of settings.enabledTimeframes) {
+    const analysis = current[timeframe];
+    if (!analysis || analysis.insufficientHistory) continue;
+
+    const touch = detectTouch(previous[timeframe], analysis, settings.touchThreshold);
+    if (!touch.entered) continue;
+
+    raised.push({
+      type: 'EMA_TOUCH',
+      symbol,
+      timeframe,
+      timeframes: [timeframe],
+      direction: analysis.emaValues[0]! >= analysis.emaValues[1]! ? 'UP' : 'DOWN',
+      candleOpenTime: analysis.lastCandleOpenTime,
+      emaDistance: analysis.emaDistance,
+      price: analysis.lastClose,
+    });
+  }
 }
 
 export type DeliveryDecision =
@@ -109,7 +176,7 @@ export class AlertDeduper {
   ): DeliveryDecision {
     const key = dedupKey(
       candidate.symbol,
-      candidate.timeframe,
+      alertScope(candidate),
       candidate.type,
       candidate.candleOpenTime,
     );
@@ -153,9 +220,24 @@ export class AlertDeduper {
   }
 }
 
+/** The timeframes an alert covers, shortest interval first, for display. */
+export function alertTimeframes(alert: Pick<Alert, 'timeframes'>): string {
+  return [...alert.timeframes].sort(compareTimeframes).join(' + ');
+}
+
 export function describeAlert(alert: Alert): string {
   const direction = alert.direction === 'UP' ? 'up' : 'down';
-  return alert.type === 'TREND_FORMATION'
-    ? `${alert.symbol} forming ${direction} trend on ${alert.timeframe}`
-    : `${alert.symbol} EMAs converging on ${alert.timeframe} (${(alert.emaDistance * 100).toFixed(2)}%)`;
+  const where = alertTimeframes(alert);
+
+  switch (alert.type) {
+    case 'MTF_TREND':
+      return `${alert.symbol} ${direction} trend confirmed on ${where}`;
+    case 'EMA_CROSS': {
+      const structure = alert.withStructure ? '' : ' against the 100/200 trend';
+      return `${alert.symbol} EMA cross ${direction} on ${where}${structure}`;
+    }
+    case 'EMA_TOUCH':
+    default:
+      return `${alert.symbol} EMAs converging on ${where} (${(alert.emaDistance * 100).toFixed(2)}%)`;
+  }
 }

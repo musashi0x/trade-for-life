@@ -1,20 +1,67 @@
-import type { Candle, CrossInfo, TimeframeAnalysis, Timeframe, TrendDirection } from '@/types';
-import { MIN_CANDLES_FOR_ANALYSIS } from '@/lib/constants';
-import { ema, emaDistance } from './ema';
+import type {
+  Candle,
+  CrossInfo,
+  RibbonAlignment,
+  TimeframeAnalysis,
+  Timeframe,
+  TrendDirection,
+} from '@/types';
+import { requiredCandles } from '@/lib/constants';
+import { alignmentDirectionAt, emaDistance, emaRibbon } from './ema';
 
 export interface TrendConfig {
-  fastPeriod: number;
-  slowPeriod: number;
-  /** A cross this many closed candles ago or newer still counts as forming. */
+  /** Ordered, strictly ascending EMA periods. Index 0 is the trigger, index 1 the signal. */
+  emaPeriods: number[];
+  /** An alignment this many closed candles old or newer still counts as forming. */
   formationWindow: number;
   touchThreshold: number;
+  /**
+   * How far back the alignment search may walk. Defaults to the whole series; the scan
+   * engine lowers it when a cycle is over budget, at the cost of saturating the count.
+   */
+  alignmentLookback?: number;
+}
+
+export interface EmaPeriodsValidation {
+  ok: boolean;
+  message?: string;
 }
 
 /**
- * Finds the most recent point where the fast EMA crossed the slow EMA.
+ * Checks a candidate period set before it reaches the classifier.
  *
- * Returns `null` when the two lines never swap order anywhere in the series, which
- * happens on long-established trends where the whole window sits on one side.
+ * Returns rather than throws: the settings panel needs to show the problem inline and
+ * keep the last valid set running, which an exception would turn into a crash.
+ */
+export function validateEmaPeriods(periods: readonly number[]): EmaPeriodsValidation {
+  if (periods.length < 2) {
+    return { ok: false, message: 'At least two EMA periods are required.' };
+  }
+
+  for (const period of periods) {
+    if (!Number.isInteger(period) || period < 1) {
+      return { ok: false, message: `EMA periods must be positive integers; got ${period}.` };
+    }
+  }
+
+  for (let i = 1; i < periods.length; i++) {
+    if (periods[i - 1]! >= periods[i]!) {
+      return {
+        ok: false,
+        message: `EMA periods must ascend strictly; ${periods[i - 1]} is not below ${periods[i]}.`,
+      };
+    }
+  }
+
+  return { ok: true };
+}
+
+/**
+ * Finds the most recent point where the trigger EMA crossed the signal EMA.
+ *
+ * Returns `null` when the two lines never swap order anywhere in the series. Crossovers no
+ * longer decide the trend state — that is the whole ribbon's job — but they still drive
+ * the watchlist crossover alert.
  */
 export function findLastCross(
   fast: readonly (number | undefined)[],
@@ -47,13 +94,86 @@ export function findLastCross(
   return null;
 }
 
+const NO_ALIGNMENT: RibbonAlignment = {
+  direction: null,
+  candlesSinceAlignment: 0,
+  alignedSinceCloseTime: null,
+  saturated: false,
+};
+
+/**
+ * Measures how long the ribbon has held its current ordering.
+ *
+ * Walking back until the ordering breaks is what separates a trend that just formed from
+ * one that formed weeks ago — the distinction the whole screener is sorted by. When the
+ * walk runs out of lookback or of defined EMA values without ever seeing the ordering
+ * break, the count is reported as `saturated`: a lower bound rather than an exact age.
+ */
+export function findAlignment(
+  series: readonly (number | undefined)[][],
+  candles: readonly Candle[],
+  maxLookback: number,
+): RibbonAlignment {
+  const lastIndex = Math.min(...series.map((s) => s.length), candles.length) - 1;
+  if (lastIndex < 0) return NO_ALIGNMENT;
+
+  const direction = alignmentDirectionAt(series, lastIndex);
+  if (direction === null) return NO_ALIGNMENT;
+
+  const floor = Math.max(0, lastIndex - Math.max(0, maxLookback));
+  let alignedSince = lastIndex;
+  let saturated = true;
+
+  for (let i = lastIndex - 1; i >= floor; i--) {
+    // Running out of defined EMA values is not the ordering breaking — the longest line
+    // simply does not exist that far back. Reporting that as an exact age would date every
+    // long-standing trend to the candle its 200 EMA was seeded on.
+    if (!series.every((line) => line[i] !== undefined)) break;
+
+    if (alignmentDirectionAt(series, i) !== direction) {
+      // The ordering broke here, so the candle after it is where this alignment began.
+      saturated = false;
+      break;
+    }
+    alignedSince = i;
+  }
+
+  // Reaching the floor or the start of the defined range without a break leaves the count
+  // a lower bound, not a known start.
+  return {
+    direction,
+    candlesSinceAlignment: lastIndex - alignedSince,
+    alignedSinceCloseTime: candles[alignedSince]?.closeTime ?? null,
+    saturated,
+  };
+}
+
+function insufficientAnalysis(
+  timeframe: Timeframe,
+  lastCandle: Candle | undefined,
+): TimeframeAnalysis {
+  return {
+    timeframe,
+    state: 'NEUTRAL',
+    emaValues: [],
+    alignment: NO_ALIGNMENT,
+    crossedOnLastCandle: false,
+    emaDistance: Number.POSITIVE_INFINITY,
+    inTouchBand: false,
+    lastClose: lastCandle?.close ?? Number.NaN,
+    lastCandleOpenTime: lastCandle?.openTime ?? 0,
+    insufficientHistory: true,
+  };
+}
+
 /**
  * Classifies one symbol/timeframe from its closed candles.
  *
- * A trend counts as *forming* only when the cross is recent (within
- * `formationWindow` closed candles) AND the last close confirms on the same side of
- * the fast EMA. Same-side-but-older crosses are `ESTABLISHED_*`, which keeps stale
- * multi-week trends out of the screener.
+ * A trend is the whole ribbon agreeing, not one crossover: the state is `FORMING_*` only
+ * when every EMA is in strict order, that order is recent (within `formationWindow`
+ * closed candles), and the last close confirms on the same side of the trigger line. A
+ * tangled ribbon is `NEUTRAL` however fresh its 7/25 cross is, which is what keeps chop
+ * out of the screener.
  */
 export function classifyTrend(
   candles: readonly Candle[],
@@ -62,70 +182,55 @@ export function classifyTrend(
 ): TimeframeAnalysis {
   const lastCandle = candles[candles.length - 1];
 
-  const insufficient =
-    candles.length < Math.max(MIN_CANDLES_FOR_ANALYSIS, config.slowPeriod) || !lastCandle;
-
-  if (insufficient || !lastCandle) {
-    return {
-      timeframe,
-      state: 'NEUTRAL',
-      fastEma: Number.NaN,
-      slowEma: Number.NaN,
-      emaDistance: Number.POSITIVE_INFINITY,
-      inTouchBand: false,
-      lastClose: lastCandle?.close ?? Number.NaN,
-      lastCandleOpenTime: lastCandle?.openTime ?? 0,
-      insufficientHistory: true,
-    };
+  if (!lastCandle || candles.length < requiredCandles(config.emaPeriods)) {
+    return insufficientAnalysis(timeframe, lastCandle);
   }
 
   const closes = candles.map((c) => c.close);
-  const fast = ema(closes, config.fastPeriod);
-  const slow = ema(closes, config.slowPeriod);
+  const ribbon = emaRibbon(closes, config.emaPeriods);
+  if (ribbon.insufficientData) return insufficientAnalysis(timeframe, lastCandle);
 
   const i = candles.length - 1;
-  const fastNow = fast.values[i];
-  const slowNow = slow.values[i];
-
-  if (fast.insufficientData || slow.insufficientData || fastNow === undefined || slowNow === undefined) {
-    return {
-      timeframe,
-      state: 'NEUTRAL',
-      fastEma: Number.NaN,
-      slowEma: Number.NaN,
-      emaDistance: Number.POSITIVE_INFINITY,
-      inTouchBand: false,
-      lastClose: lastCandle.close,
-      lastCandleOpenTime: lastCandle.openTime,
-      insufficientHistory: true,
-    };
+  const emaValues: number[] = [];
+  for (const line of ribbon.series) {
+    const value = line[i];
+    if (value === undefined) return insufficientAnalysis(timeframe, lastCandle);
+    emaValues.push(value);
   }
 
-  const distance = emaDistance(fastNow, slowNow);
-  const cross = findLastCross(fast.values, slow.values, candles);
-  const fastAbove = fastNow > slowNow;
+  const trigger = emaValues[0]!;
+  const signal = emaValues[1]!;
+  const distance = emaDistance(trigger, signal);
+
+  const alignment = findAlignment(
+    ribbon.series,
+    candles,
+    config.alignmentLookback ?? candles.length,
+  );
+  const cross = findLastCross(ribbon.series[0]!, ribbon.series[1]!, candles);
   const lastClose = lastCandle.close;
 
   let state: TimeframeAnalysis['state'];
 
-  if (!cross) {
-    // No swap anywhere in the window: the trend predates our history.
-    state = fastAbove ? 'ESTABLISHED_UP' : 'ESTABLISHED_DOWN';
-  } else if (cross.candlesSinceCross > config.formationWindow) {
-    state = fastAbove ? 'ESTABLISHED_UP' : 'ESTABLISHED_DOWN';
-  } else if (cross.direction === 'UP') {
-    // Price must confirm the cross, otherwise it is chop rather than a formation.
-    state = lastClose > fastNow ? 'FORMING_UP' : 'NEUTRAL';
+  if (alignment.direction === null) {
+    // Tangled ribbon: no trend claim, regardless of any recent trigger-pair cross.
+    state = 'NEUTRAL';
+  } else if (alignment.candlesSinceAlignment > config.formationWindow) {
+    state = alignment.direction === 'UP' ? 'ESTABLISHED_UP' : 'ESTABLISHED_DOWN';
+  } else if (alignment.direction === 'UP') {
+    // Price must confirm the fresh alignment, otherwise it is chop rather than a formation.
+    state = lastClose > trigger ? 'FORMING_UP' : 'NEUTRAL';
   } else {
-    state = lastClose < fastNow ? 'FORMING_DOWN' : 'NEUTRAL';
+    state = lastClose < trigger ? 'FORMING_DOWN' : 'NEUTRAL';
   }
 
   return {
     timeframe,
     state,
+    emaValues,
+    alignment,
     cross: cross ?? undefined,
-    fastEma: fastNow,
-    slowEma: slowNow,
+    crossedOnLastCandle: cross !== null && cross.candlesSinceCross === 0,
     emaDistance: distance,
     inTouchBand: distance <= config.touchThreshold,
     lastClose,
@@ -163,4 +268,22 @@ export function stateDirection(state: TimeframeAnalysis['state']): TrendDirectio
   if (state === 'FORMING_UP' || state === 'ESTABLISHED_UP') return 'UP';
   if (state === 'FORMING_DOWN' || state === 'ESTABLISHED_DOWN') return 'DOWN';
   return null;
+}
+
+/**
+ * Whether a crossover on this candle agrees with the two longest ribbon EMAs.
+ *
+ * Recorded rather than enforced: a cross against the long ordering is the earliest
+ * reversal signal the ribbon produces, so it is flagged for display, never suppressed.
+ */
+export function crossAgreesWithStructure(
+  analysis: Pick<TimeframeAnalysis, 'emaValues'>,
+  direction: TrendDirection,
+): boolean {
+  const { emaValues } = analysis;
+  if (emaValues.length < 2) return false;
+
+  const longest = emaValues[emaValues.length - 1]!;
+  const secondLongest = emaValues[emaValues.length - 2]!;
+  return direction === 'UP' ? secondLongest > longest : secondLongest < longest;
 }

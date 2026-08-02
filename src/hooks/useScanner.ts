@@ -1,18 +1,11 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import type {
-  Alert,
-  PersistedState,
-  ScanProgress,
-  ScanResult,
-  ScannerSettings,
-  Timeframe,
-} from '@/types';
+import type { Alert, PersistedState, ScanProgress, ScanResult, ScannerSettings } from '@/types';
 import { BinanceClient } from '@/lib/binance/client';
 import { KlineCache } from '@/lib/binance/klineCache';
 import { KlineStream, type ConnectionStatus } from '@/lib/binance/klineStream';
-import { ScanEngine } from '@/lib/scanner/scanEngine';
+import { ScanEngine, type SymbolUpdate } from '@/lib/scanner/scanEngine';
 import { AlertDeduper, evaluateAlerts } from '@/lib/alerts/alertEngine';
 import {
   deliverAlert,
@@ -80,6 +73,8 @@ export function useScanner(): UseScannerValue {
     processed: 0,
     total: 0,
     errored: 0,
+    excludedNotForming: 0,
+    excludedInsufficientHistory: 0,
     lastCompletedAt: null,
   });
   const [universeSize, setUniverseSize] = useState(0);
@@ -111,20 +106,16 @@ export function useScanner(): UseScannerValue {
   }, []);
 
   const raiseAlerts = useCallback(
-    (
-      symbol: string,
-      timeframe: Timeframe,
-      previous: Parameters<typeof evaluateAlerts>[0]['previous'],
-      current: Parameters<typeof evaluateAlerts>[0]['current'],
-    ) => {
+    (update: SymbolUpdate) => {
       const { settings, symbols } = persistedStore.getSnapshot().state;
-      const watched = symbols.includes(symbol);
+      const watched = symbols.includes(update.symbol);
 
       for (const candidate of evaluateAlerts({
-        symbol,
-        timeframe,
-        previous,
-        current,
+        symbol: update.symbol,
+        previous: update.previous,
+        current: update.current,
+        previousMtf: update.previousMtf,
+        currentMtf: update.currentMtf,
         isWatched: watched,
         settings,
       })) {
@@ -171,6 +162,9 @@ export function useScanner(): UseScannerValue {
       cache,
       callbacks: {
         onResult: () => setResults(engine.getResults()),
+        // The sweep, not just the stream, must feed the alert engine: only watchlist
+        // symbols are streamed, so main-screen confirmations arrive on this path.
+        onSymbolUpdate: raiseAlerts,
         onProgress: setProgress,
         onCycleComplete: (list) => setResults(list),
         onUniverseChange: (universe) => setUniverseSize(universe.length),
@@ -181,8 +175,9 @@ export function useScanner(): UseScannerValue {
 
     const stream = new KlineStream({
       onCandleClose: ({ symbol, timeframe, candle }) => {
-        const { previous, current } = engine.applyClosedCandle(symbol, timeframe, candle);
-        if (current) raiseAlerts(symbol, timeframe, previous, current);
+        // `applyClosedCandle` commits through the same path as the sweep, which fires
+        // `onSymbolUpdate` for us; nothing extra to raise here.
+        engine.applyClosedCandle(symbol, timeframe, candle);
         setResults(engine.getResults());
       },
       onStatusChange: setConnection,

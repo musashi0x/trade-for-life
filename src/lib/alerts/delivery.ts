@@ -1,5 +1,5 @@
 import type { Alert } from '@/types';
-import { describeAlert } from './alertEngine';
+import { alertScope, describeAlert } from './alertEngine';
 
 export type NotificationPermissionState = 'default' | 'granted' | 'denied' | 'unsupported';
 
@@ -74,9 +74,10 @@ export function notificationPayload(alert: Alert): { title: string; options: Not
   return {
     title: alert.symbol,
     options: {
+      // `describeAlert` already names every timeframe the alert covers.
       body: describeAlert(alert),
-      // Collapse repeat notifications for the same symbol/timeframe/type.
-      tag: `${alert.symbol}-${alert.timeframe}-${alert.type}`,
+      // Collapse repeat notifications for the same symbol/scope/type.
+      tag: `${alert.symbol}-${alertScope(alert)}-${alert.type}`,
       silent: true,
     },
   };

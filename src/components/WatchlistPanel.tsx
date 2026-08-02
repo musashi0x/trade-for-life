@@ -56,6 +56,18 @@ export function WatchlistPanel({
             <li key={symbol} className="flex flex-col gap-2 px-3 py-2 text-sm">
               <div className="flex items-center gap-2">
                 <span className="font-medium">{symbol}</span>
+                {row?.mtf && (
+                  <span
+                    className={[
+                      'rounded border px-1 text-xs',
+                      row.mtf.direction === 'UP'
+                        ? 'border-[var(--color-up)] text-[var(--color-up)]'
+                        : 'border-[var(--color-down)] text-[var(--color-down)]',
+                    ].join(' ')}
+                  >
+                    {row.mtf.direction === 'UP' ? '▲' : '▼'} {row.mtf.timeframes.join('+')}
+                  </span>
+                )}
                 {row && (
                   <ChartLinks
                     symbol={symbol}
@@ -84,8 +96,21 @@ export function WatchlistPanel({
                     );
                   }
 
+                  if (analysis.insufficientHistory) {
+                    return (
+                      <span key={tf} className="opacity-70">
+                        {tf}: not enough history
+                      </span>
+                    );
+                  }
+
                   if (analysis.state === 'FORMING_UP' || analysis.state === 'FORMING_DOWN') {
-                    return <TrendBadge key={tf} analysis={analysis} />;
+                    return (
+                      <span key={tf} className="flex items-center gap-1">
+                        <TrendBadge analysis={analysis} />
+                        {analysis.crossedOnLastCandle && <span title="7/25 cross this candle">⤫</span>}
+                      </span>
+                    );
                   }
 
                   return (
@@ -93,6 +118,9 @@ export function WatchlistPanel({
                       {tf}: {stateLabel(analysis.state)} ·{' '}
                       <span className="tabular">{(analysis.emaDistance * 100).toFixed(2)}%</span>
                       {analysis.inTouchBand && ' (touching)'}
+                      {analysis.crossedOnLastCandle && (
+                        <span title="7/25 cross this candle"> ⤫ cross</span>
+                      )}
                     </span>
                   );
                 })}

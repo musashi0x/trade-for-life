@@ -8,7 +8,7 @@ import type { TimeframeAnalysis } from '@/types';
  */
 export function TrendBadge({ analysis }: { analysis: TimeframeAnalysis }) {
   const up = analysis.state === 'FORMING_UP';
-  const since = analysis.cross?.candlesSinceCross;
+  const { candlesSinceAlignment: since, saturated } = analysis.alignment;
 
   return (
     <span
@@ -18,14 +18,17 @@ export function TrendBadge({ analysis }: { analysis: TimeframeAnalysis }) {
           ? 'bg-[color-mix(in_srgb,var(--color-up)_18%,transparent)] text-[var(--color-up)]'
           : 'bg-[color-mix(in_srgb,var(--color-down)_18%,transparent)] text-[var(--color-down)]',
       ].join(' ')}
-      title={`${analysis.timeframe} ${up ? 'up' : 'down'} trend forming${
-        since === undefined ? '' : `, cross ${since} candle${since === 1 ? '' : 's'} ago`
-      }`}
+      title={`${analysis.timeframe} ${up ? 'up' : 'down'} trend forming, ribbon aligned ${
+        saturated ? 'at least ' : ''
+      }${since} candle${since === 1 ? '' : 's'} ago`}
     >
       <span aria-hidden="true">{up ? '▲' : '▼'}</span>
       <span>{analysis.timeframe}</span>
       <span className="opacity-70">{up ? 'up' : 'down'}</span>
-      {since !== undefined && <span className="opacity-60 tabular">{since}c</span>}
+      <span className="opacity-60 tabular">
+        {saturated ? '≥' : ''}
+        {since}c
+      </span>
     </span>
   );
 }

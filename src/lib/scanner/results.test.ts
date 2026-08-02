@@ -4,10 +4,18 @@ import {
   buildScanResult,
   filterResults,
   hasFormingTimeframe,
+  isAllInsufficientHistory,
   sortResults,
   tradingViewUrl,
 } from './results';
-import type { ScanResult, SymbolInfo, Timeframe, TimeframeAnalysis, TrendState } from '@/types';
+import type {
+  MtfConfirmation,
+  ScanResult,
+  SymbolInfo,
+  Timeframe,
+  TimeframeAnalysis,
+  TrendState,
+} from '@/types';
 
 function info(symbol = 'BTCUSDT', quoteVolume24h = 1_000_000): SymbolInfo {
   return {
@@ -23,32 +31,36 @@ function info(symbol = 'BTCUSDT', quoteVolume24h = 1_000_000): SymbolInfo {
 function analysis(
   timeframe: Timeframe,
   state: TrendState,
-  candlesSinceCross?: number,
+  candlesSinceAlignment = 0,
+  options: { insufficient?: boolean } = {},
 ): TimeframeAnalysis {
+  const direction = state === 'NEUTRAL' ? null : state.endsWith('UP') ? 'UP' : 'DOWN';
+
   return {
     timeframe,
     state,
-    cross:
-      candlesSinceCross === undefined
-        ? undefined
-        : {
-            index: 100,
-            direction: state.endsWith('UP') ? 'UP' : 'DOWN',
-            candlesSinceCross,
-            crossCloseTime: 1_000,
-          },
-    fastEma: 100,
-    slowEma: 99,
+    emaValues: [104, 103, 102, 101, 100],
+    alignment: {
+      direction,
+      candlesSinceAlignment,
+      alignedSinceCloseTime: direction === null ? null : 1_000,
+      saturated: false,
+    },
+    crossedOnLastCandle: false,
     emaDistance: 0.01,
     inTouchBand: false,
     lastClose: 101,
     lastCandleOpenTime: 500,
-    insufficientHistory: false,
+    insufficientHistory: options.insufficient ?? false,
   };
 }
 
+function mtf(direction: 'UP' | 'DOWN', timeframes: Timeframe[]): MtfConfirmation {
+  return { direction, timeframes, freshestCandlesSinceAlignment: 1 };
+}
+
 describe('buildScanResult', () => {
-  it('lists only forming timeframes, freshest cross first', () => {
+  it('lists only forming timeframes, freshest alignment first', () => {
     const result = buildScanResult(
       info(),
       {
@@ -61,7 +73,7 @@ describe('buildScanResult', () => {
     );
 
     expect(result.formingTimeframes).toEqual(['1h', '5m']);
-    expect(result.freshestCandlesSinceCross).toBe(1);
+    expect(result.freshestCandlesSinceAlignment).toBe(1);
   });
 
   it('breaks a freshness tie in favour of the longer timeframe', () => {
@@ -78,7 +90,7 @@ describe('buildScanResult', () => {
     const result = buildScanResult(info(), { '1h': analysis('1h', 'ESTABLISHED_DOWN', 30) }, 1);
 
     expect(result.formingTimeframes).toEqual([]);
-    expect(result.freshestCandlesSinceCross).toBeNull();
+    expect(result.freshestCandlesSinceAlignment).toBeNull();
     expect(hasFormingTimeframe(result)).toBe(false);
   });
 
@@ -131,6 +143,43 @@ describe('filterResults', () => {
   it('returns everything when no filter is set', () => {
     expect(filterResults(rows, {})).toHaveLength(3);
   });
+
+  it('isolates multi-timeframe confirmed symbols', () => {
+    const confirmed = buildScanResult(
+      info('ADAUSDT'),
+      { '1h': analysis('1h', 'FORMING_UP', 1), '4h': analysis('4h', 'ESTABLISHED_UP', 20) },
+      1,
+      mtf('UP', ['1h', '4h']),
+    );
+
+    expect(filterResults([...rows, confirmed], { mtfOnly: true }).map((r) => r.symbol)).toEqual([
+      'ADAUSDT',
+    ]);
+  });
+});
+
+describe('isAllInsufficientHistory', () => {
+  it('is true only when every timeframe lacked history', () => {
+    expect(
+      isAllInsufficientHistory({
+        '1h': analysis('1h', 'NEUTRAL', 0, { insufficient: true }),
+        '4h': analysis('4h', 'NEUTRAL', 0, { insufficient: true }),
+      }),
+    ).toBe(true);
+  });
+
+  it('is false when at least one timeframe was classified', () => {
+    expect(
+      isAllInsufficientHistory({
+        '1h': analysis('1h', 'NEUTRAL', 0, { insufficient: true }),
+        '4h': analysis('4h', 'NEUTRAL'),
+      }),
+    ).toBe(false);
+  });
+
+  it('is false for an empty analysis map', () => {
+    expect(isAllInsufficientHistory({})).toBe(false);
+  });
 });
 
 describe('sortResults', () => {
@@ -140,7 +189,7 @@ describe('sortResults', () => {
     buildScanResult(info('CCCUSDT', 500), { '1h': analysis('1h', 'FORMING_UP', 5) }, 1),
   ];
 
-  it('defaults to freshest cross first', () => {
+  it('defaults to freshest alignment first', () => {
     expect(sortResults(rows, 'recency').map((r) => r.symbol)).toEqual([
       'BBBUSDT',
       'CCCUSDT',
