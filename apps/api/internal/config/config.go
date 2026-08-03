@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
@@ -39,6 +40,20 @@ const (
 	DefaultAccountRateLimitPerMinute = 120
 	DefaultAccountRateLimitBurst     = 40
 )
+
+// DefaultAlertRetentionDays is how long a raised alert stays in history.
+//
+// Thirty days is set by what the feed is for rather than by what storage costs. The feed
+// answers "what did I miss", and an alert is a statement about a market that has since
+// moved — a confirmation from two months ago cannot be acted on, and nobody scrolls back for
+// it. Thirty days still covers a month away from the app and about thirty closes of the
+// slowest timeframe the scanner runs, so the alerts on the longest cycle are not the ones
+// that expire first.
+//
+// It is a window rather than a per-account cap because a cap truncates a busy month for one
+// account while leaving a quiet year for another, and "why did mine disappear sooner" is a
+// worse thing to have to explain than one rule for everybody.
+const DefaultAlertRetentionDays = 30
 
 // Config is the fully validated configuration for either binary.
 type Config struct {
@@ -74,6 +89,12 @@ type Config struct {
 	// may ask of the authenticated endpoints.
 	AccountRateLimitPerMinute int
 	AccountRateLimitBurst     int
+
+	// AlertRetention is how long a raised alert stays in history before the sweep deletes
+	// it. Configurable so a deployment can widen the window without a release, but it has a
+	// working default: an unset retention would mean unbounded growth, which is not a
+	// sensible thing to fall back to.
+	AlertRetention time.Duration
 }
 
 // AuthEnabled reports whether the authenticated endpoints can be served.
@@ -110,6 +131,7 @@ func (c *Config) LogValue() slog.Value {
 		slog.Bool("auth_enabled", c.AuthEnabled()),
 		slog.Int("clerk_authorized_parties", len(c.ClerkAuthorizedParties)),
 		slog.Int("account_rate_limit_per_minute", c.AccountRateLimitPerMinute),
+		slog.Int64("alert_retention_hours", int64(c.AlertRetention/time.Hour)),
 	)
 }
 
@@ -188,6 +210,13 @@ func Load(service string) (*Config, error) {
 		"ACCOUNT_RATE_LIMIT_BURST", DefaultAccountRateLimitBurst)
 	if err != nil {
 		problems = append(problems, err.Error())
+	}
+
+	retentionDays, err := positiveInt("ALERT_RETENTION_DAYS", DefaultAlertRetentionDays)
+	if err != nil {
+		problems = append(problems, err.Error())
+	} else {
+		cfg.AlertRetention = time.Duration(retentionDays) * 24 * time.Hour
 	}
 
 	cfg.ClerkSecretKey = os.Getenv("CLERK_SECRET_KEY")

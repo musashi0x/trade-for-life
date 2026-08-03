@@ -4,7 +4,8 @@
 // the shared request-weight budget, so a second instance would double upstream load against
 // a per-IP limit. The API scales horizontally instead.
 //
-// The scan loop and alert evaluation arrive with their own tasks; today this runs ingestion.
+// Alert evaluation lives here rather than in the API for the same reason the dedupe state is
+// shared: alerts must be raised whether or not anyone has a browser open.
 package main
 
 import (
@@ -17,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/musashi0x/trade-for-life/apps/api/internal/alerts"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/binance"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/cache"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/config"
@@ -106,12 +108,18 @@ func run() error {
 		Logger: logger,
 	})
 
+	deduper := alerts.NewDeduper(alerts.DeduperOptions{Redis: redis.Client, Logger: logger})
+
 	scanStore := store.NewScanStore(db)
 	scan := scanloop.New(scanloop.Options{
-		Store:   scanStore,
-		Candles: scanloop.NewCachedCandles(klineCache, client),
-		Budget:  budget,
-		Logger:  logger,
+		Store:    scanStore,
+		Candles:  scanloop.NewCachedCandles(klineCache, client),
+		Budget:   budget,
+		Logger:   logger,
+		Accounts: store.NewAlertEvalStore(db),
+		Deduper:  deduper,
+		// No sink yet: alerts are decided, deduped, and counted in the cycle summary, and
+		// discarded after that. The alert store and the SSE fan-out implement AlertSink.
 		Settings: scanner.Settings{
 			EmaPeriods:           scanEmaPeriods,
 			FormationWindow:      scanFormationWindow,

@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/musashi0x/trade-for-life/apps/api/internal/account"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/alerts"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/binance"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
@@ -92,7 +94,12 @@ func (s *fakeStore) savedCount() int {
 	return len(s.saved)
 }
 
-// fakeCandles serves a rising series long enough to classify.
+// fakeCandles serves a series that declined and has just turned up.
+//
+// A trend that has been running for three hundred candles classifies as established, and an
+// established trend never confirms — the rules require a forming member so a pair aligned for
+// weeks stops re-announcing itself. A freshly formed one is what makes an alert reachable at
+// all in a test.
 type fakeCandles struct {
 	mu     sync.Mutex
 	calls  int
@@ -112,10 +119,19 @@ func (c *fakeCandles) Series(
 	}
 
 	duration := timeframe.DurationMs()
-	const count = 300
+	const (
+		count = 300
+		// Ten rising candles put the alignment three candles back, inside the formation
+		// window; more and the trend reads as established.
+		rise = 10
+	)
+
 	candles := make([]indicators.Candle, count)
 	for i := range candles {
-		price := 100 + float64(i)
+		price := 200 - float64(i)*0.3
+		if i >= count-rise {
+			price = 200 - float64(count-rise)*0.3 + float64(i-(count-rise))*6
+		}
 		openTime := testNow.UnixMilli() - int64(count-i)*duration
 		candles[i] = indicators.Candle{
 			OpenTime:  openTime,
@@ -387,5 +403,301 @@ func TestCandleCloseOnlyEnqueues(t *testing.T) {
 	// Nothing was written, because the work happens on the loop's own goroutine.
 	if store.savedCount() != 0 {
 		t.Error("OnCandleClose performed the analysis inline")
+	}
+}
+
+type fakeAccounts struct {
+	mu       sync.Mutex
+	accounts []AlertAccount
+	err      error
+}
+
+func (a *fakeAccounts) AlertAccounts(context.Context) ([]AlertAccount, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.err != nil {
+		return nil, a.err
+	}
+	return append([]AlertAccount(nil), a.accounts...), nil
+}
+
+type sinkEntry struct {
+	owner     string
+	candidate alerts.Candidate
+	decision  alerts.Decision
+}
+
+type recordingSink struct {
+	mu      sync.Mutex
+	entries []sinkEntry
+}
+
+func (s *recordingSink) Alert(
+	_ context.Context, owner string, candidate alerts.Candidate, decision alerts.Decision,
+) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries = append(s.entries, sinkEntry{owner: owner, candidate: candidate, decision: decision})
+}
+
+func (s *recordingSink) delivered(owner string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var count int
+	for _, entry := range s.entries {
+		if entry.owner == owner && entry.decision.Deliver {
+			count++
+		}
+	}
+	return count
+}
+
+func (s *recordingSink) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.entries)
+}
+
+// watchlistOnlyAccount alerts solely on the symbols it picked out by hand.
+func watchlistOnlyAccount(owner string, symbols ...string) AlertAccount {
+	settings := account.DefaultSettings()
+	settings.AlertsWatchlistOnly = true
+	return AlertAccount{Owner: owner, Settings: settings, Watchlist: symbols}
+}
+
+func everySymbolAccount(owner string) AlertAccount {
+	return AlertAccount{Owner: owner, Settings: account.DefaultSettings()}
+}
+
+// testDeduper is the real deduper without Redis, which falls back to its in-process claim —
+// the same code path, so the grace period and the duplicate rule are exercised rather than
+// simulated.
+func testDeduper() *alerts.Deduper {
+	return alerts.NewDeduper(alerts.DeduperOptions{Now: func() time.Time { return testNow }})
+}
+
+func cycleSummary(t *testing.T, lines []map[string]any) map[string]any {
+	t.Helper()
+	var summary map[string]any
+	for _, line := range lines {
+		if line["msg"] == "scan cycle complete" {
+			summary = line
+		}
+	}
+	if summary == nil {
+		t.Fatal("no cycle summary was emitted")
+	}
+	return summary
+}
+
+// The scan is shared and the evaluation is not: the same symbol update raises different
+// alerts for two accounts with different settings and watchlists.
+func TestTheSameSymbolRaisesDifferentAlertsForDifferentAccounts(t *testing.T) {
+	store := newFakeStore("BTCUSDT", "ETHUSDT", "SOLUSDT")
+	accounts := &fakeAccounts{accounts: []AlertAccount{
+		everySymbolAccount("user_everything"),
+		watchlistOnlyAccount("user_watchlist", "BTCUSDT"),
+	}}
+	sink := &recordingSink{}
+	loop, _ := testLoop(t, store, &fakeCandles{}, Options{
+		Accounts: accounts, Deduper: testDeduper(), Sink: sink,
+	})
+
+	loop.cycle(context.Background())
+
+	if got := sink.delivered("user_everything"); got != 3 {
+		t.Errorf("the unrestricted account received %d alerts, want one per symbol", got)
+	}
+	if got := sink.delivered("user_watchlist"); got != 1 {
+		t.Errorf("the watchlist-only account received %d alerts, want only its own symbol", got)
+	}
+}
+
+// Every rule is transition-based, so a confirmation that merely persists must not re-raise.
+func TestAStandingConfirmationIsNotRaisedTwice(t *testing.T) {
+	store := newFakeStore("BTCUSDT", "ETHUSDT")
+	accounts := &fakeAccounts{accounts: []AlertAccount{everySymbolAccount("user_1")}}
+	sink := &recordingSink{}
+	loop, lines := testLoop(t, store, &fakeCandles{}, Options{
+		Accounts: accounts, Deduper: testDeduper(), Sink: sink,
+	})
+
+	loop.cycle(context.Background())
+	first := sink.delivered("user_1")
+	loop.cycle(context.Background())
+
+	if first == 0 {
+		t.Fatal("the first cycle raised nothing, so there is no transition to re-check")
+	}
+	if got := sink.delivered("user_1"); got != first {
+		t.Errorf("a second cycle raised %d more alerts for an unchanged confirmation", got-first)
+	}
+
+	summary := cycleSummary(t, lines())
+	if summary["alerts_raised"] != float64(0) {
+		t.Errorf("alerts_raised = %v on the repeat cycle, want 0", summary["alerts_raised"])
+	}
+}
+
+// A restart carries no previous state, so every standing confirmation reads as fresh. Without
+// the grace period a user sees a burst of alerts for moves they already missed.
+func TestTheStartupGracePeriodSuppressesTheFirstCycle(t *testing.T) {
+	store := newFakeStore("BTCUSDT", "ETHUSDT", "SOLUSDT")
+	accounts := &fakeAccounts{accounts: []AlertAccount{everySymbolAccount("user_1")}}
+	sink := &recordingSink{}
+	loop, lines := testLoop(t, store, &fakeCandles{}, Options{
+		Accounts: accounts, Deduper: testDeduper(), Sink: sink,
+	})
+
+	loop.seedFirstCycle(context.Background())
+
+	summary := cycleSummary(t, lines())
+	if summary["alerts_raised"] != float64(0) {
+		t.Errorf("alerts_raised = %v during the grace period, want 0", summary["alerts_raised"])
+	}
+	// A seeded alert describes market state from before the worker was watching, so recording
+	// it would put something in a user's history that did not happen to them.
+	if sink.count() != 0 {
+		t.Errorf("%d seeded alerts reached the sink, want none", sink.count())
+	}
+}
+
+// The same first cycle outside the grace period fires, which is what the grace period exists
+// to prevent.
+func TestWithoutTheGracePeriodTheFirstCycleFires(t *testing.T) {
+	store := newFakeStore("BTCUSDT", "ETHUSDT", "SOLUSDT")
+	accounts := &fakeAccounts{accounts: []AlertAccount{everySymbolAccount("user_1")}}
+	loop, lines := testLoop(t, store, &fakeCandles{}, Options{
+		Accounts: accounts, Deduper: testDeduper(), Sink: &recordingSink{},
+	})
+
+	loop.cycle(context.Background())
+
+	summary := cycleSummary(t, lines())
+	if summary["alerts_raised"] == float64(0) {
+		t.Error("the first cycle raised nothing, so the grace period test proves nothing")
+	}
+}
+
+// A cycle that returns early must not leave the worker silent forever.
+func TestTheGracePeriodEndsWhenTheFirstCycleIsCancelled(t *testing.T) {
+	store := newFakeStore("BTCUSDT")
+	deduper := testDeduper()
+	loop, _ := testLoop(t, store, &fakeCandles{}, Options{
+		Accounts: &fakeAccounts{accounts: []AlertAccount{everySymbolAccount("user_1")}},
+		Deduper:  deduper,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	loop.seedFirstCycle(ctx)
+
+	if deduper.Seeding() {
+		t.Error("a cancelled first cycle left the grace period in force")
+	}
+}
+
+// Cooldown and muted describe a real event the user was not shown; a duplicate and a seeded
+// alert describe nothing that happened to them.
+func TestOnlyDecisionsWorthKeepingReachTheSink(t *testing.T) {
+	store := newFakeStore("BTCUSDT")
+	muted := account.DefaultSettings()
+	muted.Muted = true
+	accounts := &fakeAccounts{accounts: []AlertAccount{
+		{Owner: "user_muted", Settings: muted},
+	}}
+	sink := &recordingSink{}
+	loop, _ := testLoop(t, store, &fakeCandles{}, Options{
+		Accounts: accounts, Deduper: testDeduper(), Sink: sink,
+	})
+
+	loop.cycle(context.Background())
+
+	sink.mu.Lock()
+	entries := append([]sinkEntry(nil), sink.entries...)
+	sink.mu.Unlock()
+
+	if len(entries) != 1 {
+		t.Fatalf("the sink received %d entries, want the one suppression worth recording", len(entries))
+	}
+	if entries[0].decision.Reason != alerts.ReasonMuted {
+		t.Errorf("reason = %q, want %q", entries[0].decision.Reason, alerts.ReasonMuted)
+	}
+}
+
+// The map would otherwise grow with every pair that ever passed the volume floor, and this
+// process runs for weeks.
+func TestPreviousStateIsDroppedForSymbolsThatLeaveTheScanSet(t *testing.T) {
+	store := newFakeStore("BTCUSDT", "ETHUSDT")
+	loop, _ := testLoop(t, store, &fakeCandles{}, Options{
+		Accounts: &fakeAccounts{accounts: []AlertAccount{everySymbolAccount("user_1")}},
+		Deduper:  testDeduper(),
+	})
+
+	loop.cycle(context.Background())
+
+	loop.stateMu.Lock()
+	tracked := len(loop.states)
+	loop.stateMu.Unlock()
+	if tracked != 2 {
+		t.Fatalf("tracked %d symbols after a cycle, want 2", tracked)
+	}
+
+	store.mu.Lock()
+	store.symbols = []string{"BTCUSDT"}
+	store.mu.Unlock()
+
+	if err := loop.refreshScanSet(context.Background()); err != nil {
+		t.Fatalf("refresh scan set: %v", err)
+	}
+
+	loop.stateMu.Lock()
+	defer loop.stateMu.Unlock()
+	if len(loop.states) != 1 {
+		t.Errorf("tracked %d symbols after the set shrank, want 1", len(loop.states))
+	}
+	if _, kept := loop.states["ETHUSDT"]; kept {
+		t.Error("state was kept for a symbol that left the scan set")
+	}
+}
+
+// A failed read of the accounts must not take the screener down with it.
+func TestAFailedAccountRefreshStillScans(t *testing.T) {
+	store := newFakeStore("BTCUSDT", "ETHUSDT")
+	accounts := &fakeAccounts{err: fmt.Errorf("postgres unavailable")}
+	loop, _ := testLoop(t, store, &fakeCandles{}, Options{
+		Accounts: accounts, Deduper: testDeduper(),
+	})
+
+	loop.cycle(context.Background())
+
+	if store.savedCount() != 2 {
+		t.Errorf("persisted %d results, want the full set", store.savedCount())
+	}
+}
+
+// A per-alert line at info across hundreds of symbols and many accounts would bury the
+// summary that is meant to be the record.
+func TestAlertEvaluationEmitsNoExtraLinesAtInfo(t *testing.T) {
+	store := newFakeStore("AAAUSDT", "BBBUSDT", "CCCUSDT", "DDDUSDT", "EEEUSDT")
+	accounts := &fakeAccounts{accounts: []AlertAccount{
+		everySymbolAccount("user_1"), everySymbolAccount("user_2"),
+	}}
+	loop, lines := testLoop(t, store, &fakeCandles{}, Options{
+		Accounts: accounts, Deduper: testDeduper(), Sink: &recordingSink{},
+	})
+
+	loop.cycle(context.Background())
+
+	var atInfoOrAbove int
+	for _, line := range lines() {
+		if level, _ := line["level"].(string); level != "DEBUG" {
+			atInfoOrAbove++
+		}
+	}
+
+	// The scan-set refresh line and the cycle summary, whatever ten alerts were raised.
+	if atInfoOrAbove > 2 {
+		t.Errorf("a cycle raising ten alerts emitted %d non-debug lines, want at most 2", atInfoOrAbove)
 	}
 }

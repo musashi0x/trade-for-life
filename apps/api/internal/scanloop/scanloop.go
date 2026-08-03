@@ -16,6 +16,7 @@ import (
 	"encoding/hex"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/binance"
@@ -75,6 +76,13 @@ type Options struct {
 	Logger  *slog.Logger
 	Now     func() time.Time
 
+	// Accounts and Deduper together switch alert evaluation on. Without both the loop is the
+	// screener alone, which is what the tests that only exercise scanning run with.
+	Accounts Accounts
+	Deduper  Deduper
+	// Sink defaults to discarding decisions, so a worker without persistence still scans.
+	Sink AlertSink
+
 	// Settings are the system-wide scan settings. Deliberately not per-account: results are
 	// computed once and each account's enabled timeframes filter them, so two users with
 	// different timeframes still share one computation.
@@ -96,6 +104,20 @@ type Loop struct {
 	logger   *slog.Logger
 	now      func() time.Time
 	settings scanner.Settings
+
+	accounts Accounts
+	deduper  Deduper
+	sink     AlertSink
+	// accountSnapshot is the per-account configuration the sweep evaluates against. An atomic
+	// pointer rather than a locked field: every symbol of every cycle reads it, and it is
+	// replaced once per cycle.
+	accountSnapshot atomic.Pointer[accountSet]
+
+	// stateMu guards states, separately from mu: the sweep's workers touch it for every
+	// symbol, and sharing a lock with the scan set would make them contend with the status
+	// endpoint.
+	stateMu sync.Mutex
+	states  map[string]symbolState
 
 	minQuoteVolume float64
 	maxSymbols     int
@@ -138,6 +160,9 @@ func New(opts Options) *Loop {
 	if len(opts.Settings.EnabledTimeframes) == 0 {
 		opts.Settings.EnabledTimeframes = indicators.TimeframeOrder
 	}
+	if opts.Sink == nil {
+		opts.Sink = nopAlertSink{}
+	}
 
 	return &Loop{
 		store:          opts.Store,
@@ -146,6 +171,10 @@ func New(opts Options) *Loop {
 		logger:         opts.Logger,
 		now:            opts.Now,
 		settings:       opts.Settings,
+		accounts:       opts.Accounts,
+		deduper:        opts.Deduper,
+		sink:           opts.Sink,
+		states:         map[string]symbolState{},
 		minQuoteVolume: opts.MinQuoteVolume24h,
 		maxSymbols:     opts.MaxScanSymbols,
 		interval:       opts.CycleInterval,
@@ -183,7 +212,7 @@ func (l *Loop) Run(ctx context.Context) error {
 
 	// One cycle up front, so a restart does not leave the screener empty for a full
 	// interval.
-	l.cycle(ctx)
+	l.seedFirstCycle(ctx)
 
 	ticker := time.NewTicker(l.interval)
 	defer ticker.Stop()
@@ -197,6 +226,23 @@ func (l *Loop) Run(ctx context.Context) error {
 			l.cycle(ctx)
 		}
 	}
+}
+
+// seedFirstCycle runs the first sweep inside the alert grace period.
+//
+// A restart carries no previous state, so every confirmation currently standing reads as a
+// fresh transition; delivering those shows a user a burst of alerts for moves they already
+// missed. The period is ended in a defer, because a first cycle that returns early — a
+// cancelled context, a panic in a worker — would otherwise leave the worker silent forever.
+func (l *Loop) seedFirstCycle(ctx context.Context) {
+	if l.deduper == nil {
+		l.cycle(ctx)
+		return
+	}
+
+	l.deduper.BeginSeeding()
+	defer l.deduper.EndSeeding()
+	l.cycle(ctx)
 }
 
 // runCloses recomputes symbols as their candles close.

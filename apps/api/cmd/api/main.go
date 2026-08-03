@@ -20,6 +20,7 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/accountapi"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/alertapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/auth"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/binance"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/cache"
@@ -87,6 +88,9 @@ func run() error {
 	budget := binance.NewBudget(redis.Client, binance.BudgetOptions{Logger: logger})
 	klineCache := binance.NewKlineCache(redis.Client, logger, time.Now)
 	binanceClient := binance.NewClient(binance.ClientOptions{Budget: budget, Logger: logger})
+
+	// Shared between the endpoints that read history and the sweeper that bounds it.
+	alertStore := store.NewAlertStore(db)
 
 	e := httpx.NewEcho(logger)
 
@@ -189,10 +193,34 @@ func run() error {
 			Store:  store.NewAccountStore(db),
 			Logger: logger,
 		}).Register(authenticated)
+
+		alertapi.New(alertapi.Options{
+			Store:  alertStore,
+			Logger: logger,
+		}).Register(authenticated)
 	} else {
 		logger.Warn("clerk is not configured; account endpoints are not mounted",
 			slog.String("variable", "CLERK_SECRET_KEY"))
 	}
+
+	// Alert retention. It runs here rather than in the worker because the API is the process
+	// that is always up, and the sweep is an idempotent DELETE that does not need the
+	// worker's exclusivity — replicas coordinate through an advisory lock in the store. It
+	// is unconditional: the table grows whether or not this build serves the endpoints that
+	// read it.
+	sweeper, err := alertapi.NewSweeper(alertapi.SweeperOptions{
+		Pruner:    alertStore,
+		Retention: cfg.AlertRetention,
+		Logger:    logger,
+	})
+	if err != nil {
+		return err
+	}
+	go func() {
+		if err := sweeper.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			logger.Warn("alert retention stopped", slog.String("error", err.Error()))
+		}
+	}()
 
 	server := &http.Server{
 		Addr:    fmt.Sprintf(":%d", cfg.Port),

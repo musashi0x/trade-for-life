@@ -6,13 +6,25 @@ package dbgen
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type Querier interface {
 	AddWatchlistSymbol(ctx context.Context, arg AddWatchlistSymbolParams) error
 	CountEligibleSymbols(ctx context.Context) (int64, error)
 	CountScanResults(ctx context.Context) (int64, error)
+	// Suppressed rows are excluded: a suppressed alert is by definition one the user was never
+	// shown, and counting it as unread would put a badge on something muting was meant to
+	// withhold.
+	CountUnreadAlerts(ctx context.Context, clerkUserID string) (int64, error)
 	CountWatchlistSymbols(ctx context.Context, clerkUserID string) (int64, error)
+	// The retention sweep, one bounded batch at a time.
+	//
+	// An unbounded DELETE over an expired set would hold row locks across all of it and write
+	// one enormous WAL record while the worker is trying to insert into the same table. Oldest
+	// first so each batch stays contiguous in alerts_fired_at_idx.
+	DeleteAlertsOlderThan(ctx context.Context, arg DeleteAlertsOlderThanParams) (int64, error)
 	// Drops rows for symbols no longer in the scan set, so a delisted pair stops appearing in
 	// the screener rather than sitting there frozen at its last computed state.
 	DeleteScanResultsOutsideSet(ctx context.Context, dollar_1 []string) error
@@ -32,6 +44,29 @@ type Querier interface {
 	// Used by the first-sign-in migration to tell "never saved anything" from "saved and then
 	// cleared", which the prompt must not conflate.
 	HasUserSettings(ctx context.Context, clerkUserID string) (bool, error)
+	// Queries backing persisted alert history, per-user read state, and the retention sweep.
+	//
+	// Every account-scoped statement filters on clerk_user_id in the statement itself rather
+	// than by the caller remembering to. A query that could return or update another account's
+	// alert is one forgotten WHERE clause away from being a data leak, so the constraint lives
+	// here.
+	// fired_at is left to its DEFAULT NOW() rather than accepted as a parameter: the raise time
+	// is what history is ordered and expired by, and a writer with a skewed clock supplying its
+	// own would reorder a user's feed and hide rows behind the retention cutoff early.
+	InsertAlert(ctx context.Context, arg InsertAlertParams) (Alert, error)
+	// One page of history, newest first.
+	//
+	// The keyset is (fired_at, id) — the sort key itself, compared as a row. Paginating on a
+	// column the ORDER BY does not use is precisely how pages repeat and skip rows, and fired_at
+	// alone is not unique: one transaction raising several alerts stamps them all with the same
+	// NOW(), so id is the tie-break that makes the order total.
+	//
+	// Deliberately not seq. seq's ordering is only trustworthy while a single writer holds it —
+	// see the column comment in 00001 — and that promise is spent on the event stream, whose
+	// cursor never looks back. History is re-readable from the top, so it does not need to
+	// borrow the same guarantee and does not add a second thing to fix if alert writing is ever
+	// sharded.
+	ListAlerts(ctx context.Context, arg ListAlertsParams) ([]Alert, error)
 	ListEligibleSymbols(ctx context.Context, arg ListEligibleSymbolsParams) ([]Symbol, error)
 	// Reads the whole screener. The set is a few hundred rows, so it is returned in one query
 	// and filtered per account in the API rather than paginated — pagination over a list the
@@ -43,10 +78,19 @@ type Querier interface {
 	// timeframes. Accounts that have never saved settings fall back to the default set rather
 	// than being dropped, or their watchlist would silently receive no live updates.
 	ListWatchlistSubscriptions(ctx context.Context) ([]ListWatchlistSubscriptionsRow, error)
+	// COALESCE rather than a read_at IS NULL guard, so a repeated mark-read is a no-op that
+	// still reports the row as found. Without it a retry could not be told apart from an id
+	// belonging to somebody else, which is the one case that must answer 404.
+	MarkAlertRead(ctx context.Context, arg MarkAlertReadParams) (pgtype.UUID, error)
+	MarkAlertsRead(ctx context.Context, arg MarkAlertsReadParams) (int64, error)
+	MarkAllAlertsRead(ctx context.Context, clerkUserID string) (int64, error)
 	// Delisted pairs are marked ineligible rather than deleted, so historical alerts that
 	// reference them still resolve.
 	MarkSymbolsIneligible(ctx context.Context, dollar_1 []string) error
 	RemoveWatchlistSymbol(ctx context.Context, arg RemoveWatchlistSymbolParams) error
+	// Taken by the sweep so that several API replicas running the same ticker do not delete the
+	// same rows at once. Transaction-scoped, so a replica that dies mid-sweep releases it.
+	TryAlertRetentionLock(ctx context.Context, lockKey int64) (bool, error)
 	// Queries backing server-side scanning.
 	//
 	// Results are shared: one row per symbol, with each account's enabled timeframes applied as

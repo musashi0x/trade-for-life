@@ -48,6 +48,8 @@ func (l *Loop) refreshScanSet(ctx context.Context) error {
 	l.truncated = truncated
 	l.mu.Unlock()
 
+	l.pruneStates(symbols)
+
 	if previous != len(symbols) {
 		l.logger.Info("scan set refreshed",
 			slog.Int("symbols", len(symbols)),
@@ -88,13 +90,25 @@ func (l *Loop) cycle(ctx context.Context) {
 			slog.String("error", err.Error()))
 	}
 
+	if l.accounts != nil {
+		if err := l.refreshAccounts(ctx); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			// Not fatal: the previous snapshot still evaluates alerts and the next cycle
+			// retries. Only a first cycle that fails here evaluates against nothing.
+			logger.Warn("alert account refresh failed, evaluating against the previous snapshot",
+				slog.String("error", err.Error()))
+		}
+	}
+
 	l.mu.Lock()
 	symbols := append([]string(nil), l.scanSet...)
 	info := l.info
 	l.mu.Unlock()
 
-	var scanned, errored atomic.Int64
-	l.sweep(ctx, symbols, info, cycleID, &scanned, &errored)
+	var scanned, errored, raised atomic.Int64
+	l.sweep(ctx, symbols, info, cycleID, &scanned, &errored, &raised)
 
 	if ctx.Err() != nil {
 		return
@@ -109,10 +123,10 @@ func (l *Loop) cycle(ctx context.Context) {
 		slog.Int64("scan_duration_ms", l.now().Sub(start).Milliseconds()),
 		slog.Int64("symbols_scanned", scanned.Load()),
 		slog.Int64("symbols_errored", errored.Load()),
-		// Alerts are raised by the evaluator that arrives with its own group. Emitted now
-		// rather than added later so the summary's shape does not change under a query
-		// someone has already written.
-		slog.Int("alerts_raised", 0),
+		// Delivered alerts, not candidates: a candidate the deduper dropped as a duplicate or
+		// held back on cooldown was not raised at anyone, and counting it here would make the
+		// number disagree with what a user saw.
+		slog.Int64("alerts_raised", raised.Load()),
 		slog.Bool("truncated", truncated),
 	}
 	if l.budget != nil {
@@ -133,7 +147,7 @@ func (l *Loop) sweep(
 	symbols []string,
 	info map[string]scanner.SymbolInfo,
 	cycleID string,
-	scanned, errored *atomic.Int64,
+	scanned, errored, raised *atomic.Int64,
 ) {
 	if len(symbols) == 0 {
 		return
@@ -155,11 +169,13 @@ func (l *Loop) sweep(
 				if ctx.Err() != nil {
 					return
 				}
-				if l.analyzeAndStore(ctx, symbol, info[symbol], cycleID) {
+				ok, delivered := l.analyzeAndStore(ctx, symbol, info[symbol], cycleID)
+				if ok {
 					scanned.Add(1)
 				} else {
 					errored.Add(1)
 				}
+				raised.Add(int64(delivered))
 			}
 		}()
 	}
@@ -196,14 +212,14 @@ func (l *Loop) recompute(ctx context.Context, symbol string) {
 	l.analyzeAndStore(ctx, symbol, symbolInfo, "")
 }
 
-// analyzeAndStore evaluates one symbol and persists the row. It reports whether the symbol
-// was analysed successfully.
+// analyzeAndStore evaluates one symbol, raises its alerts, and persists the row. It reports
+// whether the symbol was analysed successfully and how many alerts were delivered.
 func (l *Loop) analyzeAndStore(
 	ctx context.Context,
 	symbol string,
 	info scanner.SymbolInfo,
 	cycleID string,
-) bool {
+) (bool, int) {
 	series := make(map[indicators.Timeframe][]indicators.Candle, len(l.settings.EnabledTimeframes))
 	newest := make(map[indicators.Timeframe]int64, len(l.settings.EnabledTimeframes))
 
@@ -211,7 +227,7 @@ func (l *Loop) analyzeAndStore(
 		candles, err := l.candles.Series(ctx, symbol, timeframe)
 		if err != nil {
 			if ctx.Err() != nil {
-				return false
+				return false, 0
 			}
 			// One failing symbol must not abort the cycle. Debug rather than warn: the
 			// client already reports upstream failures with an occurrence count, and a
@@ -222,7 +238,7 @@ func (l *Loop) analyzeAndStore(
 				slog.String("timeframe", string(timeframe)),
 				slog.String("error", err.Error()),
 			)
-			return false
+			return false, 0
 		}
 		if len(candles) == 0 {
 			continue
@@ -232,7 +248,7 @@ func (l *Loop) analyzeAndStore(
 	}
 
 	if len(series) == 0 {
-		return false
+		return false, 0
 	}
 
 	analysis, err := scanner.AnalyzeSymbol(series, l.settings, 0)
@@ -244,8 +260,12 @@ func (l *Loop) analyzeAndStore(
 			slog.String("symbol", symbol),
 			slog.String("error", err.Error()),
 		)
-		return false
+		return false, 0
 	}
+
+	// Alerts are decided from the analysis rather than from the stored row, so a database
+	// problem on the screener costs the row and not also the alert it raised.
+	delivered := l.evaluateAlerts(ctx, symbol, analysis)
 
 	row := scanner.BuildScanResult(info, analysis.Analyses, l.now().UnixMilli(), analysis.Mtf)
 
@@ -255,14 +275,14 @@ func (l *Loop) analyzeAndStore(
 		CycleID:              cycleID,
 	}); err != nil {
 		if ctx.Err() != nil {
-			return false
+			return false, delivered
 		}
 		logging.FromContext(ctx).Error("could not persist a scan result",
 			slog.String("symbol", symbol),
 			slog.String("error", err.Error()),
 		)
-		return false
+		return false, delivered
 	}
 
-	return true
+	return true, delivered
 }
