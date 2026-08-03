@@ -359,6 +359,14 @@ describe('ScanEngine candle-close path', () => {
     await vi.advanceTimersByTimeAsync(100);
     expect(engine.getResults()).toHaveLength(0);
 
+    // Non-forming symbols stay out of the screener list but remain resolvable for the
+    // workstation watchlist / focus pane.
+    const known = engine.getKnownResult('MOVEUSDT');
+    expect(known).not.toBeNull();
+    expect(known!.symbol).toBe('MOVEUSDT');
+    expect(known!.formingTimeframes).toHaveLength(0);
+    expect(engine.getKnownResults().map((r) => r.symbol)).toContain('MOVEUSDT');
+
     // Now push closed candles that rally hard enough to flip the whole ribbon.
     let last: SymbolUpdate | null = null;
     let openTime = Date.now();

@@ -1,29 +1,67 @@
 @import 'tailwindcss';
 
 @theme {
+  --color-page: #07090d;
   --color-surface: #0b0e13;
+  --color-panel: #0e1319;
   --color-surface-raised: #141922;
   --color-surface-hover: #1c222d;
+  --color-row-hover: #141b24;
+  --color-row-sel: #151d27;
   --color-border-subtle: #232b38;
+  --color-border-strong: #2b3442;
+  --color-border-focus: #3d4657;
+  --color-hairline: #12171f;
   --color-text-primary: #e6eaf2;
+  --color-text-strong: #cfd6e4;
+  --color-text-secondary: #a7b1c2;
   --color-text-muted: #8b95a7;
+  --color-text-dim: #6b7688;
+  --color-text-faint: #4d5768;
+  --color-text-ghost: #5c6678;
   --color-up: #16c784;
   --color-down: #ea3943;
   --color-accent: #4c8dff;
+  --color-accent-hover: #7aabff;
   --color-warn: #f0b90b;
+  --color-warn-border: #5a4a15;
+  --color-warn-bg: #241f10;
+  --color-spark-mid: #333c4a;
+  --color-chart-grid: #151c25;
+  --color-overlay: rgba(4, 6, 9, 0.72);
 }
 
 html {
   color-scheme: dark;
+  height: 100%;
+  overflow: hidden;
 }
 
 body {
-  background-color: var(--color-surface);
+  height: 100%;
+  overflow: hidden;
+  margin: 0;
+  background-color: var(--color-page);
   color: var(--color-text-primary);
   font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Clerk (and similar) often wrap the tree in a root div — keep the height chain intact. */
+body > div {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 /* Numeric table columns stay aligned as prices update in place. */
 .tabular {
   font-variant-numeric: tabular-nums;
+}
+
+/* Workstation monospace metrics (prices, ages, ladder). */
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }

@@ -1,0 +1,352 @@
+'use client';
+
+import { useMemo, useState } from 'react';
+import type { ScanResult, ScannerSettings } from '@/types';
+import { sortResults } from '@/lib/scanner/results';
+import {
+  ageColor,
+  formatAge,
+  formatChange,
+  formatPrice,
+  formatVolume,
+} from '@/lib/ui/format';
+import { primaryAnalysis, rowDirectionColor } from '@/lib/ui/ladder';
+import { LadderColumnHeader, TimeframeLadder } from './TimeframeLadder';
+import { RibbonSpark } from './RibbonSpark';
+
+export type ListTab = 'confirmed' | 'forming' | 'watch' | 'all';
+
+const TABS: { id: ListTab; label: string }[] = [
+  { id: 'confirmed', label: 'CONFIRMED' },
+  { id: 'forming', label: 'FORMING' },
+  { id: 'watch', label: 'WATCHLIST' },
+  { id: 'all', label: 'ALL' },
+];
+
+/**
+ * Middle column: dense result list with tab filters, freshness filter, and
+ * row selection that drives the focus pane.
+ */
+export function ResultList({
+  results,
+  knownResults,
+  watchlist,
+  settings,
+  selectedSymbol,
+  onSelect,
+  onToggleWatch,
+  progressNote,
+}: {
+  /** Forming screener rows (confirmed + unconfirmed). */
+  results: ScanResult[];
+  /**
+   * Last-known rows for every classified symbol. Used by the watchlist tab so a watched
+   * pair that is not currently forming still appears with its ladder and ribbon.
+   */
+  knownResults: ScanResult[];
+  watchlist: string[];
+  settings: ScannerSettings;
+  selectedSymbol: string | null;
+  onSelect: (symbol: string) => void;
+  onToggleWatch: (symbol: string) => void;
+  /** Footer counts from the latest scan cycle. */
+  progressNote?: string;
+}) {
+  const [tab, setTab] = useState<ListTab>('confirmed');
+  const [freshMax, setFreshMax] = useState<number | null>(null);
+  const [search, setSearch] = useState('');
+  const [direction, setDirection] = useState<'UP' | 'DOWN' | ''>('');
+
+  const knownBySymbol = useMemo(() => {
+    const map = new Map<string, ScanResult>();
+    for (const row of knownResults) map.set(row.symbol, row);
+    // Forming list is the freshest view mid-sweep — prefer it when both exist.
+    for (const row of results) map.set(row.symbol, row);
+    return map;
+  }, [knownResults, results]);
+
+  const counts = useMemo(() => {
+    const confirmed = results.filter((r) => r.mtf).length;
+    const forming = results.filter((r) => !r.mtf).length;
+    return {
+      confirmed,
+      forming,
+      watch: watchlist.length,
+      all: results.length,
+    };
+  }, [results, watchlist]);
+
+  const rows = useMemo(() => {
+    const q = search.trim().toUpperCase();
+    let list: ScanResult[];
+
+    switch (tab) {
+      case 'confirmed':
+        list = results.filter((r) => r.mtf);
+        break;
+      case 'forming':
+        list = results.filter((r) => !r.mtf);
+        break;
+      case 'watch': {
+        // Every watched symbol that the engine has classified, forming or not.
+        list = watchlist
+          .map((symbol) => knownBySymbol.get(symbol))
+          .filter((row): row is ScanResult => row !== undefined);
+        break;
+      }
+      case 'all':
+      default:
+        list = results;
+        break;
+    }
+
+    if (q) list = list.filter((r) => r.symbol.includes(q) || r.baseAsset.includes(q));
+
+    if (direction) {
+      list = list.filter((r) => {
+        if (r.mtf) return r.mtf.direction === direction;
+        const tf = r.formingTimeframes[0];
+        if (!tf) return false;
+        const a = r.analyses[tf];
+        if (!a) return false;
+        return direction === 'UP'
+          ? a.state === 'FORMING_UP' || a.state === 'ESTABLISHED_UP'
+          : a.state === 'FORMING_DOWN' || a.state === 'ESTABLISHED_DOWN';
+      });
+    }
+
+    if (freshMax !== null) {
+      list = list.filter((r) => {
+        const age =
+          r.mtf?.freshestCandlesSinceAlignment ?? r.freshestCandlesSinceAlignment;
+        return age !== null && age !== undefined && age <= freshMax;
+      });
+    }
+
+    return sortResults(list, 'recency');
+  }, [results, tab, watchlist, search, direction, freshMax, knownBySymbol]);
+
+  return (
+    <section className="flex h-full min-h-0 flex-col bg-[var(--color-surface)]">
+      <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-[var(--color-border-subtle)] px-2 py-1.5">
+        {TABS.map((t) => {
+          const active = tab === t.id;
+          const count = counts[t.id];
+          return (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setTab(t.id)}
+              className={[
+                'inline-flex items-center gap-1.5 rounded px-2 py-1 mono text-[10px]',
+                active
+                  ? 'bg-[var(--color-surface-hover)] text-[var(--color-text-primary)]'
+                  : 'text-[var(--color-text-ghost)] hover:text-[var(--color-text-muted)]',
+              ].join(' ')}
+            >
+              {t.label}
+              <span className="text-[var(--color-text-faint)]">{count}</span>
+            </button>
+          );
+        })}
+
+        <div className="ml-auto flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setFreshMax((v) => (v === 3 ? null : 3))}
+            className={[
+              'rounded border px-2 py-0.5 mono text-[10px]',
+              freshMax === 3
+                ? 'border-[var(--color-border-focus)] bg-[var(--color-surface-hover)] text-[var(--color-text-primary)]'
+                : 'border-[var(--color-border-subtle)] text-[var(--color-text-ghost)]',
+            ].join(' ')}
+          >
+            FRESH ≤3c
+          </button>
+          <select
+            aria-label="Filter by direction"
+            value={direction}
+            onChange={(e) => setDirection(e.target.value as 'UP' | 'DOWN' | '')}
+            className="rounded border border-[var(--color-border-subtle)] bg-[var(--color-panel)] px-1.5 py-0.5 text-[10px] text-[var(--color-text-muted)]"
+          >
+            <option value="">Both</option>
+            <option value="UP">▲ UP</option>
+            <option value="DOWN">▼ DOWN</option>
+          </select>
+          <input
+            type="search"
+            placeholder="Symbol"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            aria-label="Search symbol"
+            className="w-24 rounded border border-[var(--color-border-subtle)] bg-[var(--color-panel)] px-2 py-0.5 text-[11px] text-[var(--color-text-primary)] placeholder:text-[var(--color-text-faint)]"
+          />
+          <span className="mono text-[10px] text-[var(--color-text-dim)]">
+            {rows.length} shown · sorted by freshness
+          </span>
+        </div>
+      </div>
+
+      <div
+        className="grid shrink-0 items-center gap-2 border-b border-[var(--color-border-subtle)] bg-[var(--color-panel)] px-3 py-1.5 text-[9px] font-semibold tracking-[0.1em] text-[var(--color-text-dim)]"
+        style={{
+          gridTemplateColumns: '18px 88px 82px 58px 58px 80px minmax(148px,1fr) 48px',
+        }}
+      >
+        <span />
+        <span>SYMBOL</span>
+        <span className="text-right">PRICE</span>
+        <span className="text-right">24H</span>
+        <span className="text-right">VOL</span>
+        <span>RIBBON</span>
+        <span>
+          <LadderColumnHeader />
+        </span>
+        <span className="text-right">FRESH</span>
+      </div>
+
+      <ul className="min-h-0 flex-1 overflow-y-auto">
+        {rows.length === 0 ? (
+          <li className="px-4 py-10 text-center text-[12px] text-[var(--color-text-faint)]">
+            No pairs match. {progressNote ?? 'Try another tab or clear filters.'}
+          </li>
+        ) : (
+          rows.map((row) => (
+            <ResultRow
+              key={row.symbol}
+              row={row}
+              settings={settings}
+              watched={watchlist.includes(row.symbol)}
+              selected={selectedSymbol === row.symbol}
+              onSelect={() => onSelect(row.symbol)}
+              onToggleWatch={() => onToggleWatch(row.symbol)}
+            />
+          ))
+        )}
+      </ul>
+
+      {progressNote && (
+        <footer className="shrink-0 border-t border-[var(--color-border-subtle)] px-3 py-1.5 mono text-[10px] text-[var(--color-text-faint)]">
+          {progressNote}
+        </footer>
+      )}
+    </section>
+  );
+}
+
+function ResultRow({
+  row,
+  settings,
+  watched,
+  selected,
+  onSelect,
+  onToggleWatch,
+}: {
+  row: ScanResult;
+  settings: ScannerSettings;
+  watched: boolean;
+  selected: boolean;
+  onSelect: () => void;
+  onToggleWatch: () => void;
+}) {
+  const analysis = primaryAnalysis(row, settings.anchorTimeframe);
+  const dirColor = rowDirectionColor(row);
+  const age =
+    row.mtf?.freshestCandlesSinceAlignment ?? row.freshestCandlesSinceAlignment;
+  const ageSaturated =
+    row.formingTimeframes.some((tf) => row.analyses[tf]?.alignment.saturated) ?? false;
+
+  return (
+    <li
+      className={[
+        'grid items-center gap-2 border-b border-[var(--color-hairline)] px-3 py-1.5 transition-colors',
+        selected ? 'bg-[var(--color-row-sel)]' : 'hover:bg-[var(--color-row-hover)]',
+      ].join(' ')}
+      style={{
+        gridTemplateColumns: '18px 88px 82px 58px 58px 80px minmax(148px,1fr) 48px',
+      }}
+    >
+      <button
+        type="button"
+        onClick={onToggleWatch}
+        aria-pressed={watched}
+        aria-label={watched ? `Unwatch ${row.symbol}` : `Watch ${row.symbol}`}
+        className={[
+          'text-[12px]',
+          watched
+            ? 'text-[var(--color-warn)]'
+            : 'text-[var(--color-text-faint)] hover:text-[var(--color-text-muted)]',
+        ].join(' ')}
+      >
+        {watched ? '★' : '☆'}
+      </button>
+
+      <button
+        type="button"
+        onClick={onSelect}
+        className="min-w-0 text-left"
+        aria-current={selected ? 'true' : undefined}
+      >
+        <span className="mono block truncate text-[12px] font-semibold text-[var(--color-text-primary)]">
+          {row.baseAsset}
+        </span>
+        <span className="mono text-[9px] text-[var(--color-text-faint)]">{row.quoteAsset}</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={onSelect}
+        className="mono text-right text-[11px] tabular text-[var(--color-text-primary)]"
+      >
+        {formatPrice(row.lastPrice)}
+      </button>
+
+      <button
+        type="button"
+        onClick={onSelect}
+        className="mono text-right text-[11px] tabular"
+        style={{
+          color:
+            row.priceChangePercent24h >= 0 ? 'var(--color-up)' : 'var(--color-down)',
+        }}
+      >
+        {formatChange(row.priceChangePercent24h)}
+      </button>
+
+      <button
+        type="button"
+        onClick={onSelect}
+        className="mono text-right text-[11px] tabular text-[var(--color-text-muted)]"
+      >
+        {formatVolume(row.quoteVolume24h)}
+      </button>
+
+      <button type="button" onClick={onSelect} className="flex justify-start">
+        <RibbonSpark
+          emaValues={analysis?.emaValues ?? []}
+          lastClose={analysis?.lastClose ?? row.lastPrice}
+          color={dirColor}
+          width={72}
+          height={20}
+        />
+      </button>
+
+      <button type="button" onClick={onSelect} className="min-w-0 overflow-hidden text-left">
+        <TimeframeLadder
+          analyses={row.analyses}
+          anchor={settings.anchorTimeframe}
+          size="sm"
+        />
+      </button>
+
+      <button
+        type="button"
+        onClick={onSelect}
+        className="mono text-right text-[11px] tabular"
+        style={{ color: ageColor(age) }}
+      >
+        {formatAge(age, ageSaturated)}
+      </button>
+    </li>
+  );
+}

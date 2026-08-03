@@ -1,46 +1,211 @@
 'use client';
 
-import { useEffect } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useScanner } from '@/hooks/useScanner';
 import { AccountBar } from './AccountBar';
 import { MigrationPrompt } from './MigrationPrompt';
-import { ScreenerTable } from './ScreenerTable';
 import { StatusBar } from './StatusBar';
-import { WatchlistPanel } from './WatchlistPanel';
-import { AlertFeed } from './AlertFeed';
-import { SettingsPanel } from './SettingsPanel';
+import { FocusPane } from './workstation/FocusPane';
+import { ResultList } from './workstation/ResultList';
+import { SettingsModal } from './workstation/SettingsModal';
+import { TriagePanel } from './workstation/TriagePanel';
 
+/**
+ * Workstation shell (design direction 1B): triage · list · focus.
+ *
+ * Data sources (all live via `useScanner`):
+ * - Forming list → client ScanEngine → MarketDataClient (`/v1/universe`, `/v1/klines`)
+ * - Known catalog → same engine (watchlist / focus when not forming)
+ * - Alerts → client alert engine on sweep + watchlist stream closes
+ * - Watchlist / settings → accountStore (localStorage or Clerk-backed API)
+ * - Status weight / degraded → `/v1/status`
+ * - Server scan freshness (optional) → `/v1/scan` when NEXT_PUBLIC_SERVER_SCAN=true
+ */
 export function ScannerApp() {
   const scanner = useScanner();
   const { start } = scanner;
+
+  /** Explicit user/alert selection. When null, fall back to the freshest forming row. */
+  const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   useEffect(() => {
     start();
   }, [start]);
 
+  const freshestForming = useMemo(() => {
+    if (scanner.results.length === 0) return null;
+    return [...scanner.results].sort((a, b) => {
+      const aSince = a.freshestCandlesSinceAlignment ?? Number.MAX_SAFE_INTEGER;
+      const bSince = b.freshestCandlesSinceAlignment ?? Number.MAX_SAFE_INTEGER;
+      if (aSince !== bSince) return aSince - bSince;
+      return b.quoteVolume24h - a.quoteVolume24h;
+    })[0]!.symbol;
+  }, [scanner.results]);
+
+  // Prefer explicit selection; otherwise show the freshest forming row so focus is not blank.
+  const activeSymbol = selectedSymbol ?? freshestForming;
+
+  // Prefer forming results, fall back to last-known catalog (alert focus, watchlist).
+  const selectedRow = useMemo(() => {
+    if (!activeSymbol) return null;
+    return (
+      scanner.results.find((r) => r.symbol === activeSymbol) ??
+      scanner.knownResults.find((r) => r.symbol === activeSymbol) ??
+      null
+    );
+  }, [scanner.results, scanner.knownResults, activeSymbol]);
+
+  const focusSymbol = useCallback((symbol: string) => {
+    setSelectedSymbol(symbol.trim().toUpperCase());
+  }, []);
+
+  // Keyboard: J/K move selection among current forming results, W toggles watch, S settings.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (e.key === ',' && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        setSettingsOpen(true);
+        return;
+      }
+
+      if ((e.key === 's' || e.key === 'S') && !e.metaKey && !e.ctrlKey) {
+        setSettingsOpen((v) => !v);
+        return;
+      }
+
+      if (e.key === 'w' || e.key === 'W') {
+        if (activeSymbol) scanner.toggleWatch(activeSymbol);
+        return;
+      }
+
+      if (e.key !== 'j' && e.key !== 'J' && e.key !== 'k' && e.key !== 'K') return;
+      if (scanner.results.length === 0) return;
+
+      const sorted = [...scanner.results].sort((a, b) => {
+        const aSince = a.freshestCandlesSinceAlignment ?? Number.MAX_SAFE_INTEGER;
+        const bSince = b.freshestCandlesSinceAlignment ?? Number.MAX_SAFE_INTEGER;
+        if (aSince !== bSince) return aSince - bSince;
+        return b.quoteVolume24h - a.quoteVolume24h;
+      });
+
+      const idx = activeSymbol
+        ? sorted.findIndex((r) => r.symbol === activeSymbol)
+        : -1;
+      const delta = e.key === 'j' || e.key === 'J' ? 1 : -1;
+      const next = sorted[(idx + delta + sorted.length) % sorted.length];
+      if (next) setSelectedSymbol(next.symbol);
+    };
+
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [scanner, activeSymbol]);
+
+  const progressNote = useMemo(() => {
+    const p = scanner.progress;
+    const confirmed = scanner.results.filter((r) => r.mtf).length;
+    const forming = scanner.results.length - confirmed;
+    const parts = [`${confirmed} confirmed`, `${forming} forming`];
+    if (p.lastCompletedAt !== null) {
+      parts.push(`${p.excludedNotForming} not forming`);
+      parts.push(`${p.excludedInsufficientHistory} short history`);
+    }
+    return parts.join(' · ');
+  }, [scanner.progress, scanner.results]);
+
+  const paused = scanner.progress.phase === 'paused';
+  const apiOnline = scanner.api !== null;
+  const weight = scanner.api?.upstream?.budget;
+
   return (
-    <main className="mx-auto flex max-w-[100rem] flex-col gap-4 p-4">
-      <header className="flex flex-wrap items-baseline gap-3">
-        <h1 className="text-xl font-semibold">EMA Trend Scanner</h1>
-        <p className="text-sm text-[var(--color-text-muted)]">
-          Binance USDT spot · EMA {scanner.settings.emaPeriods.join('/')} · confirms on{' '}
-          {scanner.settings.minAlignedTimeframes}+ timeframes including{' '}
-          {scanner.settings.anchorTimeframe}
-        </p>
-        <AccountBar />
+    <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-[var(--color-page)]">
+      <header className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-[var(--color-border-subtle)] bg-[var(--color-panel)] px-3 py-2">
+        <div className="flex items-baseline gap-2">
+          <h1 className="text-[13px] font-semibold tracking-[0.04em]">EMA TREND SCANNER</h1>
+          <span className="mono text-[10px] text-[var(--color-text-faint)]">
+            {scanner.settings.emaPeriods.join('·')} · anchor {scanner.settings.anchorTimeframe} ·
+            confirm {scanner.settings.minAlignedTimeframes}+
+          </span>
+        </div>
+
+        {scanner.settings.muted && (
+          <span className="rounded border border-[var(--color-warn-border)] bg-[var(--color-warn-bg)] px-1.5 py-0.5 text-[10px] text-[var(--color-warn)]">
+            MUTED
+          </span>
+        )}
+
+        {!apiOnline && scanner.progress.phase !== 'idle' && (
+          <span className="rounded border border-[var(--color-warn-border)] bg-[var(--color-warn-bg)] px-1.5 py-0.5 text-[10px] text-[var(--color-warn)]">
+            API not connected
+          </span>
+        )}
+
+        {weight && (
+          <span className="hidden mono text-[10px] text-[var(--color-text-faint)] md:inline">
+            weight {weight.usedWeight}/{weight.ceiling}
+          </span>
+        )}
+
+        <span className="hidden text-[10px] text-[var(--color-text-faint)] lg:inline">
+          J/K row · W watch · S settings
+        </span>
+
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={paused ? scanner.resume : scanner.pause}
+            className="rounded border border-[var(--color-border-subtle)] px-2 py-1 text-[11px] text-[var(--color-text-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]"
+          >
+            {paused ? 'Resume' : 'Pause'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(true)}
+            className="rounded border border-[var(--color-border-subtle)] px-2 py-1 text-[11px] text-[var(--color-text-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]"
+          >
+            Settings
+          </button>
+          <AccountBar />
+        </div>
       </header>
 
-      <MigrationPrompt
-        mode={scanner.storage.mode}
-        accountEmpty={scanner.storage.accountEmpty}
-        loading={scanner.storage.loading}
-      />
+      <div className="shrink-0 border-b border-[var(--color-border-subtle)]">
+        <StatusBar
+          progress={scanner.progress}
+          universeSize={scanner.universeSize}
+          api={scanner.api}
+          serverScan={scanner.serverScan}
+          connection={scanner.connection}
+          errorCount={scanner.errors.length}
+          onPause={scanner.pause}
+          onResume={scanner.resume}
+        />
+      </div>
+
+      <div className="shrink-0 px-3 pt-2">
+        <MigrationPrompt
+          mode={scanner.storage.mode}
+          accountEmpty={scanner.storage.accountEmpty}
+          loading={scanner.storage.loading}
+        />
+      </div>
 
       {scanner.banner && (
         <div
           role="status"
           className={[
-            'flex items-center gap-3 rounded border px-3 py-2 text-sm',
+            'mx-3 mt-2 flex shrink-0 items-center gap-3 rounded border px-3 py-2 text-sm',
             scanner.banner.kind === 'error'
               ? 'border-[var(--color-down)] text-[var(--color-down)]'
               : scanner.banner.kind === 'warn'
@@ -59,49 +224,60 @@ export function ScannerApp() {
         </div>
       )}
 
-      <StatusBar
-        progress={scanner.progress}
-        universeSize={scanner.universeSize}
-        api={scanner.api}
-        serverScan={scanner.serverScan}
-        connection={scanner.connection}
-        errorCount={scanner.errors.length}
-        onPause={scanner.pause}
-        onResume={scanner.resume}
-      />
-
-      <div className="grid grid-cols-[minmax(0,1fr)] gap-4 lg:grid-cols-[minmax(0,1fr)_22rem]">
-        <ScreenerTable
-          results={scanner.results}
-          watchlist={scanner.watchlist}
-          onToggleWatch={scanner.toggleWatch}
-        />
-
-        <aside className="flex flex-col gap-4">
-          <WatchlistPanel
+      {/*
+        One constrained grid row: minmax(0,1fr) so columns share the remaining viewport
+        height and scroll inside, instead of growing the document past the footer.
+      */}
+      <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)] overflow-hidden lg:grid-cols-[minmax(240px,300px)_minmax(0,1fr)_minmax(300px,460px)]">
+        <div className="min-h-0 overflow-hidden max-lg:max-h-[32vh] lg:max-h-none">
+          <TriagePanel
+            alerts={scanner.alerts}
             watchlist={scanner.watchlist}
-            results={scanner.results}
-            settings={scanner.settings}
+            onFocus={focusSymbol}
             onToggleWatch={scanner.toggleWatch}
+            onClear={scanner.clearAlerts}
           />
-          <AlertFeed alerts={scanner.alerts} onClear={scanner.clearAlerts} />
-          <SettingsPanel
+        </div>
+        <div className="min-h-0 overflow-hidden">
+          <ResultList
+            results={scanner.results}
+            knownResults={scanner.knownResults}
+            watchlist={scanner.watchlist}
             settings={scanner.settings}
-            permission={scanner.notificationPermission}
-            onChange={scanner.updateSettings}
-            onEnableNotifications={() => void scanner.enableNotifications()}
-            onImport={scanner.importState}
-            exportState={scanner.exportState}
+            selectedSymbol={activeSymbol}
+            onSelect={focusSymbol}
+            onToggleWatch={scanner.toggleWatch}
+            progressNote={progressNote}
           />
-        </aside>
+        </div>
+        <div className="min-h-0 overflow-hidden max-lg:max-h-[40vh] lg:max-h-none">
+          <FocusPane
+            row={selectedRow}
+            settings={scanner.settings}
+            watched={
+              activeSymbol !== null && scanner.watchlist.includes(activeSymbol)
+            }
+            onToggleWatch={scanner.toggleWatch}
+            pendingSymbol={selectedRow ? null : activeSymbol}
+          />
+        </div>
       </div>
 
-      <footer className="rounded border border-[var(--color-border-subtle)] px-3 py-2 text-xs text-[var(--color-text-muted)]">
-        This tool reports technical indicator states from public Binance market data. It is not
-        financial advice and its signals are not trading recommendations. Alerts are visual only —
-        there is no sound channel, so an alert reaches you outside this tab only when browser
-        notifications are enabled.
+      <footer className="shrink-0 border-t border-[var(--color-border-subtle)] bg-[var(--color-page)] px-3 py-1.5 text-[10px] text-[var(--color-text-faint)]">
+        Indicator states from public Binance market data via the Go API. Not financial advice.
+        Alerts are visual only — browser notifications required for out-of-tab delivery.
       </footer>
-    </main>
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        settings={scanner.settings}
+        permission={scanner.notificationPermission}
+        onChange={scanner.updateSettings}
+        onEnableNotifications={() => void scanner.enableNotifications()}
+        onImport={scanner.importState}
+        exportState={scanner.exportState}
+      />
+    </div>
   );
 }

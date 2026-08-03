@@ -155,6 +155,42 @@ export class ScanEngine {
     return [...this.results.values()];
   }
 
+  /**
+   * Last-known row for a symbol even when it is not forming (and therefore absent from
+   * `getResults`). The workstation needs this for the watchlist tab and for focusing an
+   * alert on a pair that has already left the forming list.
+   */
+  getKnownResult(symbol: string): ScanResult | null {
+    const analyses = this.analysesBySymbol.get(symbol);
+    if (!analyses) return this.results.get(symbol) ?? null;
+
+    const info =
+      this.universe.find((s) => s.symbol === symbol) ??
+      this.results.get(symbol) ??
+      null;
+    if (!info) return null;
+
+    return buildScanResult(
+      info,
+      analyses,
+      this.now(),
+      this.mtfBySymbol.get(symbol) ?? null,
+    );
+  }
+
+  /**
+   * Every symbol the engine has classified this session, forming or not. Used to resolve
+   * focus/watchlist without re-scanning.
+   */
+  getKnownResults(): ScanResult[] {
+    const out: ScanResult[] = [];
+    for (const symbol of this.analysesBySymbol.keys()) {
+      const row = this.getKnownResult(symbol);
+      if (row) out.push(row);
+    }
+    return out;
+  }
+
   getAnalysis(symbol: string, timeframe: Timeframe): TimeframeAnalysis | undefined {
     return this.analysesBySymbol.get(symbol)?.[timeframe];
   }
@@ -337,6 +373,13 @@ export class ScanEngine {
 
       this.setProgress({ phase: 'idle', lastCompletedAt: this.now() });
       this.callbacks.onCycleComplete(this.getResults());
+    } catch (error) {
+      // A failure that took down the whole sweep rather than one symbol — in practice the
+      // universe fetch, which runs before any per-symbol error handling exists. Reporting
+      // it here is what keeps the UI from sitting on `scanning` forever, and stops the
+      // rejection from escaping the `void this.tick()` callers as an unhandled one.
+      this.setProgress({ phase: 'idle' });
+      this.callbacks.onError?.(error instanceof Error ? error.message : 'scan cycle failed');
     } finally {
       this.cycleRunning = false;
     }

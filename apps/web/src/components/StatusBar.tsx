@@ -57,22 +57,22 @@ export function StatusBar({
   const degraded = upstream?.degraded ?? [];
 
   return (
-    <section className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded border border-[var(--color-border-subtle)] bg-[var(--color-surface-raised)] px-3 py-2 text-sm">
+    <section className="flex flex-wrap items-center gap-x-3 gap-y-1 bg-[var(--color-panel)] px-3 py-1.5 text-[11px]">
       <button
         type="button"
         onClick={paused ? onResume : onPause}
-        className="rounded border border-[var(--color-border-subtle)] px-2 py-1 hover:bg-[var(--color-surface-hover)]"
+        className="rounded border border-[var(--color-border-subtle)] px-2 py-0.5 text-[11px] hover:bg-[var(--color-surface-hover)]"
       >
-        {paused ? 'Resume scan' : 'Pause scan'}
+        {paused ? 'Resume' : 'Pause'}
       </button>
 
-      <span className="text-[var(--color-text-muted)]">
+      <span className="mono text-[var(--color-text-muted)]">
         {scanning
           ? `Scanning ${progress.processed}/${progress.total}`
           : `Last scan ${relativeTime(progress.lastCompletedAt)}`}
       </span>
 
-      <span className="text-[var(--color-text-muted)]">{universeSize} pairs</span>
+      <span className="mono text-[var(--color-text-muted)]">{universeSize} pairs</span>
 
       <span
         className={

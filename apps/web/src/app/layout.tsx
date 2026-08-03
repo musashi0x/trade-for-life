@@ -67,13 +67,20 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   return (
     <ClerkProvider>
       <html lang="en">
-        <body className="min-h-screen antialiased">
+        <body className="h-full overflow-hidden antialiased">
           {/*
             Inside the provider rather than around it: a boundary above ClerkProvider would
             have no session when it rendered its fallback, and the fallback is shown at the
             exact moment the app is least able to re-establish one.
           */}
-          <ErrorBoundary>{children}</ErrorBoundary>
+          {/*
+            h-full overflow-hidden: the scanner is a fixed viewport shell (header + columns +
+            footer). Page-level scroll would let the disclaimer footer drift into empty space
+            under the app; only triage / list / focus panes scroll internally.
+          */}
+          <ErrorBoundary>
+            <div className="flex h-full min-h-0 flex-col overflow-hidden">{children}</div>
+          </ErrorBoundary>
         </body>
       </html>
     </ClerkProvider>

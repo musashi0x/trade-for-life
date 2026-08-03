@@ -38,6 +38,28 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * A request that never produced a response.
+ *
+ * `fetch` reports the API being down, DNS failing, and a CORS refusal as the same opaque
+ * `TypeError: Failed to fetch`, with no way to tell them apart from script. The two causes
+ * worth naming are the ones a developer hits daily, so the message names both rather than
+ * guessing which one it was.
+ */
+export class NetworkError extends Error {
+  constructor(
+    readonly url: string,
+    cause: unknown,
+  ) {
+    super(
+      `could not reach the API at ${url} — check that it is running and that this page's ` +
+        `origin is listed in the API's WEB_ORIGINS`,
+      { cause },
+    );
+    this.name = 'NetworkError';
+  }
+}
+
 export interface ApiClientState {
   inFlight: number;
   queued: number;
@@ -243,9 +265,15 @@ export class MarketDataClient {
     for (let attempt = 0; attempt < REQUEST_MAX_RETRIES; attempt++) {
       try {
         return await this.queue.schedule(async () => {
-          const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-            headers: { accept: 'application/json' },
-          });
+          const url = `${this.baseUrl}${path}`;
+          let response: Response;
+          try {
+            response = await this.fetchImpl(url, {
+              headers: { accept: 'application/json' },
+            });
+          } catch (cause) {
+            throw new NetworkError(url, cause);
+          }
 
           if (response.ok) return (await response.json()) as T;
 

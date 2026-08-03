@@ -37,7 +37,18 @@ export interface ScannerBanner {
 }
 
 export interface UseScannerValue {
+  /**
+   * Forming screener rows (the middle-column default list). Symbols that are not forming
+   * a trend are omitted — use `resolveResult` / `knownResults` for those.
+   */
   results: ScanResult[];
+  /**
+   * Last-known row for every symbol classified this session, forming or not. Powers the
+   * watchlist tab and focus pane when a pair leaves the forming list.
+   */
+  knownResults: ScanResult[];
+  /** Look up one symbol's last-known row (forming or not). */
+  resolveResult: (symbol: string) => ScanResult | null;
   progress: ScanProgress;
   universeSize: number;
   /** Client-side request state plus the backend's own view of upstream health. */
@@ -87,6 +98,7 @@ export function useScanner(): UseScannerValue {
   const persisted: PersistedState = store.state;
 
   const [results, setResults] = useState<ScanResult[]>([]);
+  const [knownResults, setKnownResults] = useState<ScanResult[]>([]);
   const [progress, setProgress] = useState<ScanProgress>({
     phase: 'idle',
     processed: 0,
@@ -129,6 +141,20 @@ export function useScanner(): UseScannerValue {
   const streamRef = useRef<KlineStream | null>(null);
   const deduperRef = useRef<AlertDeduper>(new AlertDeduper());
   const clientRef = useRef<MarketDataClient | null>(null);
+
+  /** Pull forming + known catalogs from the engine in one place so every path stays aligned. */
+  const publishEngineState = useCallback((engine: ScanEngine) => {
+    setResults(engine.getResults());
+    setKnownResults(engine.getKnownResults());
+  }, []);
+
+  const resolveResult = useCallback((symbol: string): ScanResult | null => {
+    const upper = symbol.trim().toUpperCase();
+    // Prefer the live engine when mounted; fall back to the last published catalog.
+    const live = engineRef.current?.getKnownResult(upper);
+    if (live) return live;
+    return knownResults.find((r) => r.symbol === upper) ?? null;
+  }, [knownResults]);
 
   const pushAlert = useCallback((alert: Alert) => {
     setAlerts((current) => [alert, ...current].slice(0, MAX_FEED_ENTRIES));
@@ -190,12 +216,15 @@ export function useScanner(): UseScannerValue {
       client,
       cache,
       callbacks: {
+        // Streaming rows during the sweep: forming list only. Rebuilding the full known
+        // catalog per symbol would be O(n²) on a cold start; the catalog is refreshed at
+        // cycle end and on every candle-close (watchlist path).
         onResult: () => setResults(engine.getResults()),
         // The sweep, not just the stream, must feed the alert engine: only watchlist
         // symbols are streamed, so main-screen confirmations arrive on this path.
         onSymbolUpdate: raiseAlerts,
         onProgress: setProgress,
-        onCycleComplete: (list) => setResults(list),
+        onCycleComplete: () => publishEngineState(engine),
         onUniverseChange: (universe) => setUniverseSize(universe.length),
         onError: (message) => setErrors((current) => [message, ...current].slice(0, 50)),
       },
@@ -207,7 +236,7 @@ export function useScanner(): UseScannerValue {
         // `applyClosedCandle` commits through the same path as the sweep, which fires
         // `onSymbolUpdate` for us; nothing extra to raise here.
         engine.applyClosedCandle(symbol, timeframe, candle);
-        setResults(engine.getResults());
+        publishEngineState(engine);
       },
       onStatusChange: setConnection,
       onReconnected: () => {
@@ -237,7 +266,7 @@ export function useScanner(): UseScannerValue {
       engineRef.current = null;
       streamRef.current = null;
     };
-  }, [raiseAlerts]);
+  }, [raiseAlerts, publishEngineState]);
 
   // Keep stream subscriptions aligned with the watchlist and enabled timeframes.
   useEffect(() => {
@@ -334,6 +363,8 @@ export function useScanner(): UseScannerValue {
   return useMemo(
     () => ({
       results,
+      knownResults,
+      resolveResult,
       progress,
       universeSize,
       api,
@@ -359,6 +390,8 @@ export function useScanner(): UseScannerValue {
     }),
     [
       results,
+      knownResults,
+      resolveResult,
       progress,
       universeSize,
       api,
