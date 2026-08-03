@@ -201,6 +201,51 @@ func newControlFrame(method string, streams []string, id int64) ControlFrame {
 	return ControlFrame{Method: method, Params: streams, ID: id}
 }
 
+// ControlError is the failure Binance reports for a rejected control frame.
+type ControlError struct {
+	Code int    `json:"code"`
+	Msg  string `json:"msg"`
+}
+
+func (e *ControlError) Error() string {
+	return fmt.Sprintf("binance rejected the request: %s (code %d)", e.Msg, e.Code)
+}
+
+// ControlResponse is Binance's reply to a SUBSCRIBE or UNSUBSCRIBE.
+//
+// Success is `{"result":null,"id":N}` and failure is `{"error":{...},"id":N}`. Both arrive
+// on the same socket as the data frames.
+type ControlResponse struct {
+	ID    int64
+	Error *ControlError
+}
+
+// controlResponseEnvelope distinguishes a control reply from a data frame.
+type controlResponseEnvelope struct {
+	// Stream is present on data frames and absent on control replies, which is what
+	// separates the two.
+	Stream string          `json:"stream"`
+	ID     *int64          `json:"id"`
+	Result json.RawMessage `json:"result"`
+	Error  *ControlError   `json:"error"`
+}
+
+// ParseControlResponse reports whether a frame is a reply to a control request.
+//
+// Discarding these was a real gap: a rejected subscription looks exactly like a stream that
+// happens to be quiet, so a whole shard could carry nothing and report itself healthy.
+func ParseControlResponse(payload []byte) (ControlResponse, bool) {
+	var envelope controlResponseEnvelope
+	if err := json.Unmarshal(payload, &envelope); err != nil {
+		return ControlResponse{}, false
+	}
+	// A data frame carries a stream name; a control reply carries an id and no stream.
+	if envelope.Stream != "" || envelope.ID == nil {
+		return ControlResponse{}, false
+	}
+	return ControlResponse{ID: *envelope.ID, Error: envelope.Error}, true
+}
+
 func (s Subscription) String() string {
 	return fmt.Sprintf("%s@%s", s.Symbol, s.Timeframe)
 }

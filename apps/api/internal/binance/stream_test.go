@@ -484,6 +484,134 @@ func TestPingIsAnsweredWithAPong(t *testing.T) {
 	}
 }
 
+// A rejected SUBSCRIBE must not leave the shard believing the subscription exists.
+//
+// Without this, a shard carries a stream that delivers nothing while reporting itself
+// healthy — indistinguishable from a quiet market. Rolling the optimistic bookkeeping back
+// makes the next reconciliation ask again, so the failure is self-healing rather than
+// permanent.
+func TestRejectedSubscribeIsRetriedOnTheNextReconcile(t *testing.T) {
+	recorder := &connRecorder{}
+	stream := newTestStream(t, recorder, binance.StreamOptions{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go stream.Run(ctx)
+
+	_ = stream.Reconcile(ctx, []binance.Subscription{{Symbol: "BTCUSDT", Timeframe: indicators.TF1h}})
+
+	waitFor(t, "the connection", func() bool { return recorder.count() >= 1 })
+	conn := recorder.at(0)
+	waitFor(t, "the SUBSCRIBE", func() bool { return len(conn.controlFrames()) >= 1 })
+
+	subscribeID := conn.controlFrames()[0].ID
+
+	// Binance rejects it.
+	conn.frames <- []byte(fmt.Sprintf(
+		`{"error":{"code":-1121,"msg":"Invalid symbol."},"id":%d}`, subscribeID))
+
+	// The next reconciliation with an unchanged desired set must re-send it, because the
+	// shard no longer believes it is subscribed.
+	waitFor(t, "the retry", func() bool {
+		_ = stream.Reconcile(ctx, []binance.Subscription{
+			{Symbol: "BTCUSDT", Timeframe: indicators.TF1h},
+		})
+		frames := conn.controlFrames()
+		for _, frame := range frames[1:] {
+			if frame.Method == "SUBSCRIBE" {
+				for _, name := range frame.Params {
+					if name == "btcusdt@kline_1h" {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	})
+}
+
+// An acknowledged SUBSCRIBE must not be re-sent, or every reconciliation would resubscribe
+// everything and burn through the control-message rate limit.
+func TestAcknowledgedSubscribeIsNotResent(t *testing.T) {
+	recorder := &connRecorder{}
+	stream := newTestStream(t, recorder, binance.StreamOptions{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go stream.Run(ctx)
+
+	desired := []binance.Subscription{{Symbol: "BTCUSDT", Timeframe: indicators.TF1h}}
+	_ = stream.Reconcile(ctx, desired)
+
+	waitFor(t, "the connection", func() bool { return recorder.count() >= 1 })
+	conn := recorder.at(0)
+	waitFor(t, "the SUBSCRIBE", func() bool { return len(conn.controlFrames()) >= 1 })
+
+	conn.frames <- []byte(fmt.Sprintf(`{"result":null,"id":%d}`, conn.controlFrames()[0].ID))
+
+	// Give the acknowledgement time to land, then reconcile repeatedly with no change.
+	waitFor(t, "the acknowledgement to be processed", func() bool {
+		return len(stream.Subscriptions()) == 1
+	})
+	for i := 0; i < 5; i++ {
+		_ = stream.Reconcile(ctx, desired)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	if got := len(conn.controlFrames()); got != 1 {
+		t.Errorf("control frames = %d, want 1 — an acknowledged subscription was re-sent", got)
+	}
+}
+
+// A rejected UNSUBSCRIBE means the stream is still live upstream, so the shard must keep
+// believing it is subscribed and try again — otherwise it silently keeps receiving a stream
+// nobody wants.
+func TestRejectedUnsubscribeIsRetried(t *testing.T) {
+	recorder := &connRecorder{}
+	stream := newTestStream(t, recorder, binance.StreamOptions{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go stream.Run(ctx)
+
+	_ = stream.Reconcile(ctx, []binance.Subscription{{Symbol: "BTCUSDT", Timeframe: indicators.TF1h}})
+	waitFor(t, "the connection", func() bool { return recorder.count() >= 1 })
+	conn := recorder.at(0)
+	waitFor(t, "the SUBSCRIBE", func() bool { return len(conn.controlFrames()) >= 1 })
+	conn.frames <- []byte(fmt.Sprintf(`{"result":null,"id":%d}`, conn.controlFrames()[0].ID))
+
+	// Now drop it, and have Binance reject the removal.
+	waitFor(t, "the UNSUBSCRIBE", func() bool {
+		_ = stream.Reconcile(ctx, nil)
+		for _, frame := range conn.controlFrames() {
+			if frame.Method == "UNSUBSCRIBE" {
+				return true
+			}
+		}
+		return false
+	})
+
+	var unsubscribeID int64
+	for _, frame := range conn.controlFrames() {
+		if frame.Method == "UNSUBSCRIBE" {
+			unsubscribeID = frame.ID
+		}
+	}
+	conn.frames <- []byte(fmt.Sprintf(
+		`{"error":{"code":-1121,"msg":"Invalid symbol."},"id":%d}`, unsubscribeID))
+
+	waitFor(t, "the UNSUBSCRIBE retry", func() bool {
+		_ = stream.Reconcile(ctx, nil)
+		count := 0
+		for _, frame := range conn.controlFrames() {
+			if frame.Method == "UNSUBSCRIBE" {
+				count++
+			}
+		}
+		return count >= 2
+	})
+}
+
 // A shard with nothing to carry must not hold an idle connection open.
 func TestEmptySubscriptionSetHoldsNoConnection(t *testing.T) {
 	recorder := &connRecorder{}

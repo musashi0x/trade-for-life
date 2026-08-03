@@ -65,3 +65,54 @@ func TestCapturedFrameWithAnUnsupportedIntervalIsDropped(t *testing.T) {
 		t.Error("a 1m frame was accepted but 1m is not a supported timeframe")
 	}
 }
+
+// The success reply, captured verbatim from a live SUBSCRIBE.
+const liveControlAck = `{"result":null,"id":1}`
+
+func TestParseControlResponse(t *testing.T) {
+	t.Run("acknowledgement", func(t *testing.T) {
+		response, ok := binance.ParseControlResponse([]byte(liveControlAck))
+		if !ok {
+			t.Fatal("a real acknowledgement was not recognised as a control response")
+		}
+		if response.ID != 1 {
+			t.Errorf("ID = %d, want 1", response.ID)
+		}
+		if response.Error != nil {
+			t.Errorf("Error = %v, want nil on a success reply", response.Error)
+		}
+	})
+
+	t.Run("rejection", func(t *testing.T) {
+		response, ok := binance.ParseControlResponse(
+			[]byte(`{"error":{"code":-1121,"msg":"Invalid symbol."},"id":7}`))
+		if !ok {
+			t.Fatal("a rejection was not recognised as a control response")
+		}
+		if response.ID != 7 {
+			t.Errorf("ID = %d, want 7", response.ID)
+		}
+		if response.Error == nil {
+			t.Fatal("Error = nil on a rejection")
+		}
+		if response.Error.Code != -1121 || response.Error.Msg != "Invalid symbol." {
+			t.Errorf("Error = %+v", response.Error)
+		}
+	})
+
+	// A data frame must not be mistaken for a control reply, or every candle close would
+	// be swallowed by the control path instead of delivered.
+	t.Run("data frame is not a control response", func(t *testing.T) {
+		if _, ok := binance.ParseControlResponse([]byte(liveClosedFrame)); ok {
+			t.Error("a kline data frame was treated as a control response")
+		}
+	})
+
+	t.Run("junk", func(t *testing.T) {
+		for _, payload := range []string{`{not json`, `{"stream":"x","data":{}}`, `{}`} {
+			if _, ok := binance.ParseControlResponse([]byte(payload)); ok {
+				t.Errorf("%s was treated as a control response", payload)
+			}
+		}
+	})
+}

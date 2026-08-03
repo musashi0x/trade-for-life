@@ -278,11 +278,20 @@ type shard struct {
 	// desired between a reconciliation and the next successful write, and is reset on
 	// disconnect because a new connection starts with nothing subscribed.
 	live map[string]struct{}
-	conn WSConn
+	// pending tracks control frames written but not yet answered, so a rejection can be
+	// attributed to the streams it was asking about.
+	pending map[int64]pendingControl
+	conn    WSConn
 
 	connected atomic.Bool
 	// wake carries reconciliation requests to the run loop when no connection is up yet.
 	wake chan struct{}
+}
+
+// pendingControl is one written-but-unanswered control frame.
+type pendingControl struct {
+	method  string
+	streams []string
 }
 
 func newShard(index int, parent *Stream) *shard {
@@ -291,8 +300,78 @@ func newShard(index int, parent *Stream) *shard {
 		parent:  parent,
 		desired: map[string]Subscription{},
 		live:    map[string]struct{}{},
+		pending: map[int64]pendingControl{},
 		wake:    make(chan struct{}, 1),
 	}
+}
+
+// handleControlResponse resolves a reply and repairs the live set when the request was
+// rejected.
+//
+// Rolling the optimistic bookkeeping back is what makes this self-healing: the next
+// reconciliation sees the streams missing from live and asks for them again, rather than
+// believing a subscription exists that Binance refused.
+func (sh *shard) handleControlResponse(response ControlResponse) {
+	sh.mu.Lock()
+	request, known := sh.pending[response.ID]
+	delete(sh.pending, response.ID)
+
+	if known && response.Error != nil {
+		switch request.method {
+		case "SUBSCRIBE":
+			// Never actually subscribed, so drop the optimistic entries.
+			for _, name := range request.streams {
+				delete(sh.live, name)
+			}
+		case "UNSUBSCRIBE":
+			// Still subscribed upstream, so restore them and let the next diff retry.
+			for _, name := range request.streams {
+				sh.live[name] = struct{}{}
+			}
+		}
+	}
+	sh.mu.Unlock()
+
+	if !known {
+		// A reply for a request from a previous connection, or one this shard never sent.
+		sh.parent.logger.Warn("unmatched control response",
+			slog.Int("shard", sh.index),
+			slog.Int64("request_id", response.ID),
+		)
+		return
+	}
+
+	if response.Error != nil {
+		// A rejected subscription means those streams deliver nothing, which needs a human
+		// if it persists — an invalid symbol will be rejected on every retry.
+		sh.parent.logger.Error("binance rejected a subscription request",
+			slog.Int("shard", sh.index),
+			slog.Int64("request_id", response.ID),
+			slog.String("method", request.method),
+			slog.Int("streams", len(request.streams)),
+			slog.Any("sample_streams", sampleStreams(request.streams)),
+			slog.Int("error_code", response.Error.Code),
+			slog.String("error_message", response.Error.Msg),
+		)
+		return
+	}
+
+	sh.parent.logger.Debug("control request acknowledged",
+		slog.Int("shard", sh.index),
+		slog.Int64("request_id", response.ID),
+		slog.String("method", request.method),
+		slog.Int("streams", len(request.streams)),
+	)
+}
+
+// sampleStreams bounds what a rejection logs. A shard can carry hundreds of streams, and
+// the whole list would dwarf every other line in the output.
+func sampleStreams(streams []string) []string {
+	const max = 5
+	if len(streams) <= max {
+		return streams
+	}
+	return streams[:max]
 }
 
 func (sh *shard) isConnected() bool { return sh.connected.Load() }
@@ -374,8 +453,19 @@ func (sh *shard) send(ctx context.Context, conn WSConn, method string, streams [
 	if err := conn.SetWriteDeadline(sh.parent.now().Add(writeTimeout)); err != nil {
 		return err
 	}
+
 	req := newControlFrame(method, streams, sh.parent.nextRequestID())
+
+	// Recorded before the write, so a reply that arrives while the write is still
+	// returning still finds its request.
+	sh.mu.Lock()
+	sh.pending[req.ID] = pendingControl{method: method, streams: streams}
+	sh.mu.Unlock()
+
 	if err := conn.WriteJSON(req); err != nil {
+		sh.mu.Lock()
+		delete(sh.pending, req.ID)
+		sh.mu.Unlock()
 		return fmt.Errorf("%s %d streams: %w", method, len(streams), err)
 	}
 	return ctx.Err()
@@ -469,6 +559,8 @@ func (sh *shard) connectAndRead(ctx context.Context, downtime time.Duration) (es
 		// survive this one. Keeping it would make the next reconciliation compute an
 		// empty diff and leave the shard silently receiving nothing.
 		sh.live = map[string]struct{}{}
+		// Replies for the dead connection's requests will never arrive.
+		sh.pending = map[int64]pendingControl{}
 		sh.mu.Unlock()
 		_ = conn.Close()
 	}()
@@ -527,9 +619,11 @@ func (sh *shard) connectAndRead(ctx context.Context, downtime time.Duration) (es
 			return true, err
 		}
 
-		// A malformed or non-candle frame is skipped rather than treated as fatal:
-		// Binance also sends subscription acknowledgements down this socket.
-		if event, ok := ParseCandleCloseMessage(payload); ok {
+		// Control replies share this socket with the data frames, and are checked first
+		// because a discarded rejection makes a dead subscription look like a quiet one.
+		if response, ok := ParseControlResponse(payload); ok {
+			sh.handleControlResponse(response)
+		} else if event, ok := ParseCandleCloseMessage(payload); ok {
 			sh.parent.onCandleClose(event)
 		}
 
