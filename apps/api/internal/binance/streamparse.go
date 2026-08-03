@@ -43,20 +43,82 @@ type CandleCloseEvent struct {
 type rawKlineMessage struct {
 	Stream string `json:"stream"`
 	Data   *struct {
-		Symbol string `json:"s"`
-		Kline  *struct {
-			OpenTime  int64  `json:"t"`
-			CloseTime int64  `json:"T"`
-			Interval  string `json:"i"`
-			Open      string `json:"o"`
-			High      string `json:"h"`
-			Low       string `json:"l"`
-			Close     string `json:"c"`
-			Volume    string `json:"v"`
-			// IsClosed is true only once the candle has finished.
-			IsClosed bool `json:"x"`
-		} `json:"k"`
+		Symbol string    `json:"s"`
+		Kline  *rawKline `json:"k"`
 	} `json:"data"`
+}
+
+// rawKline is Binance's kline object.
+//
+// It is decoded key by key rather than by struct tags, because encoding/json falls back to
+// CASE-INSENSITIVE field matching and Binance's kline uses single-letter keys where the
+// two cases mean different things:
+//
+//	"l" low (string)      vs "L" last trade id (number)
+//	"v" base volume       vs "V" taker buy base volume
+//	"q" quote volume      vs "Q" taker buy quote volume
+//	"t" open time         vs "T" close time
+//
+// With tag-based decoding, `L` binds to the `Low` field and fails with "cannot unmarshal
+// number into ... of type string", which rejects every frame. Worse, where both keys are
+// strings the later one silently overwrites the earlier: volume came back holding the
+// taker-buy figure, wrong by roughly a factor of two, with no error at all.
+type rawKline struct {
+	OpenTime  int64
+	CloseTime int64
+	Interval  string
+	Open      string
+	High      string
+	Low       string
+	Close     string
+	Volume    string
+	// IsClosed is true only once the candle has finished.
+	IsClosed bool
+}
+
+// UnmarshalJSON decodes the kline with exact, case-sensitive key lookup.
+func (k *rawKline) UnmarshalJSON(payload []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &fields); err != nil {
+		return err
+	}
+
+	get := func(key string, target any) error {
+		raw, ok := fields[key]
+		if !ok {
+			return nil
+		}
+		return json.Unmarshal(raw, target)
+	}
+
+	if err := get("t", &k.OpenTime); err != nil {
+		return fmt.Errorf("kline open time: %w", err)
+	}
+	if err := get("T", &k.CloseTime); err != nil {
+		return fmt.Errorf("kline close time: %w", err)
+	}
+	if err := get("i", &k.Interval); err != nil {
+		return fmt.Errorf("kline interval: %w", err)
+	}
+	if err := get("o", &k.Open); err != nil {
+		return fmt.Errorf("kline open: %w", err)
+	}
+	if err := get("h", &k.High); err != nil {
+		return fmt.Errorf("kline high: %w", err)
+	}
+	if err := get("l", &k.Low); err != nil {
+		return fmt.Errorf("kline low: %w", err)
+	}
+	if err := get("c", &k.Close); err != nil {
+		return fmt.Errorf("kline close: %w", err)
+	}
+	if err := get("v", &k.Volume); err != nil {
+		return fmt.Errorf("kline volume: %w", err)
+	}
+	if err := get("x", &k.IsClosed); err != nil {
+		return fmt.Errorf("kline closed flag: %w", err)
+	}
+	return nil
 }
 
 // ParseCandleCloseMessage converts a closed-candle frame.

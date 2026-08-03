@@ -9,7 +9,9 @@ import (
 )
 
 type Querier interface {
+	AddWatchlistSymbol(ctx context.Context, arg AddWatchlistSymbolParams) error
 	CountEligibleSymbols(ctx context.Context) (int64, error)
+	CountWatchlistSymbols(ctx context.Context, clerkUserID string) (int64, error)
 	// Queries for the shared symbol universe.
 	//
 	// The per-account queries — watchlists, settings, alerts — arrive with the tasks that
@@ -17,9 +19,16 @@ type Querier interface {
 	// rather than an empty placeholder.
 	GetSymbol(ctx context.Context, symbol string) (Symbol, error)
 	ListEligibleSymbols(ctx context.Context, arg ListEligibleSymbolsParams) ([]Symbol, error)
+	ListWatchlist(ctx context.Context, clerkUserID string) ([]string, error)
+	// Queries backing live stream subscriptions.
+	// Returns one row per watched symbol per account, carrying that account's enabled
+	// timeframes. Accounts that have never saved settings fall back to the default set rather
+	// than being dropped, or their watchlist would silently receive no live updates.
+	ListWatchlistSubscriptions(ctx context.Context) ([]ListWatchlistSubscriptionsRow, error)
 	// Delisted pairs are marked ineligible rather than deleted, so historical alerts that
 	// reference them still resolve.
 	MarkSymbolsIneligible(ctx context.Context, dollar_1 []string) error
+	RemoveWatchlistSymbol(ctx context.Context, arg RemoveWatchlistSymbolParams) error
 	UpsertSymbol(ctx context.Context, arg UpsertSymbolParams) error
 }
 

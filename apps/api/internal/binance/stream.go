@@ -14,16 +14,21 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// Binance caps a single connection at 1024 streams. The scan set alone can reach a few
-// hundred symbols across five timeframes, so one connection cannot hold the whole
+// Binance caps a single connection at 1024 streams. The scan set alone reaches ~390
+// symbols across five timeframes — about 1950 streams — so one connection cannot hold the
 // subscription set and the streams are sharded across several.
 //
-// The per-shard cap is well under the documented limit: SUBSCRIBE frames carry the stream
-// names inline, and a shard near the cap produces control frames large enough to bump into
-// the message-rate limit during a large reconciliation.
+// The per-shard cap carries deliberate headroom over the mean rather than sitting just
+// above it. Hashing distributes unevenly: at 1950 streams over 16 shards the mean is ~122,
+// but the busiest shards land near 140. A cap set close to the mean reports the pool as
+// over-subscribed while the total still fits comfortably, which is what happened at 128.
+//
+// It stays well under Binance's own limit because SUBSCRIBE frames carry the stream names
+// inline, and a shard near 1024 produces control frames large enough to risk the
+// message-rate limit during a full reconciliation.
 const (
 	MaxStreamsPerConnection = 1024
-	DefaultStreamsPerShard  = 128
+	DefaultStreamsPerShard  = 256
 	DefaultShardCount       = 16
 )
 
@@ -43,6 +48,9 @@ const writeTimeout = 10 * time.Second
 type WSConn interface {
 	ReadMessage() (messageType int, payload []byte, err error)
 	WriteJSON(v any) error
+	// WriteControl sends a control frame. It is the only write that may run concurrently
+	// with the others, which is what makes replying to a ping from the read loop safe.
+	WriteControl(messageType int, data []byte, deadline time.Time) error
 	SetReadDeadline(t time.Time) error
 	SetWriteDeadline(t time.Time) error
 	SetPingHandler(h func(appData string) error)
@@ -465,10 +473,19 @@ func (sh *shard) connectAndRead(ctx context.Context, downtime time.Duration) (es
 		_ = conn.Close()
 	}()
 
-	// Binance pings roughly every 20 seconds; each ping refreshes the read deadline so a
-	// quiet-but-alive connection is not torn down, while a half-open one still is.
-	conn.SetPingHandler(func(string) error {
-		return conn.SetReadDeadline(sh.parent.now().Add(readTimeout))
+	// Binance pings roughly every 20 seconds and closes the connection with a policy
+	// violation if the pong does not come back.
+	//
+	// Replying is not optional and not automatic here: gorilla's *default* ping handler
+	// sends the pong, and installing a custom handler replaces it. An earlier version of
+	// this only refreshed the read deadline, which silently removed the pong and made
+	// Binance drop every connection about once a minute.
+	conn.SetPingHandler(func(appData string) error {
+		if err := conn.SetReadDeadline(sh.parent.now().Add(readTimeout)); err != nil {
+			return err
+		}
+		return conn.WriteControl(
+			websocket.PongMessage, []byte(appData), sh.parent.now().Add(writeTimeout))
 	})
 	if err := conn.SetReadDeadline(sh.parent.now().Add(readTimeout)); err != nil {
 		return false, err

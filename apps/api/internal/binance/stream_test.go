@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"github.com/musashi0x/trade-for-life/apps/api/internal/binance"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
 )
@@ -92,11 +94,13 @@ func TestReconnectDelayIsCapped(t *testing.T) {
 
 // fakeConn is a scripted websocket connection.
 type fakeConn struct {
-	mu       sync.Mutex
-	frames   chan []byte
-	writes   []binance.ControlFrame
-	closed   bool
-	failRead error
+	mu          sync.Mutex
+	frames      chan []byte
+	writes      []binance.ControlFrame
+	control     []int
+	pingHandler func(string) error
+	closed      bool
+	failRead    error
 }
 
 func newFakeConn() *fakeConn {
@@ -132,9 +136,45 @@ func (c *fakeConn) WriteJSON(v any) error {
 	return nil
 }
 
-func (c *fakeConn) SetReadDeadline(time.Time) error   { return nil }
-func (c *fakeConn) SetWriteDeadline(time.Time) error  { return nil }
-func (c *fakeConn) SetPingHandler(func(string) error) {}
+// WriteControl records pongs so a test can assert the connection replies to pings — the
+// omission that made Binance close every real connection with a policy violation.
+func (c *fakeConn) WriteControl(messageType int, data []byte, _ time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.control = append(c.control, messageType)
+	return nil
+}
+
+func (c *fakeConn) pongCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, m := range c.control {
+		if m == websocket.PongMessage {
+			n++
+		}
+	}
+	return n
+}
+
+func (c *fakeConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *fakeConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *fakeConn) SetPingHandler(h func(string) error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pingHandler = h
+}
+
+// ping invokes the installed handler the way gorilla would on an inbound ping frame.
+func (c *fakeConn) ping(appData string) error {
+	c.mu.Lock()
+	h := c.pingHandler
+	c.mu.Unlock()
+	if h == nil {
+		return nil
+	}
+	return h(appData)
+}
 
 func (c *fakeConn) Close() error {
 	c.mu.Lock()
@@ -408,6 +448,39 @@ func TestBackoffResetsAfterASuccessfulConnection(t *testing.T) {
 		if elapsed > 2500*time.Millisecond {
 			t.Fatalf("cycle %d waited %s before reconnecting; backoff did not reset", cycle, elapsed)
 		}
+	}
+}
+
+// Binance closes a connection with a 1008 policy violation if the pong does not come back.
+//
+// gorilla's DEFAULT ping handler sends that pong; installing a custom handler replaces it.
+// An earlier version here only refreshed the read deadline, which silently removed the pong
+// and made Binance drop every connection roughly once a minute — a failure no fake could
+// surface, because a fake never pings.
+func TestPingIsAnsweredWithAPong(t *testing.T) {
+	recorder := &connRecorder{}
+	stream := newTestStream(t, recorder, binance.StreamOptions{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go stream.Run(ctx)
+
+	_ = stream.Reconcile(ctx, []binance.Subscription{{Symbol: "BTCUSDT", Timeframe: indicators.TF1h}})
+	waitFor(t, "the connection", func() bool { return recorder.count() >= 1 })
+
+	conn := recorder.at(0)
+	waitFor(t, "the ping handler to be installed", func() bool {
+		conn.mu.Lock()
+		defer conn.mu.Unlock()
+		return conn.pingHandler != nil
+	})
+
+	if err := conn.ping("keepalive"); err != nil {
+		t.Fatalf("ping handler returned %v", err)
+	}
+
+	if got := conn.pongCount(); got != 1 {
+		t.Fatalf("pongs sent = %d, want 1 — Binance closes the connection without one", got)
 	}
 }
 
