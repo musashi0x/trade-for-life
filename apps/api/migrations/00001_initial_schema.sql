@@ -79,11 +79,16 @@ CREATE TABLE alerts (
     -- Monotonic per-row sequence backing event-stream delivery: a reconnecting client
     -- supplies the last value it saw and receives everything after it.
     --
-    -- Gaps are possible in principle, because identity values are assigned before commit
-    -- and concurrent transactions can commit out of order. The alert writer is the
-    -- single-instance worker, so in practice there is one writer and no reordering. Should
-    -- alert writing ever be sharded, this needs revisiting before it silently skips
-    -- alerts.
+    -- Gaps are normal and harmless — a rolled-back insert consumes its identity value and
+    -- `WHERE seq > cursor` does not care. The hazard is out-of-order *visibility*: values
+    -- are assigned before commit, so with concurrent writers a transaction holding seq 10
+    -- can commit after one holding seq 11. A reader that advances its cursor to 11 in
+    -- between would never deliver 10.
+    --
+    -- Safe today because the single-instance worker is the only alert writer. If alert
+    -- writing is ever sharded, this must be revisited before it silently skips alerts —
+    -- switch the cursor to fired_at with an overlap window, or gate delivery behind a
+    -- commit-ordered outbox.
     seq              BIGINT GENERATED ALWAYS AS IDENTITY,
     clerk_user_id    TEXT             NOT NULL,
     type             TEXT             NOT NULL,

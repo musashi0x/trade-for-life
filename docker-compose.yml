@@ -1,0 +1,39 @@
+# Local development dependencies for the Go API.
+#
+# Ports are deliberately non-default so this never collides with a Postgres or Redis the
+# developer already runs. The connection strings in apps/api/README.md match these.
+#
+#   docker compose up -d
+#   cd apps/api && go run ./cmd/migrate && go run ./cmd/api
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: tfl-postgres
+    environment:
+      POSTGRES_USER: tfl
+      POSTGRES_PASSWORD: tfl
+      POSTGRES_DB: tfl
+    ports:
+      - '55432:5432'
+    volumes:
+      - tfl-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U tfl -d tfl']
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  redis:
+    image: redis:7-alpine
+    container_name: tfl-redis
+    ports:
+      - '56379:6379'
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  tfl-postgres-data:

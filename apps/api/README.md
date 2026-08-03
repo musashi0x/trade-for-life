@@ -21,12 +21,22 @@ failure mode worth not having at all.
 
 ## Local development
 
+Postgres and Redis come from the compose file at the repository root. Its ports are
+deliberately non-default so they never collide with an instance already running locally.
+
 ```bash
-export DATABASE_URL='postgres://postgres:postgres@localhost:5432/tfl?sslmode=disable'
-export REDIS_URL='redis://localhost:6379'
+docker compose up -d
+```
+
+```bash
+export DATABASE_URL='postgres://tfl:tfl@localhost:55432/tfl?sslmode=disable'
+export REDIS_URL='redis://localhost:56379'
 go run ./cmd/migrate
 go run ./cmd/api
 ```
+
+Probe it with `curl localhost:8080/livez` and `curl localhost:8080/readyz`. Stopping the
+Redis container is the quickest way to see readiness degrade while liveness stays up.
 
 | Variable       | Required | Default       | Notes                                    |
 | -------------- | -------- | ------------- | ---------------------------------------- |

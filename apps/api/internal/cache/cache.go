@@ -8,6 +8,7 @@ package cache
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -17,6 +18,27 @@ import (
 
 const connectTimeout = 5 * time.Second
 
+// redisLogger routes go-redis's internal logging through slog.
+//
+// go-redis defaults to the standard library logger, which writes plain text straight to
+// stderr and bypasses the JSON handler entirely. Those lines do not parse as structured
+// attributes, so they are invisible to level and numeric filters — a connection-pool
+// failure would be in the output but unfindable by any query an operator would run.
+//
+// They are logged at warn rather than error: a pool redial during a dependency blip is
+// handled degradation, and error level is reserved for what needs a human.
+type redisLogger struct{}
+
+func (redisLogger) Printf(ctx context.Context, format string, v ...any) {
+	logging.FromContext(ctx).Warn("redis client",
+		slog.String("detail", fmt.Sprintf(format, v...)),
+	)
+}
+
+// SetLogger redirects go-redis's package-level logger. It is package-level state in
+// go-redis, so this is called once during Open rather than per client.
+func SetLogger() { redis.SetLogger(redisLogger{}) }
+
 // Cache wraps the client so callers depend on this package rather than on go-redis.
 type Cache struct {
 	Client      *redis.Client
@@ -25,6 +47,8 @@ type Cache struct {
 
 // Open connects and verifies the connection before returning.
 func Open(ctx context.Context, redisURL string) (*Cache, error) {
+	SetLogger()
+
 	redacted := logging.RedactURL(redisURL)
 
 	opts, err := redis.ParseURL(redisURL)
