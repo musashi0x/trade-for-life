@@ -81,9 +81,9 @@ func (h *Handlers) Register(g *echo.Group) {
 
 // Alert is one persisted alert as it is served.
 type Alert struct {
-	ID     string               `json:"id"`
-	Type   alerts.Type          `json:"type"`
-	Symbol string               `json:"symbol"`
+	ID     string      `json:"id"`
+	Type   alerts.Type `json:"type"`
+	Symbol string      `json:"symbol"`
 	// Timeframe is absent for multi-timeframe alerts, which are not scoped to one.
 	Timeframe      indicators.Timeframe      `json:"timeframe,omitempty"`
 	Timeframes     []indicators.Timeframe    `json:"timeframes"`
@@ -208,7 +208,7 @@ func (h *Handlers) MarkOneRead(c echo.Context) error {
 		return httpx.NotFound("no such alert")
 	}
 
-	return h.unreadReply(c, ctx, owner, 1)
+	return h.unreadReply(c, owner, 1)
 }
 
 type markReadRequest struct {
@@ -259,16 +259,14 @@ func (h *Handlers) MarkRead(c echo.Context) error {
 		return httpx.Internal(err)
 	}
 
-	return h.unreadReply(c, ctx, owner, changed)
+	return h.unreadReply(c, owner, changed)
 }
 
 // unreadReply answers a mark-read with the count it produced, so a client's badge comes from
 // the same response that changed it rather than from a follow-up request that could race
 // another device.
-func (h *Handlers) unreadReply(
-	c echo.Context, ctx context.Context, owner string, changed int,
-) error {
-	unread, err := h.store.UnreadAlertCount(ctx, owner)
+func (h *Handlers) unreadReply(c echo.Context, owner string, changed int) error {
+	unread, err := h.store.UnreadAlertCount(c.Request().Context(), owner)
 	if err != nil {
 		return httpx.Internal(err)
 	}

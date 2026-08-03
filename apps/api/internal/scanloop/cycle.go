@@ -265,7 +265,7 @@ func (l *Loop) analyzeAndStore(
 
 	// Alerts are decided from the analysis rather than from the stored row, so a database
 	// problem on the screener costs the row and not also the alert it raised.
-	delivered := l.evaluateAlerts(ctx, symbol, analysis)
+	delivered := l.evaluateAlerts(ctx, symbol, analysis, cycleID)
 
 	row := scanner.BuildScanResult(info, analysis.Analyses, l.now().UnixMilli(), analysis.Mtf)
 

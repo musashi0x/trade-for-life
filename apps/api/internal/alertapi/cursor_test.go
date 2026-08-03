@@ -31,9 +31,9 @@ func TestACursorRoundTripsToTheSameInstant(t *testing.T) {
 func TestMalformedCursorsAreRejected(t *testing.T) {
 	cases := map[string]string{
 		"not base64":       "not base64!",
-		"no separator":     "MTIzNDU2Nzg5",       // "123456789"
-		"empty identifier": "MTIzNDU2Nzg5Og",     // "123456789:"
-		"unparsable time":  "d2hlbjo3Yzll",       // "when:7c9e"
+		"no separator":     "MTIzNDU2Nzg5",   // "123456789"
+		"empty identifier": "MTIzNDU2Nzg5Og", // "123456789:"
+		"unparsable time":  "d2hlbjo3Yzll",   // "when:7c9e"
 		"empty":            "",
 	}
 

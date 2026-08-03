@@ -52,6 +52,7 @@ Redis container is the quickest way to see readiness degrade while liveness stay
 | `CLERK_AUTHORIZED_PARTIES`    | in prod  | —             | Comma-separated `azp` allowlist. Without it a token minted for another Clerk application is accepted. |
 | `ACCOUNT_RATE_LIMIT_PER_MINUTE`| no      | `120`         | Sustained authenticated request rate per account.                                            |
 | `ACCOUNT_RATE_LIMIT_BURST`    | no       | `40`          | Burst capacity per account.                                                                  |
+| `ALERT_RETENTION_DAYS`        | no       | `30`          | How long a raised alert stays in history before the sweep deletes it.                        |
 
 Missing or invalid variables are all reported together at startup, so a misconfigured
 deployment fails once with a complete message rather than one variable at a time.
@@ -72,6 +73,10 @@ not client ones, and must not move when the API version does.
 | `GET/PUT /v1/watchlist`                 | Clerk  | The caller's own watchlist. `PUT` replaces the whole list.    |
 | `PUT/DELETE /v1/watchlist/:symbol`      | Clerk  | Add or remove one symbol. Full list answers `409`.            |
 | `GET/PUT /v1/settings`                  | Clerk  | The caller's own scanner settings, validated on write.        |
+| `GET /v1/alerts?limit=&cursor=`         | Clerk  | The caller's own alert history, newest first. `includeSuppressed=true` adds the ones held back. |
+| `GET /v1/alerts/unread`                 | Clerk  | The caller's unread count on its own.                         |
+| `POST /v1/alerts/read`                  | Clerk  | Marks `{"ids":[…]}` or `{"all":true}` read. One is required.  |
+| `POST /v1/alerts/:id/read`              | Clerk  | Marks one alert read. Not the caller's is `404`.              |
 
 The public endpoints carry a per-address token bucket. It is per-process rather than shared
 through Redis: the limiter sits on the hot path of the endpoints that must keep serving when
@@ -115,6 +120,39 @@ keeps one response shape across every rejection reason.
 Without `CLERK_SECRET_KEY` the account endpoints are not mounted at all. Mounting them with
 no way to verify a token would answer `401` to a correct request, which reads as a bug in
 the client rather than as a misconfigured server.
+
+### Alert history
+
+History is paginated with an opaque cursor over `(fired_at, id)` — the sort key itself.
+`fired_at` alone is not unique, because one transaction raising several alerts stamps them
+all with the same `NOW()`, so the identifier is the tie-break that makes the order total.
+
+It is deliberately not the `seq` column. `seq` is assigned before commit, so its ordering is
+only trustworthy while a single writer holds it; that promise is spent on the event stream,
+whose cursor moves forward and never looks back. History can always be re-read from the top,
+so it does not borrow the same guarantee and does not become a second thing to fix if alert
+writing is ever sharded.
+
+Suppressed alerts — the ones a cooldown or a mute held back — are excluded by default and
+never counted as unread. Putting them in the feed later would deliver exactly what those
+existed to withhold. `includeSuppressed=true` serves the full record for the question the
+column exists to answer: did something fire and get held back.
+
+Alerts are kept for `ALERT_RETENTION_DAYS`, thirty by default. The number comes from what the
+feed is for rather than from what storage costs: the feed answers "what did I miss", and a
+confirmation from two months ago describes a market that has since moved. Thirty days still
+covers a month away from the app and about thirty closes of the slowest timeframe scanned. A
+rolling window rather than a per-account cap, because a cap truncates a busy month for one
+account and leaves a quiet year for another.
+
+The sweep runs in the API process on an hourly ticker, not in the worker: the API is the
+process that is always up, and the sweep is an idempotent batched `DELETE` that does not need
+the worker's exclusivity. Replicas coordinate through a transaction-scoped advisory lock, so
+only one sweeps at a time and one dying mid-pass releases it. **If the sweep never runs,
+nothing is lost and nothing breaks** — history is still served correctly and every endpoint
+still works; the `alerts` table simply grows without bound until reads slow and the disk
+fills. That is why a failed pass is a warning rather than an error, and why the next tick just
+tries again.
 
 ### Degraded modes
 

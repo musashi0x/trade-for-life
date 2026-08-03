@@ -39,15 +39,28 @@ type Deduper interface {
 // The loop's job ends at deciding. Writing the alerts table and fanning out over SSE
 // implement this — the store that owns that table is not this package's to write, and a
 // delivery path that blocked the sweep would slow every account's scan.
+//
+// The cycle identifier travels with the decision because it is what takes an alert in a
+// user's history back to the logs of the cycle that raised it. It is empty for an alert a
+// candle close raised, which belongs to no cycle anyone can look up.
 type AlertSink interface {
-	Alert(ctx context.Context, owner string, candidate alerts.Candidate, decision alerts.Decision)
+	Alert(
+		ctx context.Context,
+		owner string,
+		candidate alerts.Candidate,
+		decision alerts.Decision,
+		cycleID string,
+	)
 }
 
 // nopAlertSink is the default, so the worker runs before persistence exists: alerts are
 // still deduped and counted, they are simply not kept.
 type nopAlertSink struct{}
 
-func (nopAlertSink) Alert(context.Context, string, alerts.Candidate, alerts.Decision) {}
+func (nopAlertSink) Alert(
+	context.Context, string, alerts.Candidate, alerts.Decision, string,
+) {
+}
 
 // symbolState is one symbol's last evaluation, which is what the transition rules read on the
 // next one. Every rule is transition-based, so without this the loop would re-raise a
@@ -163,7 +176,15 @@ func (l *Loop) pruneStates(symbols []string) {
 
 // evaluateAlerts raises one symbol's alerts for every account and reports how many were
 // delivered.
-func (l *Loop) evaluateAlerts(ctx context.Context, symbol string, current scanner.Analysis) int {
+//
+// The confirmation is the system-wide one rather than each account's. Recomputing it per
+// account would mean holding previous state per account and symbol instead of per symbol —
+// tens of thousands of entries rather than a few hundred — and an account is alerted on the
+// same confirmation its screener row shows, which is the agreement that matters more than
+// honouring a non-default alignment count here.
+func (l *Loop) evaluateAlerts(
+	ctx context.Context, symbol string, current scanner.Analysis, cycleID string,
+) int {
 	if l.deduper == nil {
 		return 0
 	}
@@ -209,7 +230,7 @@ func (l *Loop) evaluateAlerts(ctx context.Context, symbol string, current scanne
 				delivered++
 			}
 			if decision.ShouldPersist() {
-				l.sink.Alert(ctx, view.owner, candidate, decision)
+				l.sink.Alert(ctx, view.owner, candidate, decision, cycleID)
 			}
 
 			// Debug, because hundreds of symbols across many accounts at info would bury

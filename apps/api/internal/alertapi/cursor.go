@@ -9,15 +9,15 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
 )
 
-// Cursors are opaque on the wire.
-//
-// A client that could read one would be reading the columns history is sorted by, and would
-// then be depending on them — which is the thing that has to stay free to change. Encoded
-// rather than signed: the position it names is inside the caller's own history, so forging
-// one buys nothing that paging cannot already reach.
 const cursorSeparator = ":"
 
-// encodeCursor renders a keyset position as a token.
+// encodeCursor renders a keyset position as an opaque token.
+//
+// Opaque because a client that could read one would be reading the columns history is sorted
+// by, and would then be depending on them — which is the thing that has to stay free to
+// change. Encoded rather than signed: the position it names is inside the caller's own
+// history, and every statement is owner-scoped anyway, so forging one reaches nothing that
+// paging cannot already reach.
 //
 // The timestamp is carried in microseconds because that is Postgres's own timestamptz
 // resolution. Anything finer would round-trip to a different instant than the row holds and

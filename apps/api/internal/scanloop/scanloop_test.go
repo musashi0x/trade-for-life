@@ -425,6 +425,7 @@ type sinkEntry struct {
 	owner     string
 	candidate alerts.Candidate
 	decision  alerts.Decision
+	cycleID   string
 }
 
 type recordingSink struct {
@@ -433,11 +434,17 @@ type recordingSink struct {
 }
 
 func (s *recordingSink) Alert(
-	_ context.Context, owner string, candidate alerts.Candidate, decision alerts.Decision,
+	_ context.Context,
+	owner string,
+	candidate alerts.Candidate,
+	decision alerts.Decision,
+	cycleID string,
 ) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.entries = append(s.entries, sinkEntry{owner: owner, candidate: candidate, decision: decision})
+	s.entries = append(s.entries, sinkEntry{
+		owner: owner, candidate: candidate, decision: decision, cycleID: cycleID,
+	})
 }
 
 func (s *recordingSink) delivered(owner string) int {
@@ -622,6 +629,11 @@ func TestOnlyDecisionsWorthKeepingReachTheSink(t *testing.T) {
 	}
 	if entries[0].decision.Reason != alerts.ReasonMuted {
 		t.Errorf("reason = %q, want %q", entries[0].decision.Reason, alerts.ReasonMuted)
+	}
+	// The identifier is what takes an alert in a user's history back to the logs of the cycle
+	// that raised it.
+	if entries[0].cycleID == "" {
+		t.Error("the decision did not name the cycle that raised it")
 	}
 }
 
