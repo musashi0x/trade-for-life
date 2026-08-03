@@ -64,10 +64,10 @@ jobs:
   # implementations is reported as exactly that.
   #
   # It also catches the case the other jobs cannot: goldens that are stale relative to the
-  # generator. Regenerating and finding a diff means someone changed indicator behaviour
-  # without updating the fixtures first.
+  # generator. Regenerating and finding a diff means someone changed indicator or screener
+  # behaviour without updating the fixtures first.
   parity:
-    name: indicator parity (Go vs TypeScript)
+    name: parity (Go vs TypeScript)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -87,11 +87,16 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       - name: TypeScript vectors
-        run: pnpm --filter @trade-for-life/web exec vitest run src/lib/indicators/goldens.test.ts
+        run: |
+          pnpm --filter @trade-for-life/web exec vitest run \
+            src/lib/indicators/goldens.test.ts \
+            src/lib/scanner/goldens.test.ts
 
       - name: Go vectors
         working-directory: apps/api
-        run: go test ./internal/indicators/ -run TestGolden -v
+        run: |
+          go test ./internal/indicators/ -run TestGolden -v
+          go test ./internal/scanner/ -run TestGolden -v
 
       - name: Goldens match the generator
         run: |

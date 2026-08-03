@@ -1,0 +1,1604 @@
+{
+  "rows": [
+    {
+      "name": "ordered_freshest_alignment_first",
+      "description": "Three forming timeframes with distinct ages: freshest leads, 4h trails.",
+      "info": {
+        "symbol": "BTCUSDT",
+        "baseAsset": "BTC",
+        "quoteAsset": "USDT",
+        "quoteVolume24h": 1000000,
+        "lastPrice": 100,
+        "priceChangePercent24h": 1.5
+      },
+      "analyses": {
+        "5m": {
+          "timeframe": "5m",
+          "state": "FORMING_UP",
+          "emaValues": [
+            104,
+            103,
+            102,
+            101,
+            100
+          ],
+          "alignment": {
+            "direction": "UP",
+            "candlesSinceAlignment": 4,
+            "alignedSinceCloseTime": 1000,
+            "saturated": false
+          },
+          "crossedOnLastCandle": false,
+          "emaDistance": 0.01,
+          "inTouchBand": false,
+          "lastClose": 101,
+          "lastCandleOpenTime": 500,
+          "insufficientHistory": false
+        },
+        "1h": {
+          "timeframe": "1h",
+          "state": "FORMING_UP",
+          "emaValues": [
+            104,
+            103,
+            102,
+            101,
+            100
+          ],
+          "alignment": {
+            "direction": "UP",
+            "candlesSinceAlignment": 1,
+            "alignedSinceCloseTime": 1000,
+            "saturated": false
+          },
+          "crossedOnLastCandle": false,
+          "emaDistance": 0.01,
+          "inTouchBand": false,
+          "lastClose": 101,
+          "lastCandleOpenTime": 500,
+          "insufficientHistory": false
+        },
+        "4h": {
+          "timeframe": "4h",
+          "state": "FORMING_UP",
+          "emaValues": [
+            104,
+            103,
+            102,
+            101,
+            100
+          ],
+          "alignment": {
+            "direction": "UP",
+            "candlesSinceAlignment": 9,
+            "alignedSinceCloseTime": 1000,
+            "saturated": false
+          },
+          "crossedOnLastCandle": false,
+          "emaDistance": 0.01,
+          "inTouchBand": false,
+          "lastClose": 101,
+          "lastCandleOpenTime": 500,
+          "insufficientHistory": false
+        }
+      },
+      "updatedAt": 1700000000000,
+      "mtf": null,
+      "expected": {
+        "formingTimeframes": [
+          "1h",
+          "5m",
+          "4h"
+        ],
+        "freshestCandlesSinceAlignment": 1,
+        "hasFormingTimeframe": true,
+        "allInsufficientHistory": false
+      }
+    },
+    {
+      "name": "equal_freshness_prefers_the_longer_timeframe",
+      "description": "Identical alignment ages, so the whole order is decided by the tie-break.",
+      "info": {
+        "symbol": "ETHUSDT",
+        "baseAsset": "ETH",
+        "quoteAsset": "USDT",
+        "quoteVolume24h": 1000000,
+        "lastPrice": 100,
+        "priceChangePercent24h": 1.5
+      },
+      "analyses": {
+        "5m": {
+          "timeframe": "5m",
+          "state": "FORMING_UP",
+          "emaValues": [
+            104,
+            103,
+            102,
+            101,
+            100
+          ],
+          "alignment": {
+            "direction": "UP",
+            "candlesSinceAlignment": 2,
+            "alignedSinceCloseTime": 1000,
+            "saturated": false
+          },
+          "crossedOnLastCandle": false,
+          "emaDistance": 0.01,
+          "inTouchBand": false,
+          "lastClose": 101,
+          "lastCandleOpenTime": 500,
+          "insufficientHistory": false
+        },
+        "15m": {
+          "timeframe": "15m",
+          "state": "FORMING_UP",
+          "emaValues": [
+            104,
+            103,
+            102,
+            101,
+            100
+          ],
+          "alignment": {
+            "direction": "UP",
+            "candlesSinceAlignment": 2,
+            "alignedSinceCloseTime": 1000,
+            "saturated": false
+          },
+          "crossedOnLastCandle": false,
+          "emaDistance": 0.01,
+          "inTouchBand": false,
+          "lastClose": 101,
+          "lastCandleOpenTime": 500,
+          "insufficientHistory": false
+        },
+        "1d": {
+          "timeframe": "1d",
+          "state": "FORMING_UP",
+          "emaValues": [
+            104,
+            103,
+            102,
+            101,
+            100
+          ],
+          "alignment": {
+            "direction": "UP",
+            "candlesSinceAlignment": 2,
+            "alignedSinceCloseTime": 1000,
+            "saturated": false
+          },
+          "crossedOnLastCandle": false,
+          "emaDistance": 0.01,
+          "inTouchBand": false,
+          "lastClose": 101,
+          "lastCandleOpenTime": 500,
+          "insufficientHistory": false
+        }
+      },
+      "updatedAt": 1700000000000,
+      "mtf": null,
+      "expected": {
+        "formingTimeframes": [
+          "1d",
+          "15m",
+          "5m"
+        ],
+        "freshestCandlesSinceAlignment": 2,
+        "hasFormingTimeframe": true,
+        "allInsufficientHistory": false
+      }
+    },
+    {
+      "name": "directions_mix_on_one_row",
+      "description": "A down formation and an up formation share a row; freshness still decides.",
+      "info": {
+        "symbol": "SOLUSDT",
+        "baseAsset": "SOL",
+        "quoteAsset": "USDT",
+        "quoteVolume24h": 1000000,
+        "lastPrice": 100,
+        "priceChangePercent24h": 1.5
+      },
+      "analyses": {
+        "15m": {
+          "timeframe": "15m",
+          "state": "FORMING_DOWN",
+          "emaValues": [
+            104,
+            103,
+            102,
+            101,
+            100
+          ],
+          "alignment": {
+            "direction": "DOWN",
+            "candlesSinceAlignment": 1,
+            "alignedSinceCloseTime": 1000,
+            "saturated": false
+          },
+          "crossedOnLastCandle": false,
+          "emaDistance": 0.01,
+          "inTouchBand": false,
+          "lastClose": 101,
+          "lastCandleOpenTime": 500,
+          "insufficientHistory": false
+        },
+        "4h": {
+          "timeframe": "4h",
+          "state": "FORMING_UP",
+          "emaValues": [
+            104,
+            103,
+            102,
+            101,
+            100
+          ],
+          "alignment": {
+            "direction": "UP",
+            "candlesSinceAlignment": 3,
+            "alignedSinceCloseTime": 1000,
+            "saturated": false
+          },
+          "crossedOnLastCandle": false,
+          "emaDistance": 0.01,
+          "inTouchBand": false,
+          "lastClose": 101,
+          "lastCandleOpenTime": 500,
+          "insufficientHistory": false
+        }
+      },
+      "updatedAt": 1700000000000,
+      "mtf": null,
+      "expected": {
+        "formingTimeframes": [
+          "15m",
+          "4h"
+        ],
+        "freshestCandlesSinceAlignment": 1,
+        "hasFormingTimeframe": true,
+        "allInsufficientHistory": false
+      }
+    },
+    {
+      "name": "non_forming_states_are_excluded",
+      "description": "Established and neutral timeframes are not formations and must not be listed.",
+      "info": {
+        "symbol": "ADAUSDT",
+        "baseAsset": "ADA",
+        "quoteAsset": "USDT",
+        "quoteVolume24h": 1000000,
+        "lastPrice": 100,
+        "priceChangePercent24h": 1.5
+      },
+      "analyses": {
+        "5m": {
+          "timeframe": "5m",
+          "state": "ESTABLISHED_UP",
+          "emaValues": [
+            104,
+            103,
+            102,
+            101,
+            100
+          ],
+          "alignment": {
+            "direction": "UP",
+            "candlesSinceAlignment": 40,
+            "alignedSinceCloseTime": 1000,
+            "saturated": false
+          },
+          "crossedOnLastCandle": false,
+          "emaDistance": 0.01,
+          "inTouchBand": false,
+          "lastClose": 101,
+          "lastCandleOpenTime": 500,
+          "insufficientHistory": false
+        },
+        "1h": {
+          "timeframe": "1h",
+          "state": "NEUTRAL",
+          "emaValues": [
+            104,
+            103,
+            102,
+            101,
+            100
+          ],
+          "alignment": {
+            "direction": null,
+            "candlesSinceAlignment": 0,
+            "alignedSinceCloseTime": null,
+            "saturated": false
+          },
+          "crossedOnLastCandle": false,
+          "emaDistance": 0.01,
+          "inTouchBand": false,
+          "lastClose": 101,
+          "lastCandleOpenTime": 500,
+          "insufficientHistory": false
+        },
+        "4h": {
+          "timeframe": "4h",
+          "state": "FORMING_DOWN",
+          "emaValues": [
+            104,
+            103,
+            102,
+            101,
+            100
+          ],
+          "alignment": {
+            "direction": "DOWN",
+            "candlesSinceAlignment": 3,
+            "alignedSinceCloseTime": 1000,
+            "saturated": false
+          },
+          "crossedOnLastCandle": false,
+          "emaDistance": 0.01,
+          "inTouchBand": false,
+          "lastClose": 101,
+          "lastCandleOpenTime": 500,
+          "insufficientHistory": false
+        }
+      },
+      "updatedAt": 1700000000000,
+      "mtf": null,
+      "expected": {
+        "formingTimeframes": [
+          "4h"
+        ],
+        "freshestCandlesSinceAlignment": 3,
+        "hasFormingTimeframe": true,
+        "allInsufficientHistory": false
+      }
+    },
+    {
+      "name": "nothing_forming",
+      "description": "An established-only row: no formations, so the sort key has nothing to read.",
+      "info": {
+        "symbol": "XRPUSDT",
+        "baseAsset": "XRP",
+        "quoteAsset": "USDT",
+        "quoteVolume24h": 1000000,
+        "lastPrice": 100,
+        "priceChangePercent24h": 1.5
+      },
+      "analyses": {
+        "1h": {
+          "timeframe": "1h",
+          "state": "ESTABLISHED_UP",
+          "emaValues": [
+            104,
+            103,
+            102,
+            101,
+            100
+          ],
+          "alignment": {
+            "direction": "UP",
+            "candlesSinceAlignment": 40,
+            "alignedSinceCloseTime": 1000,
+            "saturated": false
+          },
+          "crossedOnLastCandle": false,
+          "emaDistance": 0.01,
+          "inTouchBand": false,
+          "lastClose": 101,
+          "lastCandleOpenTime": 500,
+          "insufficientHistory": false
+        }
+      },
+      "updatedAt": 1700000000000,
+      "mtf": null,
+      "expected": {
+        "formingTimeframes": [],
+        "freshestCandlesSinceAlignment": null,
+        "hasFormingTimeframe": false,
+        "allInsufficientHistory": false
+      }
+    },
+    {
+      "name": "all_insufficient_history",
+      "description": "Every timeframe too short to classify. Each carries an Infinity emaDistance, which is the field a naive JSON round trip turns into a silent zero.",
+      "info": {
+        "symbol": "NEWUSDT",
+        "baseAsset": "NEW",
+        "quoteAsset": "USDT",
+        "quoteVolume24h": 1000000,
+        "lastPrice": 100,
+        "priceChangePercent24h": 1.5
+      },
+      "analyses": {
+        "1h": {
+          "timeframe": "1h",
+          "state": "NEUTRAL",
+          "emaValues": [],
+          "alignment": {
+            "direction": null,
+            "candlesSinceAlignment": 0,
+            "alignedSinceCloseTime": null,
+            "saturated": false
+          },
+          "crossedOnLastCandle": false,
+          "emaDistance": "Infinity",
+          "inTouchBand": false,
+          "lastClose": 101,
+          "lastCandleOpenTime": 500,
+          "insufficientHistory": true
+        },
+        "4h": {
+          "timeframe": "4h",
+          "state": "NEUTRAL",
+          "emaValues": [],
+          "alignment": {
+            "direction": null,
+            "candlesSinceAlignment": 0,
+            "alignedSinceCloseTime": null,
+            "saturated": false
+          },
+          "crossedOnLastCandle": false,
+          "emaDistance": "Infinity",
+          "inTouchBand": false,
+          "lastClose": 101,
+          "lastCandleOpenTime": 500,
+          "insufficientHistory": true
+        }
+      },
+      "updatedAt": 1700000000000,
+      "mtf": null,
+      "expected": {
+        "formingTimeframes": [],
+        "freshestCandlesSinceAlignment": null,
+        "hasFormingTimeframe": false,
+        "allInsufficientHistory": true
+      }
+    },
+    {
+      "name": "partially_insufficient_history",
+      "description": "One timeframe lacks history, another is forming: the row is still classifiable.",
+      "info": {
+        "symbol": "DOGEUSDT",
+        "baseAsset": "DOGE",
+        "quoteAsset": "USDT",
+        "quoteVolume24h": 1000000,
+        "lastPrice": 100,
+        "priceChangePercent24h": 1.5
+      },
+      "analyses": {
+        "1h": {
+          "timeframe": "1h",
+          "state": "NEUTRAL",
+          "emaValues": [],
+          "alignment": {
+            "direction": null,
+            "candlesSinceAlignment": 0,
+            "alignedSinceCloseTime": null,
+            "saturated": false
+          },
+          "crossedOnLastCandle": false,
+          "emaDistance": "Infinity",
+          "inTouchBand": false,
+          "lastClose": 101,
+          "lastCandleOpenTime": 500,
+          "insufficientHistory": true
+        },
+        "4h": {
+          "timeframe": "4h",
+          "state": "FORMING_UP",
+          "emaValues": [
+            104,
+            103,
+            102,
+            101,
+            100
+          ],
+          "alignment": {
+            "direction": "UP",
+            "candlesSinceAlignment": 2,
+            "alignedSinceCloseTime": 1000,
+            "saturated": false
+          },
+          "crossedOnLastCandle": false,
+          "emaDistance": 0.01,
+          "inTouchBand": false,
+          "lastClose": 101,
+          "lastCandleOpenTime": 500,
+          "insufficientHistory": false
+        }
+      },
+      "updatedAt": 1700000000000,
+      "mtf": null,
+      "expected": {
+        "formingTimeframes": [
+          "4h"
+        ],
+        "freshestCandlesSinceAlignment": 2,
+        "hasFormingTimeframe": true,
+        "allInsufficientHistory": false
+      }
+    },
+    {
+      "name": "no_analyses_at_all",
+      "description": "A symbol whose candles have not been fetched yet. Nothing to judge, so it is not all-insufficient either.",
+      "info": {
+        "symbol": "EMPTYUSDT",
+        "baseAsset": "EMPTY",
+        "quoteAsset": "USDT",
+        "quoteVolume24h": 1000000,
+        "lastPrice": 100,
+        "priceChangePercent24h": 1.5
+      },
+      "analyses": {},
+      "updatedAt": 1700000000000,
+      "mtf": null,
+      "expected": {
+        "formingTimeframes": [],
+        "freshestCandlesSinceAlignment": null,
+        "hasFormingTimeframe": false,
+        "allInsufficientHistory": false
+      }
+    },
+    {
+      "name": "confirmed_row_carries_its_mtf",
+      "description": "A multi-timeframe confirmation rides along without touching the ordering.",
+      "info": {
+        "symbol": "LINKUSDT",
+        "baseAsset": "LINK",
+        "quoteAsset": "USDT",
+        "quoteVolume24h": 1000000,
+        "lastPrice": 100,
+        "priceChangePercent24h": 1.5
+      },
+      "analyses": {
+        "1h": {
+          "timeframe": "1h",
+          "state": "FORMING_UP",
+          "emaValues": [
+            104,
+            103,
+            102,
+            101,
+            100
+          ],
+          "alignment": {
+            "direction": "UP",
+            "candlesSinceAlignment": 1,
+            "alignedSinceCloseTime": 1000,
+            "saturated": false
+          },
+          "crossedOnLastCandle": false,
+          "emaDistance": 0.01,
+          "inTouchBand": false,
+          "lastClose": 101,
+          "lastCandleOpenTime": 500,
+          "insufficientHistory": false
+        },
+        "4h": {
+          "timeframe": "4h",
+          "state": "ESTABLISHED_UP",
+          "emaValues": [
+            104,
+            103,
+            102,
+            101,
+            100
+          ],
+          "alignment": {
+            "direction": "UP",
+            "candlesSinceAlignment": 20,
+            "alignedSinceCloseTime": 1000,
+            "saturated": false
+          },
+          "crossedOnLastCandle": false,
+          "emaDistance": 0.01,
+          "inTouchBand": false,
+          "lastClose": 101,
+          "lastCandleOpenTime": 500,
+          "insufficientHistory": false
+        }
+      },
+      "updatedAt": 1700000000000,
+      "mtf": {
+        "direction": "UP",
+        "timeframes": [
+          "1h",
+          "4h"
+        ],
+        "freshestCandlesSinceAlignment": 1
+      },
+      "expected": {
+        "formingTimeframes": [
+          "1h"
+        ],
+        "freshestCandlesSinceAlignment": 1,
+        "hasFormingTimeframe": true,
+        "allInsufficientHistory": false
+      }
+    }
+  ],
+  "sorts": [
+    {
+      "name": "recency_puts_nothing_forming_last",
+      "description": "A row with no formation sorts behind every row that has one.",
+      "key": "recency",
+      "rows": [
+        {
+          "info": {
+            "symbol": "CCCUSDT",
+            "baseAsset": "CCC",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 10,
+            "lastPrice": 100,
+            "priceChangePercent24h": 1.5
+          },
+          "analyses": {
+            "1h": {
+              "timeframe": "1h",
+              "state": "ESTABLISHED_UP",
+              "emaValues": [
+                104,
+                103,
+                102,
+                101,
+                100
+              ],
+              "alignment": {
+                "direction": "UP",
+                "candlesSinceAlignment": 40,
+                "alignedSinceCloseTime": 1000,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": 0.01,
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": false
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        },
+        {
+          "info": {
+            "symbol": "AAAUSDT",
+            "baseAsset": "AAA",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 10,
+            "lastPrice": 100,
+            "priceChangePercent24h": 1.5
+          },
+          "analyses": {
+            "1h": {
+              "timeframe": "1h",
+              "state": "FORMING_UP",
+              "emaValues": [
+                104,
+                103,
+                102,
+                101,
+                100
+              ],
+              "alignment": {
+                "direction": "UP",
+                "candlesSinceAlignment": 5,
+                "alignedSinceCloseTime": 1000,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": 0.01,
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": false
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        },
+        {
+          "info": {
+            "symbol": "BBBUSDT",
+            "baseAsset": "BBB",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 10,
+            "lastPrice": 100,
+            "priceChangePercent24h": 1.5
+          },
+          "analyses": {
+            "1h": {
+              "timeframe": "1h",
+              "state": "FORMING_UP",
+              "emaValues": [
+                104,
+                103,
+                102,
+                101,
+                100
+              ],
+              "alignment": {
+                "direction": "UP",
+                "candlesSinceAlignment": 1,
+                "alignedSinceCloseTime": 1000,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": 0.01,
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": false
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        }
+      ],
+      "expected": [
+        "BBBUSDT",
+        "AAAUSDT",
+        "CCCUSDT"
+      ]
+    },
+    {
+      "name": "recency_breaks_ties_on_volume",
+      "description": "Equal freshness resolves to the more liquid pair.",
+      "key": "recency",
+      "rows": [
+        {
+          "info": {
+            "symbol": "LOWUSDT",
+            "baseAsset": "LOW",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 1,
+            "lastPrice": 100,
+            "priceChangePercent24h": 1.5
+          },
+          "analyses": {
+            "1h": {
+              "timeframe": "1h",
+              "state": "FORMING_UP",
+              "emaValues": [
+                104,
+                103,
+                102,
+                101,
+                100
+              ],
+              "alignment": {
+                "direction": "UP",
+                "candlesSinceAlignment": 2,
+                "alignedSinceCloseTime": 1000,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": 0.01,
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": false
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        },
+        {
+          "info": {
+            "symbol": "HIGHUSDT",
+            "baseAsset": "HIGH",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 999,
+            "lastPrice": 100,
+            "priceChangePercent24h": 1.5
+          },
+          "analyses": {
+            "1h": {
+              "timeframe": "1h",
+              "state": "FORMING_UP",
+              "emaValues": [
+                104,
+                103,
+                102,
+                101,
+                100
+              ],
+              "alignment": {
+                "direction": "UP",
+                "candlesSinceAlignment": 2,
+                "alignedSinceCloseTime": 1000,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": 0.01,
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": false
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        }
+      ],
+      "expected": [
+        "HIGHUSDT",
+        "LOWUSDT"
+      ]
+    },
+    {
+      "name": "recency_ties_on_both_keys_keep_input_order",
+      "description": "Equal freshness and equal volume: the comparator is exhausted, so only a stable sort gives the same answer twice.",
+      "key": "recency",
+      "rows": [
+        {
+          "info": {
+            "symbol": "ZZZUSDT",
+            "baseAsset": "ZZZ",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 500,
+            "lastPrice": 100,
+            "priceChangePercent24h": 1.5
+          },
+          "analyses": {
+            "1h": {
+              "timeframe": "1h",
+              "state": "FORMING_UP",
+              "emaValues": [
+                104,
+                103,
+                102,
+                101,
+                100
+              ],
+              "alignment": {
+                "direction": "UP",
+                "candlesSinceAlignment": 2,
+                "alignedSinceCloseTime": 1000,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": 0.01,
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": false
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        },
+        {
+          "info": {
+            "symbol": "AAAUSDT",
+            "baseAsset": "AAA",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 500,
+            "lastPrice": 100,
+            "priceChangePercent24h": 1.5
+          },
+          "analyses": {
+            "1h": {
+              "timeframe": "1h",
+              "state": "FORMING_UP",
+              "emaValues": [
+                104,
+                103,
+                102,
+                101,
+                100
+              ],
+              "alignment": {
+                "direction": "UP",
+                "candlesSinceAlignment": 2,
+                "alignedSinceCloseTime": 1000,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": 0.01,
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": false
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        },
+        {
+          "info": {
+            "symbol": "MMMUSDT",
+            "baseAsset": "MMM",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 500,
+            "lastPrice": 100,
+            "priceChangePercent24h": 1.5
+          },
+          "analyses": {
+            "1h": {
+              "timeframe": "1h",
+              "state": "FORMING_UP",
+              "emaValues": [
+                104,
+                103,
+                102,
+                101,
+                100
+              ],
+              "alignment": {
+                "direction": "UP",
+                "candlesSinceAlignment": 2,
+                "alignedSinceCloseTime": 1000,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": 0.01,
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": false
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        }
+      ],
+      "expected": [
+        "ZZZUSDT",
+        "AAAUSDT",
+        "MMMUSDT"
+      ]
+    },
+    {
+      "name": "recency_with_nothing_forming_anywhere_falls_back_to_volume",
+      "description": "No row has a formation, so both sides substitute their own \"missing\" sentinel and the volume tie-break decides. A mismatched sentinel would surface here.",
+      "key": "recency",
+      "rows": [
+        {
+          "info": {
+            "symbol": "SMALLUSDT",
+            "baseAsset": "SMALL",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 5,
+            "lastPrice": 100,
+            "priceChangePercent24h": 1.5
+          },
+          "analyses": {
+            "1h": {
+              "timeframe": "1h",
+              "state": "ESTABLISHED_UP",
+              "emaValues": [
+                104,
+                103,
+                102,
+                101,
+                100
+              ],
+              "alignment": {
+                "direction": "UP",
+                "candlesSinceAlignment": 40,
+                "alignedSinceCloseTime": 1000,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": 0.01,
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": false
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        },
+        {
+          "info": {
+            "symbol": "BIGUSDT",
+            "baseAsset": "BIG",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 700,
+            "lastPrice": 100,
+            "priceChangePercent24h": 1.5
+          },
+          "analyses": {
+            "1h": {
+              "timeframe": "1h",
+              "state": "NEUTRAL",
+              "emaValues": [
+                104,
+                103,
+                102,
+                101,
+                100
+              ],
+              "alignment": {
+                "direction": null,
+                "candlesSinceAlignment": 0,
+                "alignedSinceCloseTime": null,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": 0.01,
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": false
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        },
+        {
+          "info": {
+            "symbol": "MIDUSDT",
+            "baseAsset": "MID",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 90,
+            "lastPrice": 100,
+            "priceChangePercent24h": 1.5
+          },
+          "analyses": {
+            "4h": {
+              "timeframe": "4h",
+              "state": "ESTABLISHED_DOWN",
+              "emaValues": [
+                104,
+                103,
+                102,
+                101,
+                100
+              ],
+              "alignment": {
+                "direction": "DOWN",
+                "candlesSinceAlignment": 12,
+                "alignedSinceCloseTime": 1000,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": 0.01,
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": false
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        }
+      ],
+      "expected": [
+        "BIGUSDT",
+        "MIDUSDT",
+        "SMALLUSDT"
+      ]
+    },
+    {
+      "name": "volume_is_descending",
+      "description": "Volume ordering ignores freshness entirely.",
+      "key": "volume",
+      "rows": [
+        {
+          "info": {
+            "symbol": "AAAUSDT",
+            "baseAsset": "AAA",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 100,
+            "lastPrice": 100,
+            "priceChangePercent24h": 1.5
+          },
+          "analyses": {
+            "1h": {
+              "timeframe": "1h",
+              "state": "FORMING_UP",
+              "emaValues": [
+                104,
+                103,
+                102,
+                101,
+                100
+              ],
+              "alignment": {
+                "direction": "UP",
+                "candlesSinceAlignment": 1,
+                "alignedSinceCloseTime": 1000,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": 0.01,
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": false
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        },
+        {
+          "info": {
+            "symbol": "BBBUSDT",
+            "baseAsset": "BBB",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 900,
+            "lastPrice": 100,
+            "priceChangePercent24h": 1.5
+          },
+          "analyses": {
+            "1h": {
+              "timeframe": "1h",
+              "state": "FORMING_UP",
+              "emaValues": [
+                104,
+                103,
+                102,
+                101,
+                100
+              ],
+              "alignment": {
+                "direction": "UP",
+                "candlesSinceAlignment": 5,
+                "alignedSinceCloseTime": 1000,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": 0.01,
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": false
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        },
+        {
+          "info": {
+            "symbol": "CCCUSDT",
+            "baseAsset": "CCC",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 500,
+            "lastPrice": 100,
+            "priceChangePercent24h": 1.5
+          },
+          "analyses": {
+            "1h": {
+              "timeframe": "1h",
+              "state": "FORMING_UP",
+              "emaValues": [
+                104,
+                103,
+                102,
+                101,
+                100
+              ],
+              "alignment": {
+                "direction": "UP",
+                "candlesSinceAlignment": 3,
+                "alignedSinceCloseTime": 1000,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": 0.01,
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": false
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        }
+      ],
+      "expected": [
+        "BBBUSDT",
+        "CCCUSDT",
+        "AAAUSDT"
+      ]
+    },
+    {
+      "name": "volume_ties_keep_input_order",
+      "description": "Volume has no secondary key, so equal volumes must not be reordered.",
+      "key": "volume",
+      "rows": [
+        {
+          "info": {
+            "symbol": "ZZZUSDT",
+            "baseAsset": "ZZZ",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 42,
+            "lastPrice": 100,
+            "priceChangePercent24h": 1.5
+          },
+          "analyses": {
+            "1h": {
+              "timeframe": "1h",
+              "state": "FORMING_UP",
+              "emaValues": [
+                104,
+                103,
+                102,
+                101,
+                100
+              ],
+              "alignment": {
+                "direction": "UP",
+                "candlesSinceAlignment": 9,
+                "alignedSinceCloseTime": 1000,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": 0.01,
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": false
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        },
+        {
+          "info": {
+            "symbol": "AAAUSDT",
+            "baseAsset": "AAA",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 42,
+            "lastPrice": 100,
+            "priceChangePercent24h": 1.5
+          },
+          "analyses": {
+            "1h": {
+              "timeframe": "1h",
+              "state": "FORMING_UP",
+              "emaValues": [
+                104,
+                103,
+                102,
+                101,
+                100
+              ],
+              "alignment": {
+                "direction": "UP",
+                "candlesSinceAlignment": 1,
+                "alignedSinceCloseTime": 1000,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": 0.01,
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": false
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        }
+      ],
+      "expected": [
+        "ZZZUSDT",
+        "AAAUSDT"
+      ]
+    },
+    {
+      "name": "change_is_descending_including_negatives",
+      "description": "Percent change sorts high to low, with losers below zero.",
+      "key": "change",
+      "rows": [
+        {
+          "info": {
+            "symbol": "FLATUSDT",
+            "baseAsset": "FLAT",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 10,
+            "lastPrice": 100,
+            "priceChangePercent24h": 0
+          },
+          "analyses": {
+            "1h": {
+              "timeframe": "1h",
+              "state": "FORMING_UP",
+              "emaValues": [
+                104,
+                103,
+                102,
+                101,
+                100
+              ],
+              "alignment": {
+                "direction": "UP",
+                "candlesSinceAlignment": 1,
+                "alignedSinceCloseTime": 1000,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": 0.01,
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": false
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        },
+        {
+          "info": {
+            "symbol": "DOWNUSDT",
+            "baseAsset": "DOWN",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 10,
+            "lastPrice": 100,
+            "priceChangePercent24h": -7.25
+          },
+          "analyses": {
+            "1h": {
+              "timeframe": "1h",
+              "state": "FORMING_DOWN",
+              "emaValues": [
+                104,
+                103,
+                102,
+                101,
+                100
+              ],
+              "alignment": {
+                "direction": "DOWN",
+                "candlesSinceAlignment": 1,
+                "alignedSinceCloseTime": 1000,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": 0.01,
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": false
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        },
+        {
+          "info": {
+            "symbol": "UPUSDT",
+            "baseAsset": "UP",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 10,
+            "lastPrice": 100,
+            "priceChangePercent24h": 12.5
+          },
+          "analyses": {
+            "1h": {
+              "timeframe": "1h",
+              "state": "FORMING_UP",
+              "emaValues": [
+                104,
+                103,
+                102,
+                101,
+                100
+              ],
+              "alignment": {
+                "direction": "UP",
+                "candlesSinceAlignment": 1,
+                "alignedSinceCloseTime": 1000,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": 0.01,
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": false
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        }
+      ],
+      "expected": [
+        "UPUSDT",
+        "FLATUSDT",
+        "DOWNUSDT"
+      ]
+    },
+    {
+      "name": "change_ties_keep_input_order",
+      "description": "Percent change has no secondary key either.",
+      "key": "change",
+      "rows": [
+        {
+          "info": {
+            "symbol": "ZZZUSDT",
+            "baseAsset": "ZZZ",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 1,
+            "lastPrice": 100,
+            "priceChangePercent24h": 3.5
+          },
+          "analyses": {
+            "1h": {
+              "timeframe": "1h",
+              "state": "FORMING_UP",
+              "emaValues": [
+                104,
+                103,
+                102,
+                101,
+                100
+              ],
+              "alignment": {
+                "direction": "UP",
+                "candlesSinceAlignment": 1,
+                "alignedSinceCloseTime": 1000,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": 0.01,
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": false
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        },
+        {
+          "info": {
+            "symbol": "AAAUSDT",
+            "baseAsset": "AAA",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 900,
+            "lastPrice": 100,
+            "priceChangePercent24h": 3.5
+          },
+          "analyses": {
+            "1h": {
+              "timeframe": "1h",
+              "state": "FORMING_UP",
+              "emaValues": [
+                104,
+                103,
+                102,
+                101,
+                100
+              ],
+              "alignment": {
+                "direction": "UP",
+                "candlesSinceAlignment": 1,
+                "alignedSinceCloseTime": 1000,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": 0.01,
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": false
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        }
+      ],
+      "expected": [
+        "ZZZUSDT",
+        "AAAUSDT"
+      ]
+    },
+    {
+      "name": "insufficient_history_rows_still_sort",
+      "description": "Rows whose every timeframe lacks history carry an Infinity emaDistance through the sort. They have no formation, so they trail behind the one row that does.",
+      "key": "recency",
+      "rows": [
+        {
+          "info": {
+            "symbol": "NEWAUSDT",
+            "baseAsset": "NEWA",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 3,
+            "lastPrice": 100,
+            "priceChangePercent24h": 1.5
+          },
+          "analyses": {
+            "1h": {
+              "timeframe": "1h",
+              "state": "NEUTRAL",
+              "emaValues": [],
+              "alignment": {
+                "direction": null,
+                "candlesSinceAlignment": 0,
+                "alignedSinceCloseTime": null,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": "Infinity",
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": true
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        },
+        {
+          "info": {
+            "symbol": "LIVEUSDT",
+            "baseAsset": "LIVE",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 2,
+            "lastPrice": 100,
+            "priceChangePercent24h": 1.5
+          },
+          "analyses": {
+            "1h": {
+              "timeframe": "1h",
+              "state": "FORMING_UP",
+              "emaValues": [
+                104,
+                103,
+                102,
+                101,
+                100
+              ],
+              "alignment": {
+                "direction": "UP",
+                "candlesSinceAlignment": 6,
+                "alignedSinceCloseTime": 1000,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": 0.01,
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": false
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        },
+        {
+          "info": {
+            "symbol": "NEWBUSDT",
+            "baseAsset": "NEWB",
+            "quoteAsset": "USDT",
+            "quoteVolume24h": 8,
+            "lastPrice": 100,
+            "priceChangePercent24h": 1.5
+          },
+          "analyses": {
+            "4h": {
+              "timeframe": "4h",
+              "state": "NEUTRAL",
+              "emaValues": [],
+              "alignment": {
+                "direction": null,
+                "candlesSinceAlignment": 0,
+                "alignedSinceCloseTime": null,
+                "saturated": false
+              },
+              "crossedOnLastCandle": false,
+              "emaDistance": "Infinity",
+              "inTouchBand": false,
+              "lastClose": 101,
+              "lastCandleOpenTime": 500,
+              "insufficientHistory": true
+            }
+          },
+          "updatedAt": 1700000000000,
+          "mtf": null
+        }
+      ],
+      "expected": [
+        "LIVEUSDT",
+        "NEWBUSDT",
+        "NEWAUSDT"
+      ]
+    }
+  ]
+}

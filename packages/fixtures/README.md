@@ -4,6 +4,9 @@ Golden vectors for the indicator and scan pipeline. The TypeScript suite in `app
 the Go suite in `apps/api` both assert against the JSON in `vectors/`. If either
 implementation stops agreeing with these files, CI fails.
 
+Two layers are covered: the indicators (`ema`, `trend`, `cross`, `mtf`) and the
+screener-row assembly built on top of them (`screener`).
+
 ## The rule: generate once, then freeze
 
 These files are **generated**, not hand-authored, and once committed they are treated as
@@ -30,6 +33,8 @@ a review responsibility, which is why a fixture diff deserves a second look.
 | ------------------------------------------------ | -------------------------------- |
 | `apps/web/src/lib/indicators/goldens.test.ts`     | Vitest, via the loader in `src/`  |
 | `apps/api/internal/indicators/goldens_test.go`    | `go test -run TestGolden`         |
+| `apps/web/src/lib/scanner/goldens.test.ts`        | Vitest, via the loader in `src/`  |
+| `apps/api/internal/scanner/goldens_test.go`       | `go test -run TestGolden`         |
 
 The Go decoder has one extra obligation the TypeScript side does not — see the non-finite
 section below.
@@ -108,10 +113,35 @@ An array of cases: fully materialized input `analyses`, the `settings`, and the 
 Analyses are stored materialized rather than as series references so that `evaluateMtf` can
 be tested as the pure function it is, without either suite recomputing indicators first.
 
+### `screener.json`
+
+An object with two arrays, covering the row assembly rather than the indicators.
+
+`rows` are `buildScanResult` cases: the call's arguments plus an `expected` block holding
+only the derived fields — `formingTimeframes`, `freshestCandlesSinceAlignment`,
+`hasFormingTimeframe`, `allInsufficientHistory`. The rest of a row is a copy of `info`, and
+asserting on a copy would report a divergence in the wrong place.
+
+`sorts` are `sortResults` cases: a `key`, the rows as `buildScanResult` inputs, and the
+resulting symbol order. Rows are stored as inputs rather than as assembled rows so a change
+to the assembly cannot quietly rewrite what the sort is handed.
+
+The entries worth the file space are the exhausted ties — equal freshness *and* equal
+volume, equal volume under the volume key — where both implementations must fall back to
+input order. A comparator that is merely close enough reshuffles a user's screener
+depending on which side rendered it, and neither language's own assertions would notice.
+
+Analyses are stored fully materialized here for the same reason as in `mtf.json`. Cases
+where every timeframe lacks history carry `emaDistance` as the `"Infinity"` sentinel, so
+this file is also what exercises the non-finite path end to end.
+
 ### `meta.json`
 
 Provenance: what the vectors were generated from and how many of each kind exist, so a
 stale or partially regenerated set is recognisable.
+
+The screener counts sit in a `screener` key beside `counts` rather than inside it, because
+the indicator suites assert on `counts` exactly.
 
 ## Floating-point equality
 

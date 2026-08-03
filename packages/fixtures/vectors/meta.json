@@ -7,5 +7,9 @@
     "trend": 13,
     "cross": 3,
     "mtf": 10
+  },
+  "screener": {
+    "rows": 9,
+    "sorts": 9
   }
 }

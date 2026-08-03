@@ -23,7 +23,21 @@ import {
   tangledAfterCross,
   upThenDown,
 } from '../src/lib/indicators/generators';
-import type { Timeframe, TimeframeAnalysis, TrendDirection, TrendState } from '@/types';
+import {
+  buildScanResult,
+  hasFormingTimeframe,
+  isAllInsufficientHistory,
+  sortResults,
+  type SortKey,
+} from '../src/lib/scanner/results';
+import type {
+  MtfConfirmation,
+  SymbolInfo,
+  Timeframe,
+  TimeframeAnalysis,
+  TrendDirection,
+  TrendState,
+} from '@/types';
 
 const OUT_DIR = fileURLToPath(new URL('../../../packages/fixtures/vectors/', import.meta.url));
 
@@ -333,6 +347,266 @@ const MTF_CASES: { name: string; analyses: Partial<Record<Timeframe, TimeframeAn
   ];
 
 /**
+ * Analyses feeding the screener-row vectors.
+ *
+ * Only the fields the row assembly and the sort actually read are varied; everything else
+ * is held constant so a vector diff points straight at what changed.
+ */
+function screenerAnalysis(
+  timeframe: Timeframe,
+  state: TrendState,
+  since: number,
+  options: { insufficient?: boolean } = {},
+): TimeframeAnalysis {
+  const insufficient = options.insufficient ?? false;
+  const direction: TrendDirection | null =
+    state === 'NEUTRAL' ? null : state.endsWith('UP') ? 'UP' : 'DOWN';
+
+  return {
+    timeframe,
+    state,
+    emaValues: insufficient ? [] : [104, 103, 102, 101, 100],
+    alignment: {
+      direction,
+      candlesSinceAlignment: since,
+      alignedSinceCloseTime: direction === null ? null : 1_000,
+      saturated: false,
+    },
+    crossedOnLastCandle: false,
+    // An unclassifiable timeframe reports Infinity rather than zero, and zero would read as
+    // "touching". This is the field the sentinel-string encoding below exists for.
+    emaDistance: insufficient ? Number.POSITIVE_INFINITY : 0.01,
+    inTouchBand: false,
+    lastClose: 101,
+    lastCandleOpenTime: 500,
+    insufficientHistory: insufficient,
+  };
+}
+
+function symbolInfo(
+  symbol: string,
+  quoteVolume24h = 1_000_000,
+  priceChangePercent24h = 1.5,
+): SymbolInfo {
+  return {
+    symbol,
+    baseAsset: symbol.replace('USDT', ''),
+    quoteAsset: 'USDT',
+    quoteVolume24h,
+    lastPrice: 100,
+    priceChangePercent24h,
+  };
+}
+
+/** The arguments of one `buildScanResult` call. */
+interface ScreenerRowInput {
+  info: SymbolInfo;
+  analyses: Partial<Record<Timeframe, TimeframeAnalysis>>;
+  updatedAt: number;
+  mtf: MtfConfirmation | null;
+}
+
+function rowInput(
+  info: SymbolInfo,
+  analyses: TimeframeAnalysis[],
+  mtf: MtfConfirmation | null = null,
+): ScreenerRowInput {
+  return { info, analyses: byTimeframe(...analyses), updatedAt: 1_700_000_000_000, mtf };
+}
+
+/**
+ * Row-assembly cases. The two things a divergence would hide are the ordering of
+ * `formingTimeframes` and whether a row appears at all, so the no-history and
+ * nothing-forming shapes are pinned alongside the ordering ones.
+ */
+const SCREENER_ROW_CASES: { name: string; description: string; input: ScreenerRowInput }[] = [
+  {
+    name: 'ordered_freshest_alignment_first',
+    description: 'Three forming timeframes with distinct ages: freshest leads, 4h trails.',
+    input: rowInput(symbolInfo('BTCUSDT'), [
+      screenerAnalysis('5m', 'FORMING_UP', 4),
+      screenerAnalysis('1h', 'FORMING_UP', 1),
+      screenerAnalysis('4h', 'FORMING_UP', 9),
+    ]),
+  },
+  {
+    name: 'equal_freshness_prefers_the_longer_timeframe',
+    description: 'Identical alignment ages, so the whole order is decided by the tie-break.',
+    input: rowInput(symbolInfo('ETHUSDT'), [
+      screenerAnalysis('5m', 'FORMING_UP', 2),
+      screenerAnalysis('15m', 'FORMING_UP', 2),
+      screenerAnalysis('1d', 'FORMING_UP', 2),
+    ]),
+  },
+  {
+    name: 'directions_mix_on_one_row',
+    description: 'A down formation and an up formation share a row; freshness still decides.',
+    input: rowInput(symbolInfo('SOLUSDT'), [
+      screenerAnalysis('15m', 'FORMING_DOWN', 1),
+      screenerAnalysis('4h', 'FORMING_UP', 3),
+    ]),
+  },
+  {
+    name: 'non_forming_states_are_excluded',
+    description: 'Established and neutral timeframes are not formations and must not be listed.',
+    input: rowInput(symbolInfo('ADAUSDT'), [
+      screenerAnalysis('5m', 'ESTABLISHED_UP', 40),
+      screenerAnalysis('1h', 'NEUTRAL', 0),
+      screenerAnalysis('4h', 'FORMING_DOWN', 3),
+    ]),
+  },
+  {
+    name: 'nothing_forming',
+    description: 'An established-only row: no formations, so the sort key has nothing to read.',
+    input: rowInput(symbolInfo('XRPUSDT'), [screenerAnalysis('1h', 'ESTABLISHED_UP', 40)]),
+  },
+  {
+    name: 'all_insufficient_history',
+    description:
+      'Every timeframe too short to classify. Each carries an Infinity emaDistance, which is ' +
+      'the field a naive JSON round trip turns into a silent zero.',
+    input: rowInput(symbolInfo('NEWUSDT'), [
+      screenerAnalysis('1h', 'NEUTRAL', 0, { insufficient: true }),
+      screenerAnalysis('4h', 'NEUTRAL', 0, { insufficient: true }),
+    ]),
+  },
+  {
+    name: 'partially_insufficient_history',
+    description: 'One timeframe lacks history, another is forming: the row is still classifiable.',
+    input: rowInput(symbolInfo('DOGEUSDT'), [
+      screenerAnalysis('1h', 'NEUTRAL', 0, { insufficient: true }),
+      screenerAnalysis('4h', 'FORMING_UP', 2),
+    ]),
+  },
+  {
+    name: 'no_analyses_at_all',
+    description:
+      'A symbol whose candles have not been fetched yet. Nothing to judge, so it is not ' +
+      'all-insufficient either.',
+    input: rowInput(symbolInfo('EMPTYUSDT'), []),
+  },
+  {
+    name: 'confirmed_row_carries_its_mtf',
+    description: 'A multi-timeframe confirmation rides along without touching the ordering.',
+    input: rowInput(
+      symbolInfo('LINKUSDT'),
+      [screenerAnalysis('1h', 'FORMING_UP', 1), screenerAnalysis('4h', 'ESTABLISHED_UP', 20)],
+      { direction: 'UP', timeframes: ['1h', '4h'], freshestCandlesSinceAlignment: 1 },
+    ),
+  },
+];
+
+/**
+ * Sort cases. The stability entries are the ones worth the file space: when every key ties,
+ * both implementations must fall back to input order, and a comparator that is merely
+ * "close enough" reshuffles a user's screener depending on which side rendered it.
+ */
+const SCREENER_SORT_CASES: {
+  name: string;
+  description: string;
+  key: SortKey;
+  rows: ScreenerRowInput[];
+}[] = [
+  {
+    name: 'recency_puts_nothing_forming_last',
+    description: 'A row with no formation sorts behind every row that has one.',
+    key: 'recency',
+    rows: [
+      rowInput(symbolInfo('CCCUSDT', 10), [screenerAnalysis('1h', 'ESTABLISHED_UP', 40)]),
+      rowInput(symbolInfo('AAAUSDT', 10), [screenerAnalysis('1h', 'FORMING_UP', 5)]),
+      rowInput(symbolInfo('BBBUSDT', 10), [screenerAnalysis('1h', 'FORMING_UP', 1)]),
+    ],
+  },
+  {
+    name: 'recency_breaks_ties_on_volume',
+    description: 'Equal freshness resolves to the more liquid pair.',
+    key: 'recency',
+    rows: [
+      rowInput(symbolInfo('LOWUSDT', 1), [screenerAnalysis('1h', 'FORMING_UP', 2)]),
+      rowInput(symbolInfo('HIGHUSDT', 999), [screenerAnalysis('1h', 'FORMING_UP', 2)]),
+    ],
+  },
+  {
+    name: 'recency_ties_on_both_keys_keep_input_order',
+    description:
+      'Equal freshness and equal volume: the comparator is exhausted, so only a stable sort ' +
+      'gives the same answer twice.',
+    key: 'recency',
+    rows: [
+      rowInput(symbolInfo('ZZZUSDT', 500), [screenerAnalysis('1h', 'FORMING_UP', 2)]),
+      rowInput(symbolInfo('AAAUSDT', 500), [screenerAnalysis('1h', 'FORMING_UP', 2)]),
+      rowInput(symbolInfo('MMMUSDT', 500), [screenerAnalysis('1h', 'FORMING_UP', 2)]),
+    ],
+  },
+  {
+    name: 'recency_with_nothing_forming_anywhere_falls_back_to_volume',
+    description:
+      'No row has a formation, so both sides substitute their own "missing" sentinel and the ' +
+      'volume tie-break decides. A mismatched sentinel would surface here.',
+    key: 'recency',
+    rows: [
+      rowInput(symbolInfo('SMALLUSDT', 5), [screenerAnalysis('1h', 'ESTABLISHED_UP', 40)]),
+      rowInput(symbolInfo('BIGUSDT', 700), [screenerAnalysis('1h', 'NEUTRAL', 0)]),
+      rowInput(symbolInfo('MIDUSDT', 90), [screenerAnalysis('4h', 'ESTABLISHED_DOWN', 12)]),
+    ],
+  },
+  {
+    name: 'volume_is_descending',
+    description: 'Volume ordering ignores freshness entirely.',
+    key: 'volume',
+    rows: [
+      rowInput(symbolInfo('AAAUSDT', 100), [screenerAnalysis('1h', 'FORMING_UP', 1)]),
+      rowInput(symbolInfo('BBBUSDT', 900), [screenerAnalysis('1h', 'FORMING_UP', 5)]),
+      rowInput(symbolInfo('CCCUSDT', 500), [screenerAnalysis('1h', 'FORMING_UP', 3)]),
+    ],
+  },
+  {
+    name: 'volume_ties_keep_input_order',
+    description: 'Volume has no secondary key, so equal volumes must not be reordered.',
+    key: 'volume',
+    rows: [
+      rowInput(symbolInfo('ZZZUSDT', 42), [screenerAnalysis('1h', 'FORMING_UP', 9)]),
+      rowInput(symbolInfo('AAAUSDT', 42), [screenerAnalysis('1h', 'FORMING_UP', 1)]),
+    ],
+  },
+  {
+    name: 'change_is_descending_including_negatives',
+    description: 'Percent change sorts high to low, with losers below zero.',
+    key: 'change',
+    rows: [
+      rowInput(symbolInfo('FLATUSDT', 10, 0), [screenerAnalysis('1h', 'FORMING_UP', 1)]),
+      rowInput(symbolInfo('DOWNUSDT', 10, -7.25), [screenerAnalysis('1h', 'FORMING_DOWN', 1)]),
+      rowInput(symbolInfo('UPUSDT', 10, 12.5), [screenerAnalysis('1h', 'FORMING_UP', 1)]),
+    ],
+  },
+  {
+    name: 'change_ties_keep_input_order',
+    description: 'Percent change has no secondary key either.',
+    key: 'change',
+    rows: [
+      rowInput(symbolInfo('ZZZUSDT', 1, 3.5), [screenerAnalysis('1h', 'FORMING_UP', 1)]),
+      rowInput(symbolInfo('AAAUSDT', 900, 3.5), [screenerAnalysis('1h', 'FORMING_UP', 1)]),
+    ],
+  },
+  {
+    name: 'insufficient_history_rows_still_sort',
+    description:
+      'Rows whose every timeframe lacks history carry an Infinity emaDistance through the ' +
+      'sort. They have no formation, so they trail behind the one row that does.',
+    key: 'recency',
+    rows: [
+      rowInput(symbolInfo('NEWAUSDT', 3), [
+        screenerAnalysis('1h', 'NEUTRAL', 0, { insufficient: true }),
+      ]),
+      rowInput(symbolInfo('LIVEUSDT', 2), [screenerAnalysis('1h', 'FORMING_UP', 6)]),
+      rowInput(symbolInfo('NEWBUSDT', 8), [
+        screenerAnalysis('4h', 'NEUTRAL', 0, { insufficient: true }),
+      ]),
+    ],
+  },
+];
+
+/**
  * `JSON.stringify` renders `Infinity` and `NaN` as `null`, which Go then decodes into a
  * silent `0` — the exact kind of divergence these vectors exist to catch. `emaDistance` is
  * `Infinity` whenever the series is too short to produce EMAs, so this is load-bearing.
@@ -395,6 +669,31 @@ const mtfVectors = MTF_CASES.map((testCase) => ({
 }));
 write('mtf.json', mtfVectors);
 
+const screenerRowVectors = SCREENER_ROW_CASES.map(({ name, description, input }) => {
+  const row = buildScanResult(input.info, input.analyses, input.updatedAt, input.mtf);
+  return {
+    name,
+    description,
+    ...input,
+    expected: {
+      formingTimeframes: row.formingTimeframes,
+      freshestCandlesSinceAlignment: row.freshestCandlesSinceAlignment,
+      hasFormingTimeframe: hasFormingTimeframe(row),
+      allInsufficientHistory: isAllInsufficientHistory(input.analyses),
+    },
+  };
+});
+
+const screenerSortVectors = SCREENER_SORT_CASES.map((testCase) => ({
+  ...testCase,
+  expected: sortResults(
+    testCase.rows.map((row) => buildScanResult(row.info, row.analyses, row.updatedAt, row.mtf)),
+    testCase.key,
+  ).map((row) => row.symbol),
+}));
+
+write('screener.json', { rows: screenerRowVectors, sorts: screenerSortVectors });
+
 write('meta.json', {
   generatedFrom: 'apps/web/src/lib/indicators (TypeScript reference implementation)',
   note: 'Generated once, then frozen. Change the fixtures first, then both implementations. See README.md.',
@@ -405,10 +704,14 @@ write('meta.json', {
     cross: crossVectors.length,
     mtf: mtfVectors.length,
   },
+  // Kept beside `counts` rather than inside it: the indicator suites assert on `counts`
+  // exactly, and the screener vectors are a separate gate over a separate package.
+  screener: { rows: screenerRowVectors.length, sorts: screenerSortVectors.length },
 });
 
 console.log(
   `wrote ${Object.keys(SERIES).length} series, ${emaVectors.length} ema, ` +
-    `${trendVectors.length} trend, ${crossVectors.length} cross, ${mtfVectors.length} mtf ` +
+    `${trendVectors.length} trend, ${crossVectors.length} cross, ${mtfVectors.length} mtf, ` +
+    `${screenerRowVectors.length} screener-row, ${screenerSortVectors.length} screener-sort ` +
     `vectors to ${OUT_DIR}`,
 );

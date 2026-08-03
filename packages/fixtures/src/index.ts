@@ -5,6 +5,7 @@ import type {
   CrossInfo,
   MtfConfirmation,
   ScannerSettings,
+  SymbolInfo,
   Timeframe,
   TimeframeAnalysis,
 } from '@trade-for-life/contracts';
@@ -112,11 +113,55 @@ export interface MtfVector {
   expected: MtfConfirmation | null;
 }
 
+/** The arguments of one `buildScanResult` call. */
+export interface ScreenerRowInput {
+  info: SymbolInfo;
+  analyses: Partial<Record<Timeframe, TimeframeAnalysis>>;
+  updatedAt: number;
+  mtf: MtfConfirmation | null;
+}
+
+/**
+ * One screener-row assembly case.
+ *
+ * `expected` holds only the derived fields: the rest of the row is a copy of `info`, and
+ * asserting on a copy would report a divergence in the wrong place.
+ */
+export interface ScreenerRowVector extends ScreenerRowInput {
+  name: string;
+  description: string;
+  expected: {
+    formingTimeframes: Timeframe[];
+    freshestCandlesSinceAlignment: number | null;
+    hasFormingTimeframe: boolean;
+    allInsufficientHistory: boolean;
+  };
+}
+
+/**
+ * One sort case. Rows are stored as `buildScanResult` inputs rather than as assembled rows
+ * so that a change to the assembly cannot quietly rewrite what the sort is handed.
+ */
+export interface ScreenerSortVector {
+  name: string;
+  description: string;
+  key: 'recency' | 'volume' | 'change';
+  rows: ScreenerRowInput[];
+  /** Symbols in the order the sort produces them. */
+  expected: string[];
+}
+
+export interface ScreenerVectors {
+  rows: ScreenerRowVector[];
+  sorts: ScreenerSortVector[];
+}
+
 /** Provenance recorded at generation time, so a stale golden set is recognisable. */
 export interface VectorsMeta {
   generatedFrom: string;
   note: string;
   counts: { series: number; ema: number; trend: number; cross: number; mtf: number };
+  screener: { rows: number; sorts: number };
 }
 
 export const series: Record<string, SeriesVector> = load('series.json');
@@ -124,6 +169,7 @@ export const emaVectors: EmaVector[] = load('ema.json');
 export const trendVectors: TrendVector[] = load('trend.json');
 export const crossVectors: CrossVector[] = load('cross.json');
 export const mtfVectors: MtfVector[] = load('mtf.json');
+export const screenerVectors: ScreenerVectors = load('screener.json');
 export const meta: VectorsMeta = load('meta.json');
 
 /** Returns a named series' closes, failing loudly rather than yielding `undefined`. */
