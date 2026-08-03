@@ -28,8 +28,11 @@ func CORS(origins []string) echo.MiddlewareFunc {
 
 	return middleware.CORSWithConfig(middleware.CORSConfig{
 		AllowOrigins: origins,
+		// Every method any endpoint uses. A missing one fails only in a browser — curl and
+		// the Go tests never send a preflight — so the list is written out in full rather
+		// than trimmed to what looks likely.
 		AllowMethods: []string{
-			http.MethodGet, http.MethodPost, http.MethodPatch,
+			http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch,
 			http.MethodDelete, http.MethodOptions,
 		},
 		// Authorization carries the Clerk session token; the correlation header is adopted
