@@ -7,7 +7,10 @@
 // diverges. Any intentional behaviour change goes into the fixtures first.
 package indicators
 
-import "math"
+import (
+	"encoding/json"
+	"math"
+)
 
 // Candle is one closed candlestick. Times are epoch milliseconds.
 type Candle struct {
@@ -146,3 +149,73 @@ var NoAlignment = RibbonAlignment{
 
 // infinity is the EmaDistance of an unclassifiable timeframe.
 var infinity = math.Inf(1)
+
+// jsonAnalysis mirrors TimeframeAnalysis with the non-finite field made encodable.
+//
+// EmaDistance is +Inf when history was insufficient, which is deliberate — zero would read
+// as "touching" — but JSON has no infinity, so encoding one fails outright. That failure is
+// not cosmetic: it silently drops every symbol with a short series from anything that
+// persists or serves these.
+type jsonAnalysis struct {
+	Timeframe           Timeframe       `json:"timeframe"`
+	State               TrendState      `json:"state"`
+	EmaValues           []float64       `json:"emaValues"`
+	Alignment           RibbonAlignment `json:"alignment"`
+	Cross               *CrossInfo      `json:"cross,omitempty"`
+	CrossedOnLastCandle bool            `json:"crossedOnLastCandle"`
+	// Null rather than a sentinel number, and null is also what JSON.stringify produces for
+	// Infinity in the browser — so both implementations put the same thing on the wire.
+	EmaDistance         *float64 `json:"emaDistance"`
+	InTouchBand         bool     `json:"inTouchBand"`
+	LastClose           float64  `json:"lastClose"`
+	LastCandleOpenTime  int64    `json:"lastCandleOpenTime"`
+	InsufficientHistory bool     `json:"insufficientHistory"`
+}
+
+// MarshalJSON encodes the analysis, mapping a non-finite EMA distance to null.
+func (a TimeframeAnalysis) MarshalJSON() ([]byte, error) {
+	out := jsonAnalysis{
+		Timeframe:           a.Timeframe,
+		State:               a.State,
+		EmaValues:           a.EmaValues,
+		Alignment:           a.Alignment,
+		Cross:               a.Cross,
+		CrossedOnLastCandle: a.CrossedOnLastCandle,
+		InTouchBand:         a.InTouchBand,
+		LastClose:           a.LastClose,
+		LastCandleOpenTime:  a.LastCandleOpenTime,
+		InsufficientHistory: a.InsufficientHistory,
+	}
+	if !math.IsInf(a.EmaDistance, 0) && !math.IsNaN(a.EmaDistance) {
+		distance := a.EmaDistance
+		out.EmaDistance = &distance
+	}
+	return json.Marshal(out)
+}
+
+// UnmarshalJSON decodes the analysis, restoring +Inf from a null distance so a round trip
+// through storage preserves "no measurable distance" rather than turning it into zero.
+func (a *TimeframeAnalysis) UnmarshalJSON(data []byte) error {
+	var in jsonAnalysis
+	if err := json.Unmarshal(data, &in); err != nil {
+		return err
+	}
+
+	*a = TimeframeAnalysis{
+		Timeframe:           in.Timeframe,
+		State:               in.State,
+		EmaValues:           in.EmaValues,
+		Alignment:           in.Alignment,
+		Cross:               in.Cross,
+		CrossedOnLastCandle: in.CrossedOnLastCandle,
+		EmaDistance:         math.Inf(1),
+		InTouchBand:         in.InTouchBand,
+		LastClose:           in.LastClose,
+		LastCandleOpenTime:  in.LastCandleOpenTime,
+		InsufficientHistory: in.InsufficientHistory,
+	}
+	if in.EmaDistance != nil {
+		a.EmaDistance = *in.EmaDistance
+	}
+	return nil
+}

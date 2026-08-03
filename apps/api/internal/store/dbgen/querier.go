@@ -11,7 +11,12 @@ import (
 type Querier interface {
 	AddWatchlistSymbol(ctx context.Context, arg AddWatchlistSymbolParams) error
 	CountEligibleSymbols(ctx context.Context) (int64, error)
+	CountScanResults(ctx context.Context) (int64, error)
 	CountWatchlistSymbols(ctx context.Context, clerkUserID string) (int64, error)
+	// Drops rows for symbols no longer in the scan set, so a delisted pair stops appearing in
+	// the screener rather than sitting there frozen at its last computed state.
+	DeleteScanResultsOutsideSet(ctx context.Context, dollar_1 []string) error
+	GetScanResult(ctx context.Context, symbol string) (ScanResult, error)
 	// Queries for the shared symbol universe.
 	//
 	// The per-account queries — watchlists, settings, alerts — arrive with the tasks that
@@ -28,6 +33,10 @@ type Querier interface {
 	// cleared", which the prompt must not conflate.
 	HasUserSettings(ctx context.Context, clerkUserID string) (bool, error)
 	ListEligibleSymbols(ctx context.Context, arg ListEligibleSymbolsParams) ([]Symbol, error)
+	// Reads the whole screener. The set is a few hundred rows, so it is returned in one query
+	// and filtered per account in the API rather than paginated — pagination over a list the
+	// client re-sorts locally would just move the sort server-side without saving anything.
+	ListScanResults(ctx context.Context) ([]ScanResult, error)
 	ListWatchlist(ctx context.Context, clerkUserID string) ([]string, error)
 	// Queries backing live stream subscriptions.
 	// Returns one row per watched symbol per account, carrying that account's enabled
@@ -38,6 +47,12 @@ type Querier interface {
 	// reference them still resolve.
 	MarkSymbolsIneligible(ctx context.Context, dollar_1 []string) error
 	RemoveWatchlistSymbol(ctx context.Context, arg RemoveWatchlistSymbolParams) error
+	// Queries backing server-side scanning.
+	//
+	// Results are shared: one row per symbol, with each account's enabled timeframes applied as
+	// a filter over them at read time. Nothing here is scoped by account, because nothing here
+	// is per-account.
+	UpsertScanResult(ctx context.Context, arg UpsertScanResultParams) error
 	UpsertSymbol(ctx context.Context, arg UpsertSymbolParams) error
 	// Insert-or-replace: settings are a single document per account, so a partial update is
 	// expressed by the caller reading, merging, and writing the whole row. That keeps the

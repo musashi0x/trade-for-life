@@ -68,6 +68,7 @@ not client ones, and must not move when the API version does.
 | `GET /v1/universe`                      | public | Stored universe snapshot. `minQuoteVolume`, `limit`.          |
 | `GET /v1/klines?symbol=&timeframe=`     | public | Closed candles, cache-first. Ineligible symbol is `404`.      |
 | `GET /v1/status`                        | public | Weight budget, backoff state, degraded subsystems.            |
+| `GET /v1/scan?timeframes=`              | public | The shared screener. `timeframes` filters the stored rows and never triggers a rescan. |
 | `GET/PUT /v1/watchlist`                 | Clerk  | The caller's own watchlist. `PUT` replaces the whole list.    |
 | `PUT/DELETE /v1/watchlist/:symbol`      | Clerk  | Add or remove one symbol. Full list answers `409`.            |
 | `GET/PUT /v1/settings`                  | Clerk  | The caller's own scanner settings, validated on write.        |
@@ -230,3 +231,21 @@ support question answerable.
 
 Platform log retention is finite. The `alerts` table is the durable record of what fired.
 Nothing should ever need to search the logs to answer "did this user get their alert".
+
+## Scan cadence
+
+Measured over the live 409-symbol universe rather than estimated:
+
+| Cycle        | Duration   | Weight |
+| ------------ | ---------- | ------ |
+| Cold start   | 222,461 ms | 3,414  |
+| Steady state | 3,789 ms   | 390    |
+
+A steady-state cycle uses about 6% of its 60-second interval and 43% of the 900 weight
+ceiling, because the cache only refetches a series whose candle has actually closed. That
+answers the design's open question about per-timeframe cadence: **no staggering is needed**,
+and adding it would be scheduling complexity solving a problem the measurements say does not
+exist. Worth revisiting if the universe or the timeframe set grows substantially.
+
+The cold-start figure is what a restart costs before the cache is warm, not what the system
+does per minute.

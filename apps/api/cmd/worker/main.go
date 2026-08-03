@@ -23,6 +23,8 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/ingest"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/scanloop"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/scanner"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
 )
 
@@ -44,6 +46,20 @@ var scanTimeframes = []indicators.Timeframe{
 
 // minQuoteVolume24h keeps essentially the whole tradable market while dropping dust.
 const minQuoteVolume24h = 100_000
+
+// The system-wide scan settings.
+//
+// These are not per-account by design: results are computed once and each account's enabled
+// timeframes are applied as a filter over them, so two users with different timeframes still
+// share one computation. The values match the web app's defaults, which is what makes a
+// signed-out browser and the server agree about what they are looking at.
+var (
+	scanEmaPeriods           = []int{7, 25, 50, 100, 200}
+	scanAnchorTimeframe      = indicators.TF1h
+	scanFormationWindow      = 5
+	scanTouchThreshold       = 0.0015
+	scanMinAlignedTimeframes = 2
+)
 
 func main() {
 	if err := run(); err != nil && !errors.Is(err, context.Canceled) {
@@ -90,6 +106,23 @@ func run() error {
 		Logger: logger,
 	})
 
+	scanStore := store.NewScanStore(db)
+	scan := scanloop.New(scanloop.Options{
+		Store:   scanStore,
+		Candles: scanloop.NewCachedCandles(klineCache, client),
+		Budget:  budget,
+		Logger:  logger,
+		Settings: scanner.Settings{
+			EmaPeriods:           scanEmaPeriods,
+			FormationWindow:      scanFormationWindow,
+			TouchThreshold:       scanTouchThreshold,
+			EnabledTimeframes:    scanTimeframes,
+			MinAlignedTimeframes: scanMinAlignedTimeframes,
+			AnchorTimeframe:      scanAnchorTimeframe,
+		},
+		MinQuoteVolume24h: minQuoteVolume24h,
+	})
+
 	service := ingest.New(ingest.Options{
 		Client:            client,
 		Cache:             klineCache,
@@ -99,9 +132,14 @@ func run() error {
 		ScanTimeframes:    scanTimeframes,
 		MinQuoteVolume24h: minQuoteVolume24h,
 		OnCandleClose: func(event binance.CandleCloseEvent) {
-			// The scan loop subscribes here once it exists. Logged at debug because a few
-			// thousand streams produce a close every few seconds, and one line each at
-			// info would bury everything else.
+			// Handing the close to the scan loop only enqueues it; the analysis and the
+			// write happen on the loop's own goroutine, because this runs on a shard's read
+			// loop and a shard that blocks stops consuming frames for every stream it
+			// carries.
+			scan.OnCandleClose(event)
+
+			// Debug because a few thousand streams produce a close every few seconds, and
+			// one line each at info would bury everything else.
 			logger.Debug("candle closed",
 				slog.String("symbol", event.Symbol),
 				slog.String("timeframe", string(event.Timeframe)),
@@ -124,6 +162,17 @@ func run() error {
 		close(done)
 	}()
 
+	// The scan loop runs alongside ingestion rather than after it: its first cycle reads
+	// whatever the cache and the stored universe already hold, so a restart puts rows back
+	// on the screener without waiting for a full ingestion pass.
+	scanDone := make(chan struct{})
+	go func() {
+		defer close(scanDone)
+		if err := scan.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			logger.Error("scan loop stopped", slog.String("error", err.Error()))
+		}
+	}()
+
 	select {
 	case err := <-done:
 		if err != nil && !errors.Is(err, context.Canceled) {
@@ -136,12 +185,20 @@ func run() error {
 		logger.Info("shutdown signal received")
 	}
 
-	// Ingestion unwinds with the context; this bounds how long that may take before the
-	// process exits anyway.
+	// Both unwind with the context; this bounds how long that may take before the process
+	// exits anyway. One deadline covers the pair, because a shutdown that waited the full
+	// timeout for each could take twice as long as the platform allows.
+	deadline := time.After(shutdownTimeout)
 	select {
 	case <-done:
-	case <-time.After(shutdownTimeout):
+	case <-deadline:
 		logger.Warn("ingestion did not stop within the shutdown timeout",
+			slog.Int64("timeout_ms", shutdownTimeout.Milliseconds()))
+	}
+	select {
+	case <-scanDone:
+	case <-deadline:
+		logger.Warn("the scan loop did not stop within the shutdown timeout",
 			slog.Int64("timeout_ms", shutdownTimeout.Milliseconds()))
 	}
 

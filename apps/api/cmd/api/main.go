@@ -28,6 +28,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/marketdata"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/scanapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
 )
 
@@ -133,6 +134,14 @@ func run() error {
 		Cache:  klineCache,
 		Client: binanceClient,
 		Budget: budget,
+		Logger: logger,
+	}).Register(public)
+
+	// The screener. Public for the same reason the market data is: the results are shared,
+	// and a signed-out visitor sees exactly what a signed-in one sees before their own
+	// timeframe filter is applied.
+	scanapi.New(scanapi.Options{
+		Store:  store.NewScanStore(db),
 		Logger: logger,
 	}).Register(public)
 

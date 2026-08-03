@@ -63,6 +63,7 @@ export function ScannerApp() {
         progress={scanner.progress}
         universeSize={scanner.universeSize}
         api={scanner.api}
+        serverScan={scanner.serverScan}
         connection={scanner.connection}
         errorCount={scanner.errors.length}
         onPause={scanner.pause}

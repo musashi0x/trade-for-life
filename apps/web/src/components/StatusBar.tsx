@@ -2,6 +2,7 @@
 
 import type { DegradedSubsystem, ScanProgress } from '@/types';
 import type { ApiClientState } from '@/lib/api/marketData';
+import type { ScanFreshness } from '@/lib/api/scanClient';
 import type { ConnectionStatus } from '@/lib/binance/klineStream';
 
 function relativeTime(timestamp: number | null): string {
@@ -29,6 +30,7 @@ export function StatusBar({
   progress,
   universeSize,
   api,
+  serverScan,
   connection,
   errorCount,
   onPause,
@@ -37,6 +39,8 @@ export function StatusBar({
   progress: ScanProgress;
   universeSize: number;
   api: ApiClientState | null;
+  /** Freshness of the backend's shared results, or null when it is not being read. */
+  serverScan: ScanFreshness | null;
   connection: ConnectionStatus;
   errorCount: number;
   onPause: () => void;
@@ -100,6 +104,15 @@ export function StatusBar({
         <span className="text-[var(--color-warn)]">
           Request limit reached — retrying at{' '}
           {new Date(clientBackoffUntil).toLocaleTimeString()}
+        </span>
+      )}
+
+      {serverScan && serverScan.staleRows > 0 && (
+        // Stale means the worker has stopped keeping these rows level with the candle
+        // clock. Saying how many beats a bare "stale", which leaves a user unable to tell
+        // one lagging pair from a stopped scan.
+        <span className="text-[var(--color-warn)]">
+          {serverScan.staleRows} of {serverScan.rows} server rows stale
         </span>
       )}
 

@@ -28,6 +28,20 @@ type Alert struct {
 	ReadAt           pgtype.Timestamptz
 }
 
+type ScanResult struct {
+	Symbol                        string
+	FormingTimeframes             []string
+	FreshestCandlesSinceAlignment *int32
+	MtfConfirmed                  bool
+	LastPrice                     float64
+	PriceChangePercent24h         float64
+	QuoteVolume24h                float64
+	Payload                       []byte
+	NewestCandleOpenTime          []byte
+	ComputedAt                    pgtype.Timestamptz
+	CycleID                       *string
+}
+
 type Symbol struct {
 	Symbol                string
 	BaseAsset             string

@@ -227,6 +227,26 @@ export interface UpstreamStatusResponse {
   serverAt: string;
 }
 
+/** One screener row as the backend serves it, with the freshness needed to qualify it. */
+export interface ScanRow extends ScanResult {
+  /** Enabled timeframes whose newest consumed candle is too far behind to read as current. */
+  staleTimeframes: Timeframe[];
+  /** True when every requested timeframe is stale, so the row is not being updated at all. */
+  stale: boolean;
+  computedAt: string;
+  /** The scan cycle that produced the row, which retrieves that cycle's log lines. */
+  cycleId?: string;
+}
+
+/** `GET /v1/scan` — the shared screener, filtered to the requested timeframes. */
+export interface ScanResponse {
+  results: ScanRow[];
+  count: number;
+  /** Echoes the filter that was applied, so a filtered response is distinguishable. */
+  timeframes: Timeframe[];
+  serverAt: string;
+}
+
 /** The error envelope every failing endpoint returns. */
 export interface ApiErrorResponse {
   error: {

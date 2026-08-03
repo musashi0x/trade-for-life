@@ -16,6 +16,8 @@ import {
 import { permissionStore } from '@/lib/alerts/permissionStore';
 import { accountStore, type StorageMode } from '@/lib/storage/accountStore';
 import { useAccountSync } from './useAccountSync';
+import { useServerScan } from './useServerScan';
+import type { ScanFreshness } from '@/lib/api/scanClient';
 import { addSymbol, removeSymbol } from '@/lib/storage/watchlist';
 
 const MAX_FEED_ENTRIES = 200;
@@ -42,6 +44,8 @@ export interface UseScannerValue {
   api: ApiClientState | null;
   /** Where the watchlist and settings are being read from and written to. */
   storage: { mode: StorageMode; loading: boolean; accountEmpty: boolean };
+  /** Freshness of the backend's shared scan results, or null when it is not being read. */
+  serverScan: ScanFreshness | null;
   connection: ConnectionStatus;
   watchlist: string[];
   settings: ScannerSettings;
@@ -110,6 +114,11 @@ export function useScanner(): UseScannerValue {
     () => (store.problem ? { kind: 'warn', message: store.problem } : localBanner),
     [store.problem, localBanner],
   );
+
+  // Reads only the freshness of the server's results. The screener on screen is still this
+  // browser's own computation, and rendering two sources at once would show a user two
+  // answers to the same question.
+  const serverScan = useServerScan(persisted.settings.enabledTimeframes);
 
   const storage = useMemo(
     () => ({ mode: store.mode, loading: store.loading, accountEmpty: store.accountEmpty }),
@@ -329,6 +338,7 @@ export function useScanner(): UseScannerValue {
       universeSize,
       api,
       storage,
+      serverScan,
       connection,
       watchlist: persisted.symbols,
       settings: persisted.settings,
@@ -353,6 +363,7 @@ export function useScanner(): UseScannerValue {
       universeSize,
       api,
       storage,
+      serverScan,
       connection,
       persisted.symbols,
       persisted.settings,
