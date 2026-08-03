@@ -53,7 +53,7 @@ export function ScannerApp() {
       <StatusBar
         progress={scanner.progress}
         universeSize={scanner.universeSize}
-        rateLimit={scanner.rateLimit}
+        api={scanner.api}
         connection={scanner.connection}
         errorCount={scanner.errors.length}
         onPause={scanner.pause}

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { Alert, PersistedState, ScanProgress, ScanResult, ScannerSettings } from '@/types';
-import { BinanceClient } from '@/lib/binance/client';
+import { MarketDataClient, type ApiClientState } from '@/lib/api/marketData';
 import { KlineCache } from '@/lib/binance/klineCache';
 import { KlineStream, type ConnectionStatus } from '@/lib/binance/klineStream';
 import { ScanEngine, type SymbolUpdate } from '@/lib/scanner/scanEngine';
@@ -16,9 +16,17 @@ import {
 import { permissionStore } from '@/lib/alerts/permissionStore';
 import { persistedStore } from '@/lib/storage/persistedStore';
 import { addSymbol, removeSymbol } from '@/lib/storage/watchlist';
-import type { RateLimitState } from '@/lib/binance/rateLimiter';
 
 const MAX_FEED_ENTRIES = 200;
+
+/**
+ * How often the backend's upstream status is polled.
+ *
+ * The scan cycle is a minute, and the status only changes when Binance rate-limits the
+ * backend or Redis goes away — both conditions a user should see within a cycle, neither
+ * worth a request every few seconds.
+ */
+const STATUS_POLL_MS = 30_000;
 
 export interface ScannerBanner {
   kind: 'info' | 'warn' | 'error';
@@ -29,7 +37,8 @@ export interface UseScannerValue {
   results: ScanResult[];
   progress: ScanProgress;
   universeSize: number;
-  rateLimit: RateLimitState | null;
+  /** Client-side request state plus the backend's own view of upstream health. */
+  api: ApiClientState | null;
   connection: ConnectionStatus;
   watchlist: string[];
   settings: ScannerSettings;
@@ -78,7 +87,7 @@ export function useScanner(): UseScannerValue {
     lastCompletedAt: null,
   });
   const [universeSize, setUniverseSize] = useState(0);
-  const [rateLimit, setRateLimit] = useState<RateLimitState | null>(null);
+  const [api, setApi] = useState<ApiClientState | null>(null);
   const [connection, setConnection] = useState<ConnectionStatus>('idle');
   const [alerts, setAlerts] = useState<Alert[]>([]);
   const [localBanner, setLocalBanner] = useState<ScannerBanner | null>(null);
@@ -99,7 +108,7 @@ export function useScanner(): UseScannerValue {
   const engineRef = useRef<ScanEngine | null>(null);
   const streamRef = useRef<KlineStream | null>(null);
   const deduperRef = useRef<AlertDeduper>(new AlertDeduper());
-  const clientRef = useRef<BinanceClient | null>(null);
+  const clientRef = useRef<MarketDataClient | null>(null);
 
   const pushAlert = useCallback((alert: Alert) => {
     setAlerts((current) => [alert, ...current].slice(0, MAX_FEED_ENTRIES));
@@ -153,7 +162,7 @@ export function useScanner(): UseScannerValue {
 
   // Build the engine and stream once; they are long-lived and driven by refs.
   useEffect(() => {
-    const client = new BinanceClient();
+    const client = new MarketDataClient();
     clientRef.current = client;
     const cache = new KlineCache();
 
@@ -188,9 +197,20 @@ export function useScanner(): UseScannerValue {
     });
     streamRef.current = stream;
 
-    const unsubscribe = client.queue.subscribe(setRateLimit);
+    const unsubscribe = client.queue.subscribe(setApi);
+
+    // The backend's degraded and rate-limited state is not visible from a successful
+    // response, so it is polled rather than inferred. A failure here is swallowed: the
+    // status endpoint being unavailable is itself only worth reporting once the scan
+    // starts failing, which surfaces on its own path.
+    const readStatus = () => {
+      void client.fetchStatus().catch(() => {});
+    };
+    readStatus();
+    const statusTimer = setInterval(readStatus, STATUS_POLL_MS);
 
     return () => {
+      clearInterval(statusTimer);
       unsubscribe();
       stream.close();
       engine.stop();
@@ -296,7 +316,7 @@ export function useScanner(): UseScannerValue {
       results,
       progress,
       universeSize,
-      rateLimit,
+      api,
       connection,
       watchlist: persisted.symbols,
       settings: persisted.settings,
@@ -319,7 +339,7 @@ export function useScanner(): UseScannerValue {
       results,
       progress,
       universeSize,
-      rateLimit,
+      api,
       connection,
       persisted.symbols,
       persisted.settings,

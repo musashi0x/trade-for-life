@@ -1,7 +1,7 @@
 'use client';
 
-import type { ScanProgress } from '@/types';
-import type { RateLimitState } from '@/lib/binance/rateLimiter';
+import type { DegradedSubsystem, ScanProgress } from '@/types';
+import type { ApiClientState } from '@/lib/api/marketData';
 import type { ConnectionStatus } from '@/lib/binance/klineStream';
 
 function relativeTime(timestamp: number | null): string {
@@ -19,10 +19,16 @@ const connectionLabel: Record<ConnectionStatus, string> = {
   closed: 'Disconnected',
 };
 
+/** What a degraded backend subsystem means for the data on screen. */
+const degradedLabel: Record<DegradedSubsystem, string> = {
+  weight_budget: 'shared request budget',
+  kline_cache: 'candle cache',
+};
+
 export function StatusBar({
   progress,
   universeSize,
-  rateLimit,
+  api,
   connection,
   errorCount,
   onPause,
@@ -30,7 +36,7 @@ export function StatusBar({
 }: {
   progress: ScanProgress;
   universeSize: number;
-  rateLimit: RateLimitState | null;
+  api: ApiClientState | null;
   connection: ConnectionStatus;
   errorCount: number;
   onPause: () => void;
@@ -38,7 +44,13 @@ export function StatusBar({
 }) {
   const scanning = progress.phase === 'scanning';
   const paused = progress.phase === 'paused';
-  const backingOff = rateLimit?.backoffUntil !== null && rateLimit?.backoffUntil !== undefined;
+
+  // Two different backoffs, and the distinction matters to a user: the backend is being
+  // rate limited by Binance, or this browser is being rate limited by the backend.
+  const upstream = api?.upstream ?? null;
+  const clientBackoffUntil = api?.backoffUntil ?? null;
+  const budget = upstream?.budget ?? null;
+  const degraded = upstream?.degraded ?? [];
 
   return (
     <section className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded border border-[var(--color-border-subtle)] bg-[var(--color-surface-raised)] px-3 py-2 text-sm">
@@ -66,18 +78,36 @@ export function StatusBar({
         ● {connectionLabel[connection]}
       </span>
 
-      {rateLimit && (
+      {budget && (
         <span
-          className={backingOff ? 'text-[var(--color-warn)]' : 'text-[var(--color-text-muted)]'}
+          className={
+            upstream?.rateLimited ? 'text-[var(--color-warn)]' : 'text-[var(--color-text-muted)]'
+          }
         >
-          Weight {rateLimit.usedWeight}/{rateLimit.ceiling}
-          {rateLimit.queued > 0 && ` · ${rateLimit.queued} queued`}
+          Weight {budget.usedWeight}/{budget.ceiling}
+          {api && api.queued > 0 && ` · ${api.queued} queued`}
         </span>
       )}
 
-      {backingOff && rateLimit?.backoffUntil && (
+      {upstream?.rateLimited && budget && budget.backoffUntil > 0 && (
         <span className="text-[var(--color-warn)]">
-          Rate limited — resuming at {new Date(rateLimit.backoffUntil).toLocaleTimeString()}
+          Exchange rate limited — resuming at{' '}
+          {new Date(budget.backoffUntil).toLocaleTimeString()}
+        </span>
+      )}
+
+      {clientBackoffUntil !== null && (
+        <span className="text-[var(--color-warn)]">
+          Request limit reached — retrying at{' '}
+          {new Date(clientBackoffUntil).toLocaleTimeString()}
+        </span>
+      )}
+
+      {degraded.length > 0 && (
+        // Data is still correct, just fetched the expensive way. Saying which subsystem
+        // beats a bare "degraded" that leaves a user guessing whether to trust the rows.
+        <span className="text-[var(--color-warn)]">
+          Degraded: {degraded.map((name) => degradedLabel[name] ?? name).join(', ')}
         </span>
       )}
 

@@ -1,4 +1,5 @@
 import type {
+  Candle,
   MtfConfirmation,
   ScanProgress,
   ScanResult,
@@ -7,7 +8,6 @@ import type {
   Timeframe,
   TimeframeAnalysis,
 } from '@/types';
-import { BinanceClient } from '@/lib/binance/client';
 import { KlineCache } from '@/lib/binance/klineCache';
 import { classifyTrend, type TrendConfig } from '@/lib/indicators/trend';
 import { evaluateMtf } from '@/lib/indicators/mtf';
@@ -51,8 +51,26 @@ export interface ScanEngineCallbacks {
   onError?: (message: string) => void;
 }
 
+/**
+ * What the engine needs from whatever supplies candles.
+ *
+ * Declared structurally rather than as a concrete class so the engine does not care where
+ * the data comes from. Today that is the Go API; it was the browser's own Binance proxy,
+ * and the switch was a one-line change here precisely because of this boundary.
+ */
+export interface MarketDataSource {
+  /** Bounded-concurrency gate the engine pauses and resumes with the scan. */
+  queue: {
+    pause: () => void;
+    resume: () => void;
+    isPaused: () => boolean;
+  };
+  fetchUniverse: (options: { minQuoteVolume24h: number }) => Promise<SymbolInfo[]>;
+  fetchKlines: (symbol: string, timeframe: Timeframe) => Promise<Candle[]>;
+}
+
 export interface ScanEngineOptions {
-  client: BinanceClient;
+  client: MarketDataSource;
   cache?: KlineCache;
   callbacks: ScanEngineCallbacks;
   now?: () => number;
@@ -88,7 +106,7 @@ export const BUDGET_ALIGNMENT_LOOKBACK = (settings: ScannerSettings): number =>
  * ~400-symbol × 5-timeframe scan inside the Binance weight budget.
  */
 export class ScanEngine {
-  private readonly client: BinanceClient;
+  private readonly client: MarketDataSource;
   private readonly cache: KlineCache;
   private readonly callbacks: ScanEngineCallbacks;
   private readonly now: () => number;

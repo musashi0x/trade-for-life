@@ -1,0 +1,338 @@
+import type {
+  ApiErrorResponse,
+  Candle,
+  KlinesResponse,
+  SymbolInfo,
+  Timeframe,
+  UniverseResponse,
+  UpstreamStatusResponse,
+} from '@/types';
+import { MAX_CONCURRENT_REQUESTS, REQUEST_MAX_RETRIES } from '@/lib/constants';
+import { timeframeMeta } from '@/lib/timeframes';
+
+/**
+ * Base URL of the Go API.
+ *
+ * The API is a separate service on its own domain, so this has to be an absolute URL in a
+ * deployment. The development default points at a locally running `cmd/api`, which is what
+ * `docker compose up -d && go run ./cmd/api` gives you.
+ */
+export const API_BASE_URL =
+  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, '') ?? 'http://localhost:8080';
+
+/** A non-2xx response that carried the API's error envelope. */
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code: string,
+    readonly details?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+
+  /** True while the backend is asking the caller to slow down or come back later. */
+  get isTransient(): boolean {
+    return this.status === 429 || this.status >= 500;
+  }
+}
+
+export interface ApiClientState {
+  inFlight: number;
+  queued: number;
+  paused: boolean;
+  /** Epoch ms until which requests are held after a 429, or null. */
+  backoffUntil: number | null;
+  /** The backend's own view of upstream health, or null before the first status read. */
+  upstream: UpstreamStatusResponse | null;
+}
+
+export type ApiClientListener = (state: ApiClientState) => void;
+
+/**
+ * Bounds how many requests are in flight and applies the backoff the API asks for.
+ *
+ * This is deliberately not a weight budget any more. The Binance weight ceiling is enforced
+ * server-side across every client, so a browser accounting for it locally would be
+ * duplicating a limit it cannot see the whole of. What is left is the client's own share of
+ * the per-address rate limit: bounded concurrency, and honouring `Retry-After`.
+ */
+export class RequestGate {
+  private inFlight = 0;
+  private waiters: Array<() => void> = [];
+  private backoffUntil: number | null = null;
+  private paused = false;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private listeners = new Set<ApiClientListener>();
+  private upstream: UpstreamStatusResponse | null = null;
+
+  constructor(
+    private readonly maxConcurrent: number = MAX_CONCURRENT_REQUESTS,
+    private readonly now: () => number = () => Date.now(),
+  ) {}
+
+  subscribe(listener: ApiClientListener): () => void {
+    this.listeners.add(listener);
+    listener(this.state());
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  state(): ApiClientState {
+    return {
+      inFlight: this.inFlight,
+      queued: this.waiters.length,
+      paused: this.paused,
+      backoffUntil: this.backoffUntil,
+      upstream: this.upstream,
+    };
+  }
+
+  /** Records the backend's status so the UI can show a degraded-data notice. */
+  setUpstream(status: UpstreamStatusResponse | null): void {
+    this.upstream = status;
+    this.emit();
+  }
+
+  pause(): void {
+    this.paused = true;
+    this.clearTimer();
+    this.emit();
+  }
+
+  resume(): void {
+    this.paused = false;
+    this.pump();
+  }
+
+  isPaused(): boolean {
+    return this.paused;
+  }
+
+  /** Holds every request for at least `ms`, used when the API answers 429. */
+  backoff(ms: number): void {
+    if (ms <= 0) return;
+    const until = this.now() + ms;
+    this.backoffUntil = Math.max(this.backoffUntil ?? 0, until);
+    this.scheduleWake();
+    this.emit();
+  }
+
+  private canStart(): boolean {
+    if (this.paused) return false;
+    if (this.inFlight >= this.maxConcurrent) return false;
+    return this.backoffUntil === null || this.now() >= this.backoffUntil;
+  }
+
+  private clearTimer(): void {
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+  }
+
+  private scheduleWake(): void {
+    if (this.waiters.length === 0 || this.paused) return;
+    if (this.backoffUntil === null) return;
+
+    const delay = this.backoffUntil - this.now();
+    if (delay <= 0) return;
+
+    this.clearTimer();
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.pump();
+    }, delay);
+  }
+
+  private pump(): void {
+    while (this.waiters.length > 0 && this.canStart()) {
+      const release = this.waiters.shift()!;
+      this.inFlight += 1;
+      release();
+    }
+    this.clearTimer();
+    this.scheduleWake();
+    this.emit();
+  }
+
+  private emit(): void {
+    if (this.listeners.size === 0) return;
+    const snapshot = this.state();
+    for (const listener of this.listeners) listener(snapshot);
+  }
+
+  private acquire(): Promise<void> {
+    // Queue behind existing waiters even when there is room, so the gate stays FIFO and a
+    // steady trickle cannot starve a request that has been waiting.
+    if (this.waiters.length === 0 && this.canStart()) {
+      this.inFlight += 1;
+      this.emit();
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      this.waiters.push(resolve);
+      this.scheduleWake();
+      this.emit();
+    });
+  }
+
+  async schedule<T>(task: () => Promise<T>): Promise<T> {
+    await this.acquire();
+    try {
+      return await task();
+    } finally {
+      this.inFlight -= 1;
+      this.pump();
+    }
+  }
+}
+
+/** Exponential backoff for a transient failure with no `Retry-After`: 500ms, 1s, 2s. */
+export function retryDelayMs(attempt: number): number {
+  return 500 * 2 ** attempt;
+}
+
+function shouldRetry(error: unknown, attempt: number): boolean {
+  if (attempt >= REQUEST_MAX_RETRIES - 1) return false;
+  // An ApiError that is not transient is a request the backend will reject identically
+  // every time — an unknown symbol, an unsupported timeframe — so retrying only costs the
+  // caller's rate-limit allowance.
+  if (error instanceof ApiError) return error.isTransient;
+  return true; // network-level failure
+}
+
+export interface MarketDataClientOptions {
+  baseUrl?: string;
+  gate?: RequestGate;
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/**
+ * Reads market data from the Go API.
+ *
+ * The browser no longer talks to Binance at all: universe discovery, the closed-candle
+ * cache, and the exchange's rate budget are all server-side, so a hundred open tabs cost
+ * the exchange what one costs. Scanning stays here — the classification runs against the
+ * candles this fetches, so a settings change still recomputes without a round trip.
+ */
+export class MarketDataClient {
+  /** Named `queue` so the scan engine's pause and resume path is unchanged. */
+  readonly queue: RequestGate;
+
+  private readonly baseUrl: string;
+  private readonly fetchImpl: typeof fetch;
+  private readonly now: () => number;
+  private readonly sleep: (ms: number) => Promise<void>;
+
+  constructor(options: MarketDataClientOptions = {}) {
+    this.baseUrl = (options.baseUrl ?? API_BASE_URL).replace(/\/$/, '');
+    this.queue = options.gate ?? new RequestGate();
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.now = options.now ?? (() => Date.now());
+    this.sleep = options.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  }
+
+  private async request<T>(path: string): Promise<T> {
+    let lastError: unknown;
+
+    for (let attempt = 0; attempt < REQUEST_MAX_RETRIES; attempt++) {
+      try {
+        return await this.queue.schedule(async () => {
+          const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+            headers: { accept: 'application/json' },
+          });
+
+          if (response.ok) return (await response.json()) as T;
+
+          const error = await toApiError(response);
+          if (response.status === 429) {
+            // The backend states how long to wait; the exponential fallback covers a
+            // proxy that stripped the header.
+            const header = response.headers.get('retry-after');
+            const retryAfterMs = header ? Number(header) * 1000 : retryDelayMs(attempt);
+            this.queue.backoff(retryAfterMs);
+          }
+          throw error;
+        });
+      } catch (error) {
+        lastError = error;
+        if (!shouldRetry(error, attempt)) break;
+        await this.sleep(retryAfterMsFor(error, attempt));
+      }
+    }
+
+    throw lastError;
+  }
+
+  /**
+   * The universe comes from the backend's stored snapshot, already filtered and sorted
+   * highest-volume first. The volume floor is still applied per user, because it is a
+   * setting rather than a property of the market.
+   */
+  async fetchUniverse(options: { minQuoteVolume24h: number }): Promise<SymbolInfo[]> {
+    const query = new URLSearchParams({
+      minQuoteVolume: String(options.minQuoteVolume24h),
+    });
+    const response = await this.request<UniverseResponse>(`/v1/universe?${query}`);
+    return response.symbols;
+  }
+
+  async fetchKlines(symbol: string, timeframe: Timeframe): Promise<Candle[]> {
+    // Validated here so an unsupported timeframe never becomes a request.
+    timeframeMeta(timeframe);
+
+    const query = new URLSearchParams({ symbol, timeframe });
+    const response = await this.request<KlinesResponse>(`/v1/klines?${query}`);
+    return response.candles;
+  }
+
+  /** Upstream health, for the degraded-data notice. Also records it on the gate. */
+  async fetchStatus(): Promise<UpstreamStatusResponse> {
+    const status = await this.request<UpstreamStatusResponse>('/v1/status');
+    this.queue.setUpstream(status);
+    return status;
+  }
+
+  /** Exposed for tests that need to assert on the client's own clock. */
+  currentTime(): number {
+    return this.now();
+  }
+}
+
+function retryAfterMsFor(error: unknown, attempt: number): number {
+  if (error instanceof ApiError && typeof error.details?.retry_after_seconds === 'number') {
+    return error.details.retry_after_seconds * 1000;
+  }
+  return retryDelayMs(attempt);
+}
+
+/**
+ * Turns a failing response into an ApiError.
+ *
+ * A body that is not the envelope is treated as a missing one rather than as a parse
+ * failure: a proxy or a gateway can answer before the API does, and losing the status code
+ * to a JSON error would make that indistinguishable from a bug in the API.
+ */
+async function toApiError(response: Response): Promise<ApiError> {
+  let code = 'http_error';
+  let message = `request failed: ${response.status}`;
+  let details: Record<string, unknown> | undefined;
+
+  try {
+    const body = (await response.json()) as ApiErrorResponse;
+    if (body?.error?.code) {
+      code = body.error.code;
+      message = body.error.message || message;
+      details = body.error.details;
+    }
+  } catch {
+    // Left as the status-derived default.
+  }
+
+  return new ApiError(message, response.status, code, details);
+}
