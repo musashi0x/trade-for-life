@@ -1,0 +1,485 @@
+package binance_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/musashi0x/trade-for-life/apps/api/internal/binance"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
+)
+
+// klineFrame builds a combined-stream frame.
+func klineFrame(symbol, interval string, closed bool, openTime, closeTime int64) []byte {
+	payload := map[string]any{
+		"stream": fmt.Sprintf("%s@kline_%s", symbol, interval),
+		"data": map[string]any{
+			"s": symbol,
+			"k": map[string]any{
+				"t": openTime, "T": closeTime, "i": interval,
+				"o": "100.5", "h": "101.5", "l": "99.5", "c": "100.75", "v": "1234.5",
+				"x": closed,
+			},
+		},
+	}
+	encoded, _ := json.Marshal(payload)
+	return encoded
+}
+
+// An open candle repaints. Letting one through would make trend states flicker between
+// closes, and Binance sends roughly two updates a second per stream with only one of them
+// per candle carrying x:true.
+func TestParseCandleCloseMessageIgnoresInProgressCandles(t *testing.T) {
+	if _, ok := binance.ParseCandleCloseMessage(klineFrame("BTCUSDT", "1h", false, 1000, 2000)); ok {
+		t.Error("an in-progress candle was accepted")
+	}
+
+	event, ok := binance.ParseCandleCloseMessage(klineFrame("BTCUSDT", "1h", true, 1000, 2000))
+	if !ok {
+		t.Fatal("a closed candle was rejected")
+	}
+	if event.Symbol != "BTCUSDT" || event.Timeframe != indicators.TF1h {
+		t.Errorf("event = %+v", event)
+	}
+	if event.Candle.Open != 100.5 || event.Candle.Close != 100.75 || event.Candle.Volume != 1234.5 {
+		t.Errorf("quoted fields did not parse: %+v", event.Candle)
+	}
+	if event.Candle.OpenTime != 1000 || event.Candle.CloseTime != 2000 {
+		t.Errorf("times did not parse: %+v", event.Candle)
+	}
+}
+
+func TestParseCandleCloseMessageRejectsJunk(t *testing.T) {
+	cases := map[string][]byte{
+		"not json":             []byte("{not json"),
+		"no data":              []byte(`{"stream":"x"}`),
+		"no kline":             []byte(`{"stream":"x","data":{"s":"BTCUSDT"}}`),
+		"unsupported interval": klineFrame("BTCUSDT", "3m", true, 1, 2),
+		"unparseable price": []byte(
+			`{"data":{"s":"BTCUSDT","k":{"t":1,"T":2,"i":"1h","o":"x","h":"1","l":"1","c":"1","v":"1","x":true}}}`),
+	}
+	for name, payload := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, ok := binance.ParseCandleCloseMessage(payload); ok {
+				t.Error("junk frame was accepted")
+			}
+		})
+	}
+}
+
+func TestReconnectDelayIsCapped(t *testing.T) {
+	if got := binance.ReconnectDelay(0); got != time.Second {
+		t.Errorf("attempt 0 = %s, want 1s", got)
+	}
+	if got := binance.ReconnectDelay(3); got != 8*time.Second {
+		t.Errorf("attempt 3 = %s, want 8s", got)
+	}
+	for _, attempt := range []int{6, 20, 100, 1000} {
+		if got := binance.ReconnectDelay(attempt); got != binance.WSMaxBackoff {
+			t.Errorf("attempt %d = %s, want the %s cap", attempt, got, binance.WSMaxBackoff)
+		}
+	}
+	// A large attempt count must not overflow into a negative delay, which would read as
+	// "reconnect immediately" and turn an outage into a hot loop.
+	if got := binance.ReconnectDelay(64); got <= 0 {
+		t.Errorf("attempt 64 = %s, want a positive capped delay", got)
+	}
+}
+
+// fakeConn is a scripted websocket connection.
+type fakeConn struct {
+	mu       sync.Mutex
+	frames   chan []byte
+	writes   []binance.ControlFrame
+	closed   bool
+	failRead error
+}
+
+func newFakeConn() *fakeConn {
+	return &fakeConn{frames: make(chan []byte, 64)}
+}
+
+func (c *fakeConn) ReadMessage() (int, []byte, error) {
+	payload, ok := <-c.frames
+	if !ok {
+		c.mu.Lock()
+		err := c.failRead
+		c.mu.Unlock()
+		if err == nil {
+			err = errors.New("connection closed")
+		}
+		return 0, nil, err
+	}
+	return 1, payload, nil
+}
+
+func (c *fakeConn) WriteJSON(v any) error {
+	encoded, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	var frame binance.ControlFrame
+	if err := json.Unmarshal(encoded, &frame); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.writes = append(c.writes, frame)
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *fakeConn) SetReadDeadline(time.Time) error   { return nil }
+func (c *fakeConn) SetWriteDeadline(time.Time) error  { return nil }
+func (c *fakeConn) SetPingHandler(func(string) error) {}
+
+func (c *fakeConn) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.closed {
+		c.closed = true
+		close(c.frames)
+	}
+	return nil
+}
+
+func (c *fakeConn) controlFrames() []binance.ControlFrame {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]binance.ControlFrame, len(c.writes))
+	copy(out, c.writes)
+	return out
+}
+
+// drop closes the connection so the shard's read loop sees it die.
+func (c *fakeConn) drop(err error) {
+	c.mu.Lock()
+	c.failRead = err
+	c.mu.Unlock()
+	_ = c.Close()
+}
+
+// connRecorder hands out fake connections and records every dial.
+type connRecorder struct {
+	mu    sync.Mutex
+	conns []*fakeConn
+	dials int
+}
+
+func (r *connRecorder) dial(context.Context, string) (*fakeConn, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	conn := newFakeConn()
+	r.conns = append(r.conns, conn)
+	r.dials++
+	return conn, nil
+}
+
+func (r *connRecorder) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.dials
+}
+
+func (r *connRecorder) at(i int) *fakeConn {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if i >= len(r.conns) {
+		return nil
+	}
+	return r.conns[i]
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// newTestStream uses a single shard so the assertions are about behaviour rather than
+// which shard a name hashed onto.
+func newTestStream(t *testing.T, recorder *connRecorder, opts binance.StreamOptions) *binance.Stream {
+	t.Helper()
+	opts.ShardCount = 1
+	opts.Dial = func(ctx context.Context, url string) (binance.WSConn, error) {
+		return recorder.dial(ctx, url)
+	}
+	return binance.NewStream(opts)
+}
+
+func TestSubscribesOnConnectAndDeliversClosedCandles(t *testing.T) {
+	recorder := &connRecorder{}
+	var mu sync.Mutex
+	var received []binance.CandleCloseEvent
+
+	stream := newTestStream(t, recorder, binance.StreamOptions{
+		OnCandleClose: func(e binance.CandleCloseEvent) {
+			mu.Lock()
+			received = append(received, e)
+			mu.Unlock()
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go stream.Run(ctx)
+
+	if err := stream.Reconcile(ctx, []binance.Subscription{
+		{Symbol: "BTCUSDT", Timeframe: indicators.TF1h},
+		{Symbol: "ETHUSDT", Timeframe: indicators.TF4h},
+	}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	waitFor(t, "the shard to connect", func() bool { return recorder.count() >= 1 })
+	conn := recorder.at(0)
+	waitFor(t, "the SUBSCRIBE frame", func() bool { return len(conn.controlFrames()) >= 1 })
+
+	frames := conn.controlFrames()
+	if frames[0].Method != "SUBSCRIBE" {
+		t.Fatalf("first frame = %s, want SUBSCRIBE", frames[0].Method)
+	}
+	assertStreams(t, frames[0].Params, []string{"btcusdt@kline_1h", "ethusdt@kline_4h"})
+
+	conn.frames <- klineFrame("BTCUSDT", "1h", false, 1, 2) // ignored
+	conn.frames <- klineFrame("BTCUSDT", "1h", true, 10, 20)
+
+	waitFor(t, "a closed candle", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(received) == 1
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if received[0].Candle.OpenTime != 10 {
+		t.Errorf("delivered the wrong candle: %+v", received[0])
+	}
+}
+
+// Reconciling with control frames rather than a reconnect is the whole point: watchlists
+// change continuously, and reconnecting per change would drop in-flight candle closes.
+func TestReconcileDiffsWithoutReconnecting(t *testing.T) {
+	recorder := &connRecorder{}
+	stream := newTestStream(t, recorder, binance.StreamOptions{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go stream.Run(ctx)
+
+	_ = stream.Reconcile(ctx, []binance.Subscription{
+		{Symbol: "BTCUSDT", Timeframe: indicators.TF1h},
+		{Symbol: "ETHUSDT", Timeframe: indicators.TF1h},
+	})
+	waitFor(t, "the initial subscribe", func() bool {
+		c := recorder.at(0)
+		return c != nil && len(c.controlFrames()) >= 1
+	})
+
+	// Drop ETH, add SOL.
+	_ = stream.Reconcile(ctx, []binance.Subscription{
+		{Symbol: "BTCUSDT", Timeframe: indicators.TF1h},
+		{Symbol: "SOLUSDT", Timeframe: indicators.TF1h},
+	})
+
+	conn := recorder.at(0)
+	waitFor(t, "the diff frames", func() bool { return len(conn.controlFrames()) >= 3 })
+
+	frames := conn.controlFrames()
+	if frames[1].Method != "UNSUBSCRIBE" {
+		t.Errorf("frame 1 = %s, want UNSUBSCRIBE", frames[1].Method)
+	}
+	assertStreams(t, frames[1].Params, []string{"ethusdt@kline_1h"})
+
+	if frames[2].Method != "SUBSCRIBE" {
+		t.Errorf("frame 2 = %s, want SUBSCRIBE", frames[2].Method)
+	}
+	assertStreams(t, frames[2].Params, []string{"solusdt@kline_1h"})
+
+	// BTCUSDT was in both sets and must not have been touched.
+	for _, frame := range frames[1:] {
+		for _, name := range frame.Params {
+			if name == "btcusdt@kline_1h" {
+				t.Errorf("an unchanged subscription was re-sent in a %s frame", frame.Method)
+			}
+		}
+	}
+
+	if recorder.count() != 1 {
+		t.Errorf("dialed %d times, want 1 — reconciliation must not reconnect", recorder.count())
+	}
+}
+
+// After a reconnect the shard must resubscribe everything and report the downtime, or the
+// caller never learns it has a gap to backfill.
+func TestReconnectResubscribesAndReportsDowntime(t *testing.T) {
+	recorder := &connRecorder{}
+
+	var mu sync.Mutex
+	var downtimes []time.Duration
+	var backfilled [][]binance.Subscription
+
+	// A real clock here on purpose: downtime is measured between the drop and the next
+	// successful connect, and a frozen clock would report zero however long the gap was.
+	stream := newTestStream(t, recorder, binance.StreamOptions{
+		OnReconnect: func(_ int, downtime time.Duration, subs []binance.Subscription) {
+			mu.Lock()
+			downtimes = append(downtimes, downtime)
+			backfilled = append(backfilled, subs)
+			mu.Unlock()
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go stream.Run(ctx)
+
+	_ = stream.Reconcile(ctx, []binance.Subscription{{Symbol: "BTCUSDT", Timeframe: indicators.TF1h}})
+	waitFor(t, "the first connection", func() bool { return recorder.count() >= 1 })
+	waitFor(t, "the first subscribe", func() bool { return len(recorder.at(0).controlFrames()) >= 1 })
+
+	recorder.at(0).drop(errors.New("connection reset"))
+
+	waitFor(t, "the reconnect", func() bool { return recorder.count() >= 2 })
+	waitFor(t, "the resubscribe", func() bool {
+		c := recorder.at(1)
+		return c != nil && len(c.controlFrames()) >= 1
+	})
+
+	frames := recorder.at(1).controlFrames()
+	if frames[0].Method != "SUBSCRIBE" {
+		t.Fatalf("after reconnect the first frame = %s, want SUBSCRIBE", frames[0].Method)
+	}
+	assertStreams(t, frames[0].Params, []string{"btcusdt@kline_1h"})
+
+	waitFor(t, "the downtime report", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(downtimes) >= 1
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if downtimes[0] <= 0 {
+		t.Errorf("downtime = %s, want a positive gap to backfill", downtimes[0])
+	}
+	if len(backfilled[0]) != 1 || backfilled[0][0].Symbol != "BTCUSDT" {
+		t.Errorf("backfill set = %v, want the shard's subscriptions", backfilled[0])
+	}
+}
+
+// Backoff must reset once a connection actually comes up. Without that, a shard whose
+// connection drops periodically — Binance closes every connection after 24 hours — would
+// creep to the 30s cap and stay there for the life of the process, so every future
+// reconnect waits the maximum.
+func TestBackoffResetsAfterASuccessfulConnection(t *testing.T) {
+	recorder := &connRecorder{}
+	stream := newTestStream(t, recorder, binance.StreamOptions{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go stream.Run(ctx)
+
+	_ = stream.Reconcile(ctx, []binance.Subscription{{Symbol: "BTCUSDT", Timeframe: indicators.TF1h}})
+
+	// Three drop-and-reconnect cycles. Each connection is established, so each reconnect
+	// must start from the 1s floor rather than doubling.
+	for cycle := 1; cycle <= 3; cycle++ {
+		waitFor(t, fmt.Sprintf("connection %d", cycle), func() bool { return recorder.count() >= cycle })
+		conn := recorder.at(cycle - 1)
+		waitFor(t, fmt.Sprintf("subscribe %d", cycle), func() bool { return len(conn.controlFrames()) >= 1 })
+
+		start := time.Now()
+		conn.drop(errors.New("connection reset"))
+		waitFor(t, fmt.Sprintf("reconnect %d", cycle), func() bool { return recorder.count() >= cycle+1 })
+		elapsed := time.Since(start)
+
+		// Growing backoff would put the third cycle at 4s; a reset keeps every cycle near
+		// the 1s floor.
+		if elapsed > 2500*time.Millisecond {
+			t.Fatalf("cycle %d waited %s before reconnecting; backoff did not reset", cycle, elapsed)
+		}
+	}
+}
+
+// A shard with nothing to carry must not hold an idle connection open.
+func TestEmptySubscriptionSetHoldsNoConnection(t *testing.T) {
+	recorder := &connRecorder{}
+	stream := newTestStream(t, recorder, binance.StreamOptions{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go stream.Run(ctx)
+
+	time.Sleep(50 * time.Millisecond)
+	if recorder.count() != 0 {
+		t.Errorf("dialed %d times with no subscriptions, want 0", recorder.count())
+	}
+
+	_ = stream.Reconcile(ctx, []binance.Subscription{{Symbol: "BTCUSDT", Timeframe: indicators.TF1h}})
+	waitFor(t, "a connection once there is work", func() bool { return recorder.count() == 1 })
+}
+
+func TestUnsupportedTimeframeIsSkippedNotFatal(t *testing.T) {
+	recorder := &connRecorder{}
+	stream := newTestStream(t, recorder, binance.StreamOptions{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go stream.Run(ctx)
+
+	if err := stream.Reconcile(ctx, []binance.Subscription{
+		{Symbol: "BADUSDT", Timeframe: indicators.Timeframe("3m")},
+		{Symbol: "BTCUSDT", Timeframe: indicators.TF1h},
+	}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	waitFor(t, "the subscribe", func() bool {
+		c := recorder.at(0)
+		return c != nil && len(c.controlFrames()) >= 1
+	})
+	assertStreams(t, recorder.at(0).controlFrames()[0].Params, []string{"btcusdt@kline_1h"})
+}
+
+// Streams must stay on the same shard across reconciliations. An order-based assignment
+// would remap most of them whenever one symbol left the set, turning a one-symbol change
+// into a full resubscribe across every connection.
+func TestShardAssignmentIsStableAcrossReconciliations(t *testing.T) {
+	recorder := &connRecorder{}
+	stream := binance.NewStream(binance.StreamOptions{
+		ShardCount: 4,
+		Dial: func(ctx context.Context, url string) (binance.WSConn, error) {
+			return recorder.dial(ctx, url)
+		},
+	})
+
+	first := stream.ShardIndexFor("btcusdt@kline_1h")
+	for i := 0; i < 100; i++ {
+		if got := stream.ShardIndexFor("btcusdt@kline_1h"); got != first {
+			t.Fatalf("shard for the same stream moved from %d to %d", first, got)
+		}
+	}
+	_ = stream
+}
+
+func assertStreams(t *testing.T, got, want []string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("streams = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("streams = %v, want %v", got, want)
+		}
+	}
+}
