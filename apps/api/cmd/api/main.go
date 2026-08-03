@@ -23,6 +23,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/auth"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/binance"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/cache"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/clienterrors"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/config"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/health"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
@@ -143,6 +144,21 @@ func run() error {
 	scanapi.New(scanapi.Options{
 		Store:  store.NewScanStore(db),
 		Logger: logger,
+	}).Register(public)
+
+	// Browser error reports. Public for a reason the others do not share: a signed-out
+	// visitor is precisely the case where a client-only failure is otherwise invisible, so
+	// requiring a session would blind the endpoint to the reports worth having. Identity is
+	// attached when the request carries a verifiable one and never taken from the body.
+	var clientErrorAuth *clienterrors.AuthOptions
+	if cfg.AuthEnabled() {
+		clientErrorAuth = &clienterrors.AuthOptions{
+			AuthorizedParties: cfg.ClerkAuthorizedParties,
+		}
+	}
+	clienterrors.New(clienterrors.Options{
+		Logger: logger,
+		Auth:   clientErrorAuth,
 	}).Register(public)
 
 	// Account-scoped endpoints. Mounted only when Clerk is configured: mounting them

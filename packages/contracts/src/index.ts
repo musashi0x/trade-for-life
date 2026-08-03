@@ -247,6 +247,35 @@ export interface ScanResponse {
   serverAt: string;
 }
 
+/**
+ * `POST /v1/client-errors` — one browser error report.
+ *
+ * This is an allowlist, not a starting point. The server decodes into exactly these fields
+ * and drops everything else, so a field added here without being added on the Go side is
+ * silently discarded — and a field added to neither is the design working: no session token,
+ * no stored state, no request or response body may ever travel on this endpoint.
+ */
+export interface ClientErrorReport {
+  message: string;
+  stack?: string;
+  /** The build the browser was running, so a report resolves to a deploy. */
+  build?: string;
+  /**
+   * The page path. Deliberately not the full URL: a query string carries whatever the app
+   * happened to put there, which is not something a report may decide to send.
+   */
+  path?: string;
+  /** `X-Request-Id` of the API call that failed, when the error came from one. */
+  requestId?: string;
+  /** Occurrences coalesced into this report. Absent means one. */
+  count?: number;
+}
+
+/** `POST /v1/client-errors` — acknowledgement. The reporter never reads it. */
+export interface ClientErrorAccepted {
+  recorded: boolean;
+}
+
 /** The error envelope every failing endpoint returns. */
 export interface ApiErrorResponse {
   error: {
