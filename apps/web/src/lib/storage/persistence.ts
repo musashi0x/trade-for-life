@@ -85,16 +85,26 @@ export function parseSettings(raw: unknown): ScannerSettings {
   };
 }
 
-export function normalizeSymbols(raw: unknown): string[] {
+/**
+ * Every distinct symbol in a payload, uppercased, with no cap applied.
+ *
+ * Kept separate from `normalizeSymbols` so an importer can tell "this file is too big" from
+ * "here are the first fifty of them" — which is the difference between refusing a file and
+ * silently discarding part of it.
+ */
+export function allSymbols(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
   for (const entry of raw) {
     if (typeof entry !== 'string') continue;
     const symbol = entry.trim().toUpperCase();
     if (symbol.length > 0) seen.add(symbol);
-    if (seen.size >= WATCHLIST_MAX_SYMBOLS) break;
   }
   return [...seen];
+}
+
+export function normalizeSymbols(raw: unknown): string[] {
+  return allSymbols(raw).slice(0, WATCHLIST_MAX_SYMBOLS);
 }
 
 /**
@@ -272,6 +282,17 @@ export function parseImport(json: string): ImportOutcome {
     raw = JSON.parse(json);
   } catch {
     return { ok: false, message: 'That file is not valid JSON.' };
+  }
+
+  // Refused rather than truncated. Silently importing the first fifty of a larger file
+  // would look like it worked and leave the user to discover the missing pairs later; the
+  // server enforces the same cap and would reject the upload anyway.
+  const symbolCount = isRecord(raw) ? allSymbols(raw.symbols).length : 0;
+  if (symbolCount > WATCHLIST_MAX_SYMBOLS) {
+    return {
+      ok: false,
+      message: `That file holds ${symbolCount} pairs; a watchlist takes at most ${WATCHLIST_MAX_SYMBOLS}.`,
+    };
   }
 
   const outcome = parsePersisted(raw);

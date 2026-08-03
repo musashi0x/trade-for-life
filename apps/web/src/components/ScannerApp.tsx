@@ -3,6 +3,7 @@
 import { useEffect } from 'react';
 import { useScanner } from '@/hooks/useScanner';
 import { AccountBar } from './AccountBar';
+import { MigrationPrompt } from './MigrationPrompt';
 import { ScreenerTable } from './ScreenerTable';
 import { StatusBar } from './StatusBar';
 import { WatchlistPanel } from './WatchlistPanel';
@@ -28,6 +29,12 @@ export function ScannerApp() {
         </p>
         <AccountBar />
       </header>
+
+      <MigrationPrompt
+        mode={scanner.storage.mode}
+        accountEmpty={scanner.storage.accountEmpty}
+        loading={scanner.storage.loading}
+      />
 
       {scanner.banner && (
         <div

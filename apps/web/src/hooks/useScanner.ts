@@ -14,7 +14,8 @@ import {
   type NotificationPermissionState,
 } from '@/lib/alerts/delivery';
 import { permissionStore } from '@/lib/alerts/permissionStore';
-import { persistedStore } from '@/lib/storage/persistedStore';
+import { accountStore, type StorageMode } from '@/lib/storage/accountStore';
+import { useAccountSync } from './useAccountSync';
 import { addSymbol, removeSymbol } from '@/lib/storage/watchlist';
 
 const MAX_FEED_ENTRIES = 200;
@@ -39,6 +40,8 @@ export interface UseScannerValue {
   universeSize: number;
   /** Client-side request state plus the backend's own view of upstream health. */
   api: ApiClientState | null;
+  /** Where the watchlist and settings are being read from and written to. */
+  storage: { mode: StorageMode; loading: boolean; accountEmpty: boolean };
   connection: ConnectionStatus;
   watchlist: string[];
   settings: ScannerSettings;
@@ -66,13 +69,16 @@ function nextAlertId(): string {
 }
 
 export function useScanner(): UseScannerValue {
-  // The watchlist lives in localStorage, which is external state: reading it through
-  // useSyncExternalStore avoids a load-then-setState effect and gives a stable
-  // server snapshot for hydration.
+  // Keeps the store pointed at the right backend for the current session.
+  useAccountSync();
+
+  // The watchlist is external state — localStorage when anonymous, the backend when signed
+  // in — so it is read through useSyncExternalStore rather than a load-then-setState
+  // effect. That also gives a stable server snapshot for hydration.
   const store = useSyncExternalStore(
-    persistedStore.subscribe,
-    persistedStore.getSnapshot,
-    persistedStore.getServerSnapshot,
+    accountStore.subscribe,
+    accountStore.getSnapshot,
+    accountStore.getServerSnapshot,
   );
   const persisted: PersistedState = store.state;
 
@@ -105,6 +111,11 @@ export function useScanner(): UseScannerValue {
     [store.problem, localBanner],
   );
 
+  const storage = useMemo(
+    () => ({ mode: store.mode, loading: store.loading, accountEmpty: store.accountEmpty }),
+    [store.mode, store.loading, store.accountEmpty],
+  );
+
   const engineRef = useRef<ScanEngine | null>(null);
   const streamRef = useRef<KlineStream | null>(null);
   const deduperRef = useRef<AlertDeduper>(new AlertDeduper());
@@ -116,7 +127,7 @@ export function useScanner(): UseScannerValue {
 
   const raiseAlerts = useCallback(
     (update: SymbolUpdate) => {
-      const { settings, symbols } = persistedStore.getSnapshot().state;
+      const { settings, symbols } = accountStore.getSnapshot().state;
       const watched = symbols.includes(update.symbol);
 
       for (const candidate of evaluateAlerts({
@@ -242,14 +253,14 @@ export function useScanner(): UseScannerValue {
   }, []);
 
   const start = useCallback(() => {
-    engineRef.current?.start(persistedStore.getSnapshot().state.settings);
+    engineRef.current?.start(accountStore.getSnapshot().state.settings);
   }, []);
 
   const pause = useCallback(() => engineRef.current?.pause(), []);
   const resume = useCallback(() => engineRef.current?.resume(), []);
 
   const updateSettings = useCallback((patch: Partial<ScannerSettings>) => {
-    persistedStore.update((current) => ({
+    accountStore.update((current) => ({
       ...current,
       settings: { ...current.settings, ...patch },
     }));
@@ -271,7 +282,7 @@ export function useScanner(): UseScannerValue {
   const toggleWatch = useCallback(
     (symbol: string) => {
       const normalized = symbol.trim().toUpperCase();
-      const current = persistedStore.getSnapshot().state;
+      const current = accountStore.getSnapshot().state;
       const watched = current.symbols.includes(normalized);
 
       const outcome = watched
@@ -288,7 +299,7 @@ export function useScanner(): UseScannerValue {
       // Ask for notification permission on the first watch, never on page load.
       const isFirstWatch = !watched && current.symbols.length === 0;
 
-      persistedStore.update((state) => ({ ...state, symbols: outcome.symbols }));
+      accountStore.update((state) => ({ ...state, symbols: outcome.symbols }));
 
       if (isFirstWatch && notificationPermission() === 'default') {
         void enableNotifications();
@@ -300,16 +311,16 @@ export function useScanner(): UseScannerValue {
   const clearAlerts = useCallback(() => setAlerts([]), []);
 
   const dismissBanner = useCallback(() => {
-    persistedStore.clearProblem();
+    accountStore.clearProblem();
     setLocalBanner(null);
   }, []);
 
   const importState = useCallback((state: PersistedState) => {
-    persistedStore.update(() => state);
+    accountStore.update(() => state);
     setLocalBanner({ kind: 'info', message: 'Watchlist imported.' });
   }, []);
 
-  const exportState = useCallback(() => persistedStore.getSnapshot().state, []);
+  const exportState = useCallback(() => accountStore.getSnapshot().state, []);
 
   return useMemo(
     () => ({
@@ -317,6 +328,7 @@ export function useScanner(): UseScannerValue {
       progress,
       universeSize,
       api,
+      storage,
       connection,
       watchlist: persisted.symbols,
       settings: persisted.settings,
@@ -340,6 +352,7 @@ export function useScanner(): UseScannerValue {
       progress,
       universeSize,
       api,
+      storage,
       connection,
       persisted.symbols,
       persisted.settings,

@@ -15,6 +15,7 @@ import {
   STORAGE_KEY,
   STORAGE_KEY_V1,
   STORAGE_VERSION,
+  WATCHLIST_MAX_SYMBOLS,
 } from '@/lib/constants';
 
 /** In-memory storage with an optional write failure, standing in for localStorage. */
@@ -300,5 +301,29 @@ describe('import and export', () => {
     const outcome = parseImport(JSON.stringify({ version: 42, symbols: [] }));
     expect(outcome.ok).toBe(false);
     expect(outcome.ok === false && outcome.message).toMatch(/version 42/);
+  });
+
+  // Refused rather than truncated. Importing the first fifty of a larger file would look
+  // like it worked and leave the user to find the missing pairs later, and the server
+  // enforces the same cap and would reject the upload anyway.
+  it('rejects an import that exceeds the watchlist cap', () => {
+    const symbols = Array.from(
+      { length: WATCHLIST_MAX_SYMBOLS + 1 },
+      (_, i) => `SYM${i}USDT`,
+    );
+    const outcome = parseImport(JSON.stringify({ ...defaultState(), symbols }));
+
+    expect(outcome.ok).toBe(false);
+    expect(outcome.ok === false && outcome.message).toMatch(
+      new RegExp(`${WATCHLIST_MAX_SYMBOLS + 1} pairs`),
+    );
+  });
+
+  it('accepts an import exactly at the cap', () => {
+    const symbols = Array.from({ length: WATCHLIST_MAX_SYMBOLS }, (_, i) => `SYM${i}USDT`);
+    const outcome = parseImport(JSON.stringify({ ...defaultState(), symbols }));
+
+    expect(outcome.ok).toBe(true);
+    expect(outcome.ok && outcome.state.symbols).toHaveLength(WATCHLIST_MAX_SYMBOLS);
   });
 });
