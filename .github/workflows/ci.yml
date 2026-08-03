@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web:
+    name: web (TypeScript)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm test
+
+  api:
+    name: api (Go)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/api
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache-dependency-path: apps/api/go.sum
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt needed on:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - run: go vet ./...
+      - run: go build ./...
+      - run: go test ./... -race
+
+  # The parity gate.
+  #
+  # Both suites above already run the golden vectors, but they run them as part of larger
+  # jobs where a failure reads as "the web tests broke" or "the API tests broke". This job
+  # runs only the vector assertions in both languages, so a divergence between the two
+  # implementations is reported as exactly that.
+  #
+  # It also catches the case the other jobs cannot: goldens that are stale relative to the
+  # generator. Regenerating and finding a diff means someone changed indicator behaviour
+  # without updating the fixtures first.
+  parity:
+    name: indicator parity (Go vs TypeScript)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache-dependency-path: apps/api/go.sum
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: TypeScript vectors
+        run: pnpm --filter @trade-for-life/web exec vitest run src/lib/indicators/goldens.test.ts
+
+      - name: Go vectors
+        working-directory: apps/api
+        run: go test ./internal/indicators/ -run TestGolden -v
+
+      - name: Goldens match the generator
+        run: |
+          pnpm --filter @trade-for-life/web fixtures:generate
+          if ! git diff --quiet -- packages/fixtures/vectors; then
+            echo "::error::Regenerating produced a different result — the goldens are stale."
+            echo "Indicator behaviour changed without the fixtures being updated first."
+            echo "See packages/fixtures/README.md for the fixture-first rule."
+            git diff --stat -- packages/fixtures/vectors
+            exit 1
+          fi

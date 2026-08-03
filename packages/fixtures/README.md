@@ -18,6 +18,22 @@ Regenerating to make a failing test pass is backwards, and defeats the only mech
 keeps the two implementations honest. A fixture diff in a pull request is a claim that the
 algorithm's behavior changed on purpose, and should be read that way.
 
+CI enforces the half of this it can. The `parity` job runs the vectors through both
+languages and then regenerates them: if regeneration produces a diff, the goldens are stale
+relative to the implementation and the build fails. That catches "changed the code, forgot
+the fixtures". It cannot catch "regenerated to make a failing test go green" — that one is
+a review responsibility, which is why a fixture diff deserves a second look.
+
+## Who asserts against these
+
+| Suite                                            | Runs                             |
+| ------------------------------------------------ | -------------------------------- |
+| `apps/web/src/lib/indicators/goldens.test.ts`     | Vitest, via the loader in `src/`  |
+| `apps/api/internal/indicators/goldens_test.go`    | `go test -run TestGolden`         |
+
+The Go decoder has one extra obligation the TypeScript side does not — see the non-finite
+section below.
+
 ## Why generated rather than hand-written
 
 `apps/web/src/lib/indicators/fixtures.ts` holds procedural *generators* — `monotonicUp`,
