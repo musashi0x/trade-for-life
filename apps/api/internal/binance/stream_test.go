@@ -1,11 +1,14 @@
 package binance_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +16,7 @@ import (
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/binance"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
 )
 
 // klineFrame builds a combined-stream frame.
@@ -448,6 +452,58 @@ func TestBackoffResetsAfterASuccessfulConnection(t *testing.T) {
 		if elapsed > 2500*time.Millisecond {
 			t.Fatalf("cycle %d waited %s before reconnecting; backoff did not reset", cycle, elapsed)
 		}
+	}
+}
+
+// A shard that cannot reach Binance retries indefinitely. One line per attempt across every
+// shard is a steady stream describing a single condition, so the repeats are coalesced into
+// one line carrying the count.
+func TestRepeatedReconnectAttemptsAreCoalescedIntoOneLine(t *testing.T) {
+	var logs bytes.Buffer
+	logger := logging.New(logging.Options{
+		Service: "test", Level: slog.LevelDebug, Writer: &logs,
+	})
+
+	var dials atomic.Int32
+	stream := binance.NewStream(binance.StreamOptions{
+		ShardCount: 1,
+		Logger:     logger,
+		Dial: func(context.Context, string) (binance.WSConn, error) {
+			dials.Add(1)
+			return nil, errors.New("dial tcp: connection refused")
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go stream.Run(ctx)
+
+	_ = stream.Reconcile(ctx, []binance.Subscription{{Symbol: "BTCUSDT", Timeframe: indicators.TF1h}})
+
+	// The backoff floor is one second, so a second attempt lands about a second in.
+	waitFor(t, "two failed dials", func() bool { return dials.Load() >= 2 })
+	cancel()
+
+	var reported int
+	decoder := json.NewDecoder(bytes.NewReader(logs.Bytes()))
+	for decoder.More() {
+		var line map[string]any
+		if err := decoder.Decode(&line); err != nil {
+			t.Fatalf("decode log line: %v", err)
+		}
+		if line["msg"] != "kline stream disconnected, reconnecting" {
+			continue
+		}
+		reported++
+		if line["level"] != "WARN" {
+			t.Errorf("level = %v, want WARN — a dropped connection is expected operationally",
+				line["level"])
+		}
+	}
+
+	if reported != 1 {
+		t.Errorf("emitted %d reconnect lines for %d failed dials, want 1",
+			reported, dials.Load())
 	}
 }
 

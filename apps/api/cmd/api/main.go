@@ -18,11 +18,13 @@ import (
 
 	"github.com/labstack/echo/v4"
 
+	"github.com/musashi0x/trade-for-life/apps/api/internal/binance"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/cache"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/config"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/health"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/marketdata"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
 )
 
@@ -74,11 +76,37 @@ func run() error {
 		}
 	}()
 
+	// The API reads the shared budget and cache rather than owning them: the worker fills
+	// the cache and spends most of the weight, and these give an API replica a way to serve
+	// a series the worker has not cached yet without going around the shared budget.
+	budget := binance.NewBudget(redis.Client, binance.BudgetOptions{Logger: logger})
+	klineCache := binance.NewKlineCache(redis.Client, logger, time.Now)
+	binanceClient := binance.NewClient(binance.ClientOptions{Budget: budget, Logger: logger})
+
 	e := httpx.NewEcho(logger)
+
+	// Applied above every route, including the probes: a browser preflight for a versioned
+	// endpoint must not depend on which group the endpoint lives in.
+	e.Use(httpx.CORS(cfg.WebOrigins))
+	if len(cfg.WebOrigins) == 0 {
+		logger.Warn("no web origins configured; browser requests will be refused",
+			slog.String("variable", "WEB_ORIGINS"))
+	}
 
 	checker := health.New(cfg.Service, version,
 		health.Check{Name: "postgres", Probe: db.Ping},
 		health.Check{Name: "redis", Probe: redis.Ping},
+	).WithDegradations(
+		// Neither fails readiness: both describe a process that is still serving, just
+		// spending more upstream weight to do it.
+		health.Degradation{
+			Name:     marketdata.DegradationKlineCache,
+			Degraded: klineCache.Degraded,
+		},
+		health.Degradation{
+			Name:     marketdata.DegradationWeightBudget,
+			Degraded: budget.Degraded,
+		},
 	)
 	checker.Register(e)
 
@@ -90,6 +118,20 @@ func run() error {
 			"api":     httpx.APIVersion,
 		})
 	})
+
+	// Public market data. The per-address limit is applied to this group only: it exists
+	// because these endpoints spend the shared Binance budget for an unauthenticated
+	// caller, which is not true of the account-scoped endpoints.
+	public := v1.Group("", httpx.RateLimitByAddress(
+		httpx.NewRateLimiter(cfg.PublicRateLimitPerMinute, cfg.PublicRateLimitBurst)))
+
+	marketdata.New(marketdata.Options{
+		Store:  store.NewMarketStore(db),
+		Cache:  klineCache,
+		Client: binanceClient,
+		Budget: budget,
+		Logger: logger,
+	}).Register(public)
 
 	server := &http.Server{
 		Addr:    fmt.Sprintf(":%d", cfg.Port),

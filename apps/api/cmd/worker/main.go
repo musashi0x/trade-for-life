@@ -93,6 +93,7 @@ func run() error {
 	service := ingest.New(ingest.Options{
 		Client:            client,
 		Cache:             klineCache,
+		Budget:            budget,
 		Store:             store.NewIngestStore(db),
 		Logger:            logger,
 		ScanTimeframes:    scanTimeframes,

@@ -178,6 +178,65 @@ export interface PersistedState {
   settings: ScannerSettings;
 }
 
+/**
+ * Backend API payloads.
+ *
+ * These mirror the Go response structs in `apps/api/internal/marketdata`. They are the
+ * contract that makes a rename on either side a type error rather than a runtime surprise,
+ * so a field added here must be added there in the same change.
+ */
+
+/** `GET /v1/universe` — the shared symbol universe from the stored snapshot. */
+export interface UniverseResponse {
+  symbols: SymbolInfo[];
+  count: number;
+  /** When the ingestion worker last refreshed the snapshot. Absent before the first refresh. */
+  updatedAt?: string;
+}
+
+/** `GET /v1/klines?symbol=&timeframe=` — a closed-candle series. */
+export interface KlinesResponse {
+  symbol: string;
+  timeframe: Timeframe;
+  candles: Candle[];
+  /** Whether the series came from the shared cache rather than from Binance. */
+  cached: boolean;
+}
+
+/** The shared Binance request-weight window. */
+export interface WeightBudgetState {
+  usedWeight: number;
+  ceiling: number;
+  /** Epoch milliseconds until which outbound requests are paused, or 0. */
+  backoffUntil: number;
+  inFlight: number;
+  /** True while the budget is running on a per-process fallback because Redis is unreachable. */
+  degraded: boolean;
+}
+
+/** Names the backend uses for a subsystem running in a reduced mode. */
+export type DegradedSubsystem = 'weight_budget' | 'kline_cache';
+
+/** `GET /v1/status` — upstream health, for the degraded-data notice. */
+export interface UpstreamStatusResponse {
+  budget: WeightBudgetState;
+  /** True while a backoff from an upstream 429 or 418 is in force. */
+  rateLimited: boolean;
+  cacheDegraded: boolean;
+  degraded?: DegradedSubsystem[];
+  serverAt: string;
+}
+
+/** The error envelope every failing endpoint returns. */
+export interface ApiErrorResponse {
+  error: {
+    /** Stable machine-readable identifier; branch on this, not on the message. */
+    code: string;
+    message: string;
+    details?: Record<string, unknown>;
+  };
+}
+
 export type ScanPhase = 'idle' | 'scanning' | 'paused';
 
 export interface ScanProgress {

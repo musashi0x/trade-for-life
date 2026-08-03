@@ -1,9 +1,11 @@
 package ingest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/binance"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
 )
 
 const hourMs = int64(60 * 60 * 1000)
@@ -144,18 +147,39 @@ func candle(openTime, closeTime int64) indicators.Candle {
 func newService(t *testing.T, redisClient *redis.Client, stub *binanceStub, store Store,
 	now func() time.Time, onClose func(binance.CandleCloseEvent)) (*Service, *binance.KlineCache) {
 	t.Helper()
+	service, cache, _ := newServiceWithLogs(t, redisClient, stub, store, now, onClose)
+	return service, cache
+}
+
+// newServiceWithLogs additionally captures the emitted lines, for the assertions about what
+// a cycle reports.
+func newServiceWithLogs(t *testing.T, redisClient *redis.Client, stub *binanceStub, store Store,
+	now func() time.Time, onClose func(binance.CandleCloseEvent),
+) (*Service, *binance.KlineCache, func() []map[string]any) {
+	t.Helper()
 
 	server := stub.server(t)
-	klineCache := binance.NewKlineCache(redisClient, nil, now)
+
+	var logs bytes.Buffer
+	logger := logging.New(logging.Options{
+		Service: "worker", Level: slog.LevelDebug, Writer: &logs,
+	})
+
+	klineCache := binance.NewKlineCache(redisClient, logger, now)
+	budget := binance.NewBudget(redisClient, binance.BudgetOptions{Logger: logger, Now: now})
 
 	service := New(Options{
 		Client: binance.NewClient(binance.ClientOptions{
 			BaseURL: server.URL,
+			Budget:  budget,
+			Logger:  logger,
 			Now:     now,
 			Sleep:   func(context.Context, time.Duration) error { return nil },
 		}),
 		Cache:          klineCache,
+		Budget:         budget,
 		Store:          store,
+		Logger:         logger,
 		Now:            now,
 		ScanTimeframes: []indicators.Timeframe{indicators.TF1h},
 		OnCandleClose:  onClose,
@@ -166,7 +190,29 @@ func newService(t *testing.T, redisClient *redis.Client, stub *binanceStub, stor
 			},
 		},
 	})
-	return service, klineCache
+
+	return service, klineCache, func() []map[string]any {
+		var lines []map[string]any
+		decoder := json.NewDecoder(bytes.NewReader(logs.Bytes()))
+		for decoder.More() {
+			var line map[string]any
+			if err := decoder.Decode(&line); err != nil {
+				t.Fatalf("decode log line: %v", err)
+			}
+			lines = append(lines, line)
+		}
+		return lines
+	}
+}
+
+// findLine returns the first line with the given message.
+func findLine(lines []map[string]any, msg string) map[string]any {
+	for _, line := range lines {
+		if line["msg"] == msg {
+			return line
+		}
+	}
+	return nil
 }
 
 // Appending the closed candle rather than invalidating is what keeps ingestion inside the
@@ -326,6 +372,92 @@ func TestBackfillSkipsTimeframesThatMissedNoClose(t *testing.T) {
 
 	if stub.calls() != 0 {
 		t.Errorf("issued %d kline requests for a 40s gap on 1h/1d streams, want 0", stub.calls())
+	}
+}
+
+// The summary line is the only per-cycle record: per-symbol lines would bury the stream and
+// outrun retention. Every measured quantity has to be a JSON number so the platform's
+// numeric filters apply to it.
+func TestUniverseCycleEmitsTheSummaryWithNumericAttributes(t *testing.T) {
+	redisClient := testRedis(t)
+	stub := &binanceStub{}
+	nowMs := int64(1_700_000_000_000)
+	now := func() time.Time { return time.UnixMilli(nowMs) }
+
+	service, _, lines := newServiceWithLogs(t, redisClient, stub, &fakeStore{}, now, nil)
+
+	if err := service.refreshUniverse(context.Background()); err != nil {
+		t.Fatalf("refresh universe: %v", err)
+	}
+
+	summary := findLine(lines(), "fetch cycle complete")
+	if summary == nil {
+		t.Fatalf("no cycle summary was emitted; lines: %v", lines())
+	}
+	if summary["cycle"] != "universe" {
+		t.Errorf("cycle = %v, want universe", summary["cycle"])
+	}
+
+	// Decoded from JSON, a number arrives as float64 and a string does not — which is
+	// exactly the distinction the platform's numeric filters depend on.
+	for _, key := range []string{
+		"weight_consumed", "weight_ceiling", "symbols_errored", "duration_ms",
+	} {
+		value, present := summary[key]
+		if !present {
+			t.Errorf("the summary carried no %s", key)
+			continue
+		}
+		if _, ok := value.(float64); !ok {
+			t.Errorf("%s = %#v, want a JSON number", key, value)
+		}
+	}
+
+	// exchangeInfo plus the 24h ticker snapshot.
+	wantWeight := float64(binance.ExchangeInfoWeight + binance.Ticker24hAllWeight)
+	if summary["weight_consumed"] != wantWeight {
+		t.Errorf("weight_consumed = %v, want %v", summary["weight_consumed"], wantWeight)
+	}
+	if summary["weight_ceiling"] != float64(binance.WeightSafetyCeiling) {
+		t.Errorf("weight_ceiling = %v, want %d",
+			summary["weight_ceiling"], binance.WeightSafetyCeiling)
+	}
+	if summary["symbols_errored"] != float64(0) {
+		t.Errorf("symbols_errored = %v, want 0", summary["symbols_errored"])
+	}
+}
+
+// A backfill is a fetch cycle too: its upstream cost has to be queryable the same way.
+func TestBackfillCycleEmitsTheSummary(t *testing.T) {
+	redisClient := testRedis(t)
+	stub := &binanceStub{}
+	nowMs := int64(1_700_000_000_000)
+	stub.lastClose = nowMs - 1
+	now := func() time.Time { return time.UnixMilli(nowMs) }
+
+	service, _, lines := newServiceWithLogs(t, redisClient, stub, &fakeStore{}, now, nil)
+
+	service.backfillGap(context.Background(), backfillRequest{
+		shard:    0,
+		downtime: 90 * time.Minute,
+		subscriptions: []binance.Subscription{
+			{Symbol: "BTCUSDT", Timeframe: indicators.TF1h},
+		},
+	})
+
+	summary := findLine(lines(), "fetch cycle complete")
+	if summary == nil {
+		t.Fatalf("no cycle summary was emitted; lines: %v", lines())
+	}
+	if summary["cycle"] != "backfill" {
+		t.Errorf("cycle = %v, want backfill", summary["cycle"])
+	}
+	if summary["weight_consumed"] != float64(binance.KlineRequestWeight) {
+		t.Errorf("weight_consumed = %v, want %d",
+			summary["weight_consumed"], binance.KlineRequestWeight)
+	}
+	if summary["symbols_errored"] != float64(0) {
+		t.Errorf("symbols_errored = %v, want 0", summary["symbols_errored"])
 	}
 }
 

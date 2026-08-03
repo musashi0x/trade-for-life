@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
 )
 
@@ -24,6 +25,13 @@ const (
 	Production  Environment = "production"
 )
 
+// Public rate-limit defaults, sized from what one scanning tab needs rather than from an
+// abstract sense of "reasonable" — see internal/httpx for the derivation.
+const (
+	DefaultPublicRateLimitPerMinute = httpx.DefaultPublicRateLimitPerMinute
+	DefaultPublicRateLimitBurst     = httpx.DefaultPublicRateLimitBurst
+)
+
 // Config is the fully validated configuration for either binary.
 type Config struct {
 	// Service names the running binary in every log line.
@@ -33,6 +41,17 @@ type Config struct {
 	LogLevel    slog.Level
 	DatabaseURL string
 	RedisURL    string
+
+	// PublicRateLimitPerMinute and PublicRateLimitBurst bound what one address may ask of
+	// the public endpoints. They exist because those endpoints spend the shared Binance
+	// weight budget on the caller's behalf.
+	PublicRateLimitPerMinute int
+	PublicRateLimitBurst     int
+
+	// WebOrigins are the exact origins allowed to make browser requests. Empty means no
+	// cross-origin access at all, which is the right default for a deployment that has not
+	// been told which origins to trust.
+	WebOrigins []string
 }
 
 // IsProduction reports whether the process is running in a deployed environment.
@@ -60,6 +79,9 @@ func (c *Config) LogValue() slog.Value {
 		slog.String("log_level", c.LogLevel.String()),
 		slog.String("database_url", redactURL(c.DatabaseURL)),
 		slog.String("redis_url", redactURL(c.RedisURL)),
+		slog.Int("public_rate_limit_per_minute", c.PublicRateLimitPerMinute),
+		slog.Int("public_rate_limit_burst", c.PublicRateLimitBurst),
+		slog.Any("web_origins", c.WebOrigins),
 	)
 }
 
@@ -111,6 +133,23 @@ func Load(service string) (*Config, error) {
 		problems = append(problems, "REDIS_URL is required")
 	}
 
+	cfg.PublicRateLimitPerMinute, err = positiveInt(
+		"PUBLIC_RATE_LIMIT_PER_MINUTE", DefaultPublicRateLimitPerMinute)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+
+	cfg.PublicRateLimitBurst, err = positiveInt(
+		"PUBLIC_RATE_LIMIT_BURST", DefaultPublicRateLimitBurst)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+
+	cfg.WebOrigins, err = originList("WEB_ORIGINS")
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+
 	if len(problems) > 0 {
 		return nil, fmt.Errorf("invalid configuration:\n  - %s", strings.Join(problems, "\n  - "))
 	}
@@ -131,6 +170,50 @@ func parseLevel(raw string) (slog.Level, error) {
 	default:
 		return 0, fmt.Errorf("LOG_LEVEL must be one of debug, info, warn, error; got %q", raw)
 	}
+}
+
+// originList reads a comma-separated list of exact origins.
+//
+// A wildcard is rejected rather than accepted and worked around: `*` cannot be combined
+// with credentials, so allowing it here would produce a configuration that looks permissive
+// and then fails in the browser once a session token is attached.
+func originList(key string) ([]string, error) {
+	raw := os.Getenv(key)
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+
+	var origins []string
+	for _, part := range strings.Split(raw, ",") {
+		origin := strings.TrimSpace(part)
+		if origin == "" {
+			continue
+		}
+		if origin == "*" {
+			return nil, fmt.Errorf("%s must list exact origins; %q is not allowed", key, origin)
+		}
+		if !strings.HasPrefix(origin, "http://") && !strings.HasPrefix(origin, "https://") {
+			return nil, fmt.Errorf(
+				"%s entries must include the scheme, got %q", key, origin)
+		}
+		origins = append(origins, strings.TrimSuffix(origin, "/"))
+	}
+	return origins, nil
+}
+
+// positiveInt reads an optional positive integer, rejecting zero and negatives rather than
+// silently substituting the default: a deployment that sets a limit to 0 means something by
+// it, and quietly ignoring the value would hide the mistake.
+func positiveInt(key string, fallback int) (int, error) {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < 1 {
+		return 0, fmt.Errorf("%s must be a positive integer, got %q", key, raw)
+	}
+	return value, nil
 }
 
 func getenvDefault(key, fallback string) string {

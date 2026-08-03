@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
 )
 
 // Binance caps a single connection at 1024 streams. The scan set alone reaches ~390
@@ -86,6 +88,10 @@ type StreamOptions struct {
 
 	ShardCount      int
 	StreamsPerShard int
+
+	// ReconnectLogInterval bounds how often one shard's reconnect streak reports. Zero
+	// takes the logging package's default.
+	ReconnectLogInterval time.Duration
 }
 
 // Stream maintains the live kline subscriptions across a pool of connections.
@@ -102,6 +108,11 @@ type Stream struct {
 
 	onCandleClose func(CandleCloseEvent)
 	onReconnect   func(int, time.Duration, []Subscription)
+
+	// reconnects coalesces a shard's repeated reconnect attempts. A shard that cannot reach
+	// Binance retries every 30 seconds indefinitely, and a line per attempt across sixteen
+	// shards is a steady stream of noise describing one condition.
+	reconnects *logging.Throttle
 
 	streamsPerShard int
 	shards          []*shard
@@ -144,6 +155,7 @@ func NewStream(opts StreamOptions) *Stream {
 		now:             opts.Now,
 		onCandleClose:   opts.OnCandleClose,
 		onReconnect:     opts.OnReconnect,
+		reconnects:      logging.NewThrottle(opts.ReconnectLogInterval),
 		streamsPerShard: opts.StreamsPerShard,
 	}
 
@@ -376,6 +388,12 @@ func sampleStreams(streams []string) []string {
 
 func (sh *shard) isConnected() bool { return sh.connected.Load() }
 
+// reconnectKey scopes the reconnect throttle per shard, so one shard flapping does not
+// suppress the first report from another.
+func (sh *shard) reconnectKey() string {
+	return fmt.Sprintf("reconnect:shard:%d", sh.index)
+}
+
 func (sh *shard) subscriptions() []Subscription {
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
@@ -513,6 +531,9 @@ func (sh *shard) run(ctx context.Context) {
 		if established {
 			attempt = 0
 			disconnectedAt = sh.parent.now()
+			// A connection that came up ends the previous streak, so this drop reports
+			// immediately instead of being counted against an outage already over.
+			sh.parent.reconnects.Reset(sh.reconnectKey())
 		} else if disconnectedAt.IsZero() {
 			disconnectedAt = sh.parent.now()
 		}
@@ -521,8 +542,10 @@ func (sh *shard) run(ctx context.Context) {
 		delay := ReconnectDelay(attempt - 1)
 
 		// A dropped connection is expected operationally — Binance closes every
-		// connection after 24 hours — so this is a warning, not an error.
-		sh.parent.logger.Warn("kline stream disconnected, reconnecting",
+		// connection after 24 hours — so this is a warning, not an error. Repeated
+		// identical failures are coalesced into one line carrying the occurrence count.
+		sh.parent.reconnects.Warn(sh.parent.logger, sh.reconnectKey(),
+			"kline stream disconnected, reconnecting",
 			slog.Int("shard", sh.index),
 			slog.Int("attempt", attempt),
 			slog.Int64("retry_in_ms", delay.Milliseconds()),

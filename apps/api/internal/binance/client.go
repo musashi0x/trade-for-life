@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
@@ -62,6 +63,10 @@ type Client struct {
 	logger  *slog.Logger
 	now     func() time.Time
 	sleep   func(context.Context, time.Duration) error
+
+	// failures coalesces repeated handled failures. Rate limiting and transport errors
+	// repeat across every symbol of a sweep, and a line each would bury the stream.
+	failures *logging.Throttle
 }
 
 // ClientOptions configures a Client.
@@ -72,6 +77,9 @@ type ClientOptions struct {
 	Logger  *slog.Logger
 	Now     func() time.Time
 	Sleep   func(context.Context, time.Duration) error
+	// FailureLogInterval bounds how often one repeating failure reports. Zero takes the
+	// logging package's default.
+	FailureLogInterval time.Duration
 }
 
 // NewClient builds a Binance client.
@@ -92,12 +100,13 @@ func NewClient(opts ClientOptions) *Client {
 		opts.Sleep = sleepContext
 	}
 	return &Client{
-		baseURL: opts.BaseURL,
-		http:    opts.HTTP,
-		budget:  opts.Budget,
-		logger:  opts.Logger,
-		now:     opts.Now,
-		sleep:   opts.Sleep,
+		baseURL:  opts.BaseURL,
+		http:     opts.HTTP,
+		budget:   opts.Budget,
+		logger:   opts.Logger,
+		now:      opts.Now,
+		sleep:    opts.Sleep,
+		failures: logging.NewThrottle(opts.FailureLogInterval),
 	}
 }
 
@@ -128,11 +137,18 @@ func shouldRetry(err error, attempt int) bool {
 
 // request performs one budgeted, retried GET and decodes the JSON body into out.
 func (c *Client) request(ctx context.Context, path string, weight int, out any) error {
+	endpoint := endpointOf(path)
 	var lastErr error
+	attempts := 0
 
 	for attempt := 0; attempt < RequestMaxRetries; attempt++ {
+		attempts++
 		err := c.attempt(ctx, path, weight, attempt, out)
 		if err == nil {
+			// The endpoint is answering again, so the next failure starts a fresh streak
+			// rather than inflating the count of one the client already recovered from.
+			c.failures.Reset(failureKey(endpoint))
+			c.failures.Reset(rateLimitKey(endpoint))
 			return nil
 		}
 		lastErr = err
@@ -154,8 +170,29 @@ func (c *Client) request(ctx context.Context, path string, weight int, out any) 
 		}
 	}
 
+	// Warning rather than error: the caller contains this — one failing symbol is marked
+	// errored for the cycle and the cycle continues. Error level is reserved for conditions
+	// that stay broken without a human.
+	c.failures.Warn(logging.FromContext(ctx), failureKey(endpoint), "binance request failed",
+		slog.String("endpoint", endpoint),
+		slog.Int("attempts", attempts),
+		slog.String("error", lastErr.Error()),
+	)
+
 	return lastErr
 }
+
+// endpointOf strips the query string, so every symbol's kline request shares one throttle
+// key rather than each getting its own line.
+func endpointOf(path string) string {
+	if q := strings.IndexByte(path, '?'); q >= 0 {
+		return path[:q]
+	}
+	return path
+}
+
+func failureKey(endpoint string) string   { return "request:" + endpoint }
+func rateLimitKey(endpoint string) string { return "ratelimit:" + endpoint }
 
 func (c *Client) attempt(ctx context.Context, path string, weight, attempt int, out any) error {
 	if c.budget != nil {
@@ -194,6 +231,17 @@ func (c *Client) attempt(ctx context.Context, path string, weight, attempt int, 
 		if c.budget != nil {
 			c.budget.Backoff(ctx, retryAfter)
 		}
+
+		// Rate limiting is handled by design — the backoff is the handling — so this is a
+		// warning. It is throttled because a 429 during a sweep hits request after request.
+		c.failures.Warn(logging.FromContext(ctx), rateLimitKey(endpointOf(path)),
+			"binance rate limited, backing off",
+			slog.String("endpoint", endpointOf(path)),
+			slog.Int("status", resp.StatusCode),
+			slog.Int64("backoff_ms", retryAfter.Milliseconds()),
+			slog.Bool("retry_after_header", resp.Header.Get("Retry-After") != ""),
+		)
+
 		return &RateLimitError{Status: resp.StatusCode, RetryAfter: retryAfter}
 	}
 
@@ -358,15 +406,4 @@ func jsonFloatString(raw json.RawMessage) (float64, error) {
 		return 0, err
 	}
 	return strconv.ParseFloat(s, 64)
-}
-
-// LogUpstreamFailure records a handled upstream failure at warning level with an
-// occurrence count, so a recurring failure during one cycle does not emit a line per retry.
-func LogUpstreamFailure(ctx context.Context, symbol string, timeframe indicators.Timeframe, occurrences int, err error) {
-	logging.FromContext(ctx).Warn("binance request failed",
-		slog.String("symbol", symbol),
-		slog.String("timeframe", string(timeframe)),
-		slog.Int("occurrences", occurrences),
-		slog.String("error", err.Error()),
-	)
 }

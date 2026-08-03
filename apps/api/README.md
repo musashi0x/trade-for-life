@@ -38,16 +38,65 @@ go run ./cmd/api
 Probe it with `curl localhost:8080/livez` and `curl localhost:8080/readyz`. Stopping the
 Redis container is the quickest way to see readiness degrade while liveness stays up.
 
-| Variable       | Required | Default       | Notes                                    |
-| -------------- | -------- | ------------- | ---------------------------------------- |
-| `DATABASE_URL` | yes      | —             | Postgres connection string.              |
-| `REDIS_URL`    | yes      | —             | Redis connection string.                 |
-| `PORT`         | no       | `8080`        | Injected by the platform.                |
-| `LOG_LEVEL`    | no       | `info`        | `debug`, `info`, `warn`, `error`.        |
-| `APP_ENV`      | no       | `development` | `development` or `production`.           |
+| Variable                      | Required | Default       | Notes                                        |
+| ----------------------------- | -------- | ------------- | -------------------------------------------- |
+| `DATABASE_URL`                | yes      | —             | Postgres connection string.                  |
+| `REDIS_URL`                   | yes      | —             | Redis connection string.                     |
+| `PORT`                        | no       | `8080`        | Injected by the platform.                    |
+| `LOG_LEVEL`                   | no       | `info`        | `debug`, `info`, `warn`, `error`.            |
+| `APP_ENV`                     | no       | `development` | `development` or `production`.               |
+| `PUBLIC_RATE_LIMIT_PER_MINUTE`| no       | `600`         | Sustained public request rate per address.   |
+| `PUBLIC_RATE_LIMIT_BURST`     | no       | `120`         | Burst capacity per address.                  |
+| `WEB_ORIGINS`                 | no       | —             | Comma-separated exact origins allowed in a browser. Empty refuses all cross-origin requests. |
 
 Missing or invalid variables are all reported together at startup, so a misconfigured
 deployment fails once with a complete message rather than one variable at a time.
+
+## HTTP surface
+
+Every resource endpoint sits under `/v1`. The probes do not: they are platform contracts,
+not client ones, and must not move when the API version does.
+
+| Endpoint                                | Auth   | Notes                                                         |
+| --------------------------------------- | ------ | ------------------------------------------------------------- |
+| `GET /livez`                            | none   | Succeeds whenever the process can serve HTTP.                 |
+| `GET /readyz`                           | none   | `503` naming the dependency when Postgres or Redis is down.   |
+| `GET /v1/universe`                      | public | Stored universe snapshot. `minQuoteVolume`, `limit`.          |
+| `GET /v1/klines?symbol=&timeframe=`     | public | Closed candles, cache-first. Ineligible symbol is `404`.      |
+| `GET /v1/status`                        | public | Weight budget, backoff state, degraded subsystems.            |
+
+The public endpoints carry a per-address token bucket. It is per-process rather than shared
+through Redis: the limiter sits on the hot path of the endpoints that must keep serving when
+Redis is down, and it bounds abuse rather than metering a quota — the hard ceiling on
+upstream load is the shared weight budget, which is genuinely shared. Rejections answer
+`429` with `Retry-After` and do not execute the requested work.
+
+The sustained rate is sized from a real cold start rather than picked round: one scanning
+tab issues a request per symbol per timeframe, about 2000 for the full universe, and the
+browser-side path this replaced could manage roughly 450 a minute against Binance's own
+budget. Setting the limit below that would make the move to this API a visible regression.
+
+Browsers are additionally gated by `WEB_ORIGINS`. It is an exact-match list; `*` is rejected
+at load rather than accepted, because a wildcard cannot be combined with credentials and
+would otherwise produce a configuration that looks permissive and then fails in the browser
+the moment a session token is attached.
+
+`/v1/klines` will only spend upstream weight on a symbol that is in the stored universe, so
+an arbitrary request parameter cannot be turned into a Binance request. Concurrent misses
+for the same series collapse into one upstream call.
+
+### Degraded modes
+
+Two subsystems keep serving when Redis is unreachable rather than failing:
+
+| Subsystem       | Reduced behaviour                                              |
+| --------------- | -------------------------------------------------------------- |
+| `weight_budget` | Falls back to a per-process rolling window.                    |
+| `kline_cache`   | Reports every read as a miss; series are fetched upstream.      |
+
+Both are named on `/readyz` under `degraded` (status `degraded`, still `200`) and on
+`/v1/status`. Neither fails readiness: pulling a serving process out of rotation for a
+condition it was built to absorb would turn a degradation into an outage.
 
 ## Regenerating database code
 
@@ -108,6 +157,16 @@ would bury everything else and outrun retention within hours.
 - Cycles emit a **summary**: a small constant number of lines.
 - Per-symbol detail is `debug` level, or `error`-level when that symbol fails.
 - Repeated identical failures carry an occurrence count rather than one line each.
+
+Every fetch cycle — a universe refresh, a reconnect backfill — emits one `fetch cycle
+complete` line carrying `weight_consumed`, `weight_ceiling`, `symbols_errored`, and
+`duration_ms` as JSON numbers, plus a `cycle` label naming which kind it was. That is what
+makes rate-limit headroom queryable: `@cycle:universe @weight_consumed:>500`.
+
+Coalescing is `internal/logging.Throttle`. The first occurrence of a failure always reports
+immediately; repeats inside the interval are counted and land on the next emitted line as
+`occurrences`, with `streak_ms` giving the streak's age. Recovery resets the streak, so a
+flap an hour later reports as new rather than as a continuation.
 
 ### Correlation
 

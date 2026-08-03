@@ -147,6 +147,11 @@ type Budget struct {
 	nonce    string
 	counter  atomic.Uint64
 
+	// consumed accumulates every grant this process has made. It is monotonic rather than
+	// windowed, which is what makes it usable as a cycle meter: a caller reads it at both
+	// ends of a fetch cycle and reports the difference.
+	consumed atomic.Int64
+
 	// fallback takes over when Redis is unreachable. It is per-process rather than
 	// shared, which is safe only because the worker that drives ingestion is
 	// single-instance; degradedFor records how long that has been the case.
@@ -252,6 +257,7 @@ func (b *Budget) Acquire(ctx context.Context, weight int) (release func(), err e
 		}
 		if granted {
 			b.inFlight.Add(1)
+			b.consumed.Add(int64(weight))
 			return func() {
 				b.inFlight.Add(-1)
 				freeSlot()
@@ -358,6 +364,27 @@ func (b *Budget) Backoff(ctx context.Context, d time.Duration) {
 		)
 	}
 }
+
+// Ceiling is the configured safety ceiling, reported alongside consumption so a cycle
+// summary carries the headroom rather than requiring the reader to know the constant.
+func (b *Budget) Ceiling() int { return b.ceiling }
+
+// Degraded reports whether the budget is running on its per-process fallback, for the
+// readiness and status endpoints.
+//
+// It reads the recorded flag rather than probing Redis, so a readiness check costs nothing
+// and cannot itself hang on the dependency it is reporting about.
+func (b *Budget) Degraded() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.degraded
+}
+
+// Consumed is the total weight this process has been granted since it started.
+//
+// Differences between two readings are what a fetch-cycle summary reports; the absolute
+// value has no meaning beyond that.
+func (b *Budget) Consumed() int64 { return b.consumed.Load() }
 
 // State reports the current budget for the status endpoint.
 func (b *Budget) State(ctx context.Context) State {

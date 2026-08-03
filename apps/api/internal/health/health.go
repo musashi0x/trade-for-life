@@ -13,6 +13,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"sort"
 	"sync"
 	"time"
 
@@ -30,16 +31,50 @@ type Check struct {
 	Probe func(ctx context.Context) error
 }
 
+// Degradation is a named subsystem that reports whether it is currently running in a
+// reduced mode.
+//
+// It is deliberately separate from Check: a degradation is a component that is still
+// serving, just less well — the kline cache missing every read, or the weight budget
+// running on its per-process fallback. Failing readiness on one would take a serving
+// process out of rotation for a condition it was designed to absorb, so these are reported
+// and not fatal.
+type Degradation struct {
+	Name     string
+	Degraded func() bool
+}
+
 // Checker runs the registered dependency probes.
 type Checker struct {
-	service string
-	version string
-	checks  []Check
+	service      string
+	version      string
+	checks       []Check
+	degradations []Degradation
 }
 
 // New builds a Checker for the named service.
 func New(service, version string, checks ...Check) *Checker {
 	return &Checker{service: service, version: version, checks: checks}
+}
+
+// WithDegradations registers the subsystems whose reduced modes appear on the readiness
+// response. It returns the Checker so it can be chained onto New.
+func (c *Checker) WithDegradations(degradations ...Degradation) *Checker {
+	c.degradations = append(c.degradations, degradations...)
+	return c
+}
+
+// Degraded names the subsystems currently running in a reduced mode, sorted so the value is
+// stable between calls.
+func (c *Checker) Degraded() []string {
+	var names []string
+	for _, degradation := range c.degradations {
+		if degradation.Degraded != nil && degradation.Degraded() {
+			names = append(names, degradation.Name)
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 type dependencyStatus struct {
@@ -52,6 +87,9 @@ type readinessResponse struct {
 	Service      string                      `json:"service"`
 	Version      string                      `json:"version,omitempty"`
 	Dependencies map[string]dependencyStatus `json:"dependencies"`
+	// Degraded names subsystems serving in a reduced mode. Its presence does not change
+	// the status code — a degraded process is still ready.
+	Degraded []string `json:"degraded,omitempty"`
 }
 
 // Live reports that the process can serve HTTP. It intentionally consults nothing.
@@ -101,6 +139,14 @@ func (c *Checker) Ready(ectx echo.Context) error {
 		}
 	}
 
+	degraded := c.Degraded()
+	if code == http.StatusOK && len(degraded) > 0 {
+		// Still serving, but not at full capability. Reported in the body rather than as a
+		// failure so the platform keeps routing traffic here while an operator can still
+		// see the reduced mode.
+		overall = "degraded"
+	}
+
 	if code != http.StatusOK {
 		slog.Default().Warn("readiness probe failed", slog.Any("dependencies", failed))
 	}
@@ -110,6 +156,7 @@ func (c *Checker) Ready(ectx echo.Context) error {
 		Service:      c.service,
 		Version:      c.version,
 		Dependencies: results,
+		Degraded:     degraded,
 	})
 }
 

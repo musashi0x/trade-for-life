@@ -1,9 +1,11 @@
 package binance_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/binance"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
 )
 
 // rawKline builds Binance's mixed-type array: numeric times, quoted prices.
@@ -218,6 +221,167 @@ func TestRateLimitWithoutRetryAfterFallsBackToExponentialBackoff(t *testing.T) {
 		if slept[i] != want[i] {
 			t.Fatalf("slept = %v, want %v", slept, want)
 		}
+	}
+}
+
+// captureLogger collects emitted lines so a test can assert on level and occurrence count.
+func captureLogger(t *testing.T) (*slog.Logger, func() []map[string]any) {
+	t.Helper()
+	var buf bytes.Buffer
+	logger := logging.New(logging.Options{
+		Service: "test", Level: slog.LevelDebug, Writer: &buf,
+	})
+	return logger, func() []map[string]any {
+		var lines []map[string]any
+		decoder := json.NewDecoder(bytes.NewReader(buf.Bytes()))
+		for decoder.More() {
+			var line map[string]any
+			if err := decoder.Decode(&line); err != nil {
+				t.Fatalf("decode log line: %v", err)
+			}
+			lines = append(lines, line)
+		}
+		return lines
+	}
+}
+
+func linesWithMessage(lines []map[string]any, msg string) []map[string]any {
+	var matched []map[string]any
+	for _, line := range lines {
+		if line["msg"] == msg {
+			matched = append(matched, line)
+		}
+	}
+	return matched
+}
+
+// Rate limiting is handled by design, so it is a warning — and repeated identical failures
+// are coalesced with a count rather than emitting a line per retry.
+func TestRateLimitingIsLoggedOnceAtWarningWithAnOccurrenceCount(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+
+	logger, lines := captureLogger(t)
+	client := binance.NewClient(binance.ClientOptions{
+		BaseURL: server.URL,
+		Logger:  logger,
+		Sleep:   func(context.Context, time.Duration) error { return nil },
+	})
+
+	// Three attempts inside one call, all rate limited.
+	_, err := client.FetchKlines(logging.WithLogger(context.Background(), logger),
+		"BTCUSDT", indicators.TF1h)
+	if err == nil {
+		t.Fatal("FetchKlines succeeded against a server that only returns 429")
+	}
+
+	rateLimited := linesWithMessage(lines(), "binance rate limited, backing off")
+	if len(rateLimited) != 1 {
+		t.Fatalf("emitted %d rate-limit lines for %d retries, want 1",
+			len(rateLimited), binance.RequestMaxRetries)
+	}
+	if rateLimited[0]["level"] != "WARN" {
+		t.Errorf("level = %v, want WARN — rate limiting is handled, not unrecovered",
+			rateLimited[0]["level"])
+	}
+	if rateLimited[0]["backoff_ms"] != float64(1000) {
+		t.Errorf("backoff_ms = %v, want 1000", rateLimited[0]["backoff_ms"])
+	}
+
+	// The exhausted request is also reported, and also as a warning: the caller contains it
+	// by marking the symbol errored and continuing.
+	failures := linesWithMessage(lines(), "binance request failed")
+	if len(failures) != 1 {
+		t.Fatalf("emitted %d request-failure lines, want 1", len(failures))
+	}
+	if failures[0]["level"] != "WARN" {
+		t.Errorf("level = %v, want WARN", failures[0]["level"])
+	}
+	if failures[0]["attempts"] != float64(binance.RequestMaxRetries) {
+		t.Errorf("attempts = %v, want %d", failures[0]["attempts"], binance.RequestMaxRetries)
+	}
+}
+
+// Each reported line carries how many times the failure has happened, so a reader can tell
+// one flap from a sustained outage without correlating timestamps.
+func TestRepeatedRateLimitingReportsAnOccurrenceCount(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+
+	logger, lines := captureLogger(t)
+	client := binance.NewClient(binance.ClientOptions{
+		BaseURL: server.URL,
+		Logger:  logger,
+		Sleep:   func(context.Context, time.Duration) error { return nil },
+		// Reporting every occurrence, so the count is observable line by line rather than
+		// only after a wall-clock interval.
+		FailureLogInterval: time.Nanosecond,
+	})
+
+	_, _ = client.FetchKlines(logging.WithLogger(context.Background(), logger),
+		"BTCUSDT", indicators.TF1h)
+
+	rateLimited := linesWithMessage(lines(), "binance rate limited, backing off")
+	if len(rateLimited) != binance.RequestMaxRetries {
+		t.Fatalf("emitted %d rate-limit lines, want %d", len(rateLimited), binance.RequestMaxRetries)
+	}
+	for i, line := range rateLimited {
+		if line["occurrences"] != float64(i+1) {
+			t.Errorf("line %d occurrences = %v, want %d", i, line["occurrences"], i+1)
+		}
+	}
+}
+
+// A successful request ends the streak, so the next failure reports immediately instead of
+// being folded into a count for an outage that is over.
+func TestASuccessfulRequestResetsTheFailureStreak(t *testing.T) {
+	var fail atomic.Bool
+	fail.Store(true)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fail.Load() {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_ = json.NewEncoder(w).Encode([]any{rawKline(0, "1", "2", "0.5", "1.5", "10", 100)})
+	}))
+	defer server.Close()
+
+	logger, lines := captureLogger(t)
+	client := binance.NewClient(binance.ClientOptions{
+		BaseURL: server.URL,
+		Logger:  logger,
+		Now:     func() time.Time { return time.UnixMilli(1_000_000) },
+		Sleep:   func(context.Context, time.Duration) error { return nil },
+	})
+	ctx := logging.WithLogger(context.Background(), logger)
+
+	if _, err := client.FetchKlines(ctx, "BTCUSDT", indicators.TF1h); err == nil {
+		t.Fatal("the first fetch was expected to fail")
+	}
+
+	fail.Store(false)
+	if _, err := client.FetchKlines(ctx, "BTCUSDT", indicators.TF1h); err != nil {
+		t.Fatalf("the recovered fetch failed: %v", err)
+	}
+
+	fail.Store(true)
+	if _, err := client.FetchKlines(ctx, "BTCUSDT", indicators.TF1h); err == nil {
+		t.Fatal("the third fetch was expected to fail")
+	}
+
+	rateLimited := linesWithMessage(lines(), "binance rate limited, backing off")
+	if len(rateLimited) != 2 {
+		t.Fatalf("emitted %d rate-limit lines across two separate streaks, want 2",
+			len(rateLimited))
+	}
+	if rateLimited[1]["occurrences"] != float64(1) {
+		t.Errorf("occurrences after recovery = %v, want 1 — the streak did not reset",
+			rateLimited[1]["occurrences"])
 	}
 }
 

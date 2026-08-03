@@ -49,6 +49,11 @@ type Options struct {
 	Logger *slog.Logger
 	Now    func() time.Time
 
+	// Budget is the shared weight budget the client spends. It is supplied here only so
+	// each fetch cycle can report what it cost; the client holds its own reference for
+	// actually reserving weight. A nil Budget omits the weight attributes.
+	Budget *binance.Budget
+
 	// ScanTimeframes are the timeframes the scan loop evaluates for every eligible symbol.
 	ScanTimeframes []indicators.Timeframe
 	// MinQuoteVolume24h is the floor for entering the scan set.
@@ -74,6 +79,7 @@ type Service struct {
 	cache  *binance.KlineCache
 	store  Store
 	stream *binance.Stream
+	budget *binance.Budget
 	logger *slog.Logger
 	now    func() time.Time
 
@@ -130,6 +136,7 @@ func New(opts Options) *Service {
 		client:            opts.Client,
 		cache:             opts.Cache,
 		store:             opts.Store,
+		budget:            opts.Budget,
 		logger:            opts.Logger,
 		now:               opts.Now,
 		scanTimeframes:    opts.ScanTimeframes,
@@ -207,19 +214,67 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 }
 
+// cycle measures one fetch cycle so it can be reported as a single summary line.
+//
+// Per-symbol lines are deliberately not emitted: a few hundred symbols per cycle would bury
+// everything else and outrun log retention within hours. The summary is what makes the
+// cycle queryable — every measured quantity is a JSON number, so the platform's numeric
+// filters apply to it.
+type cycle struct {
+	service       *Service
+	kind          string
+	start         time.Time
+	weightAtStart int64
+}
+
+func (s *Service) beginCycle(kind string) cycle {
+	c := cycle{service: s, kind: kind, start: s.now()}
+	if s.budget != nil {
+		c.weightAtStart = s.budget.Consumed()
+	}
+	return c
+}
+
+// complete emits the summary. Extra attributes describe the specific cycle; the four the
+// observability requirement names are always present.
+func (c cycle) complete(errored int, extra ...slog.Attr) {
+	service := c.service
+
+	attrs := []any{
+		slog.String("cycle", c.kind),
+		slog.Int("symbols_errored", errored),
+		slog.Int64("duration_ms", service.now().Sub(c.start).Milliseconds()),
+	}
+	if service.budget != nil {
+		attrs = append(attrs,
+			slog.Int64("weight_consumed", service.budget.Consumed()-c.weightAtStart),
+			slog.Int("weight_ceiling", service.budget.Ceiling()),
+		)
+	}
+	for _, attr := range extra {
+		attrs = append(attrs, attr)
+	}
+
+	service.logger.Info("fetch cycle complete", attrs...)
+}
+
 // refreshUniverse re-discovers the tradable set and persists it.
 func (s *Service) refreshUniverse(ctx context.Context) error {
-	start := s.now()
+	cycle := s.beginCycle("universe")
 
 	universe, truncated, err := s.client.FetchUniverse(ctx, binance.UniverseFilterOptions{
 		MinQuoteVolume24h: s.minQuoteVolume,
 		MaxSymbols:        s.maxScanSymbols,
 	})
 	if err != nil {
+		// The cycle still reports: a failed refresh is exactly when the weight it spent
+		// before failing matters.
+		cycle.complete(1)
 		return err
 	}
 
 	if err := s.store.ReplaceUniverse(ctx, universe); err != nil {
+		cycle.complete(1)
 		return err
 	}
 
@@ -234,11 +289,10 @@ func (s *Service) refreshUniverse(ctx context.Context) error {
 	s.lastUniverse = s.now()
 	s.mu.Unlock()
 
-	s.logger.Info("universe refreshed",
+	cycle.complete(0,
 		slog.Int("symbols", len(symbols)),
 		slog.Int("previous_symbols", previous),
 		slog.Bool("truncated", truncated),
-		slog.Int64("duration_ms", s.now().Sub(start).Milliseconds()),
 	)
 	return nil
 }
@@ -362,7 +416,7 @@ func (s *Service) backfillGap(ctx context.Context, request backfillRequest) {
 		return
 	}
 
-	start := s.now()
+	cycle := s.beginCycle("backfill")
 	refetched, failed := 0, 0
 
 	for _, sub := range stale {
@@ -381,13 +435,20 @@ func (s *Service) backfillGap(ctx context.Context, request backfillRequest) {
 		refetched++
 	}
 
+	// A reconnect gap is a handled degradation, so it is reported at warning level in its
+	// own right, and separately as a fetch cycle so its upstream cost is queryable
+	// alongside every other cycle.
 	s.logger.Warn("backfilled a reconnect gap",
 		slog.Int("shard", request.shard),
 		slog.Int64("downtime_ms", request.downtime.Milliseconds()),
 		slog.Int("refetched", refetched),
 		slog.Int("failed", failed),
 		slog.Int("skipped_no_close_missed", len(request.subscriptions)-len(stale)),
-		slog.Int64("duration_ms", s.now().Sub(start).Milliseconds()),
+	)
+
+	cycle.complete(failed,
+		slog.Int("shard", request.shard),
+		slog.Int("symbols_refetched", refetched),
 	)
 }
 
@@ -399,6 +460,7 @@ type Status struct {
 	StreamCapacity  int   `json:"streamCapacity"`
 	UniverseAgeMs   int64 `json:"universeAgeMs"`
 	CacheDegraded   bool  `json:"cacheDegraded"`
+	BudgetDegraded  bool  `json:"budgetDegraded"`
 }
 
 // Status reports the current ingestion state.
@@ -420,5 +482,6 @@ func (s *Service) Status() Status {
 		StreamCapacity:  s.stream.Capacity(),
 		UniverseAgeMs:   age,
 		CacheDegraded:   s.cache.Degraded(),
+		BudgetDegraded:  s.budget != nil && s.budget.Degraded(),
 	}
 }
