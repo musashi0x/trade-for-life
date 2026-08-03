@@ -48,6 +48,10 @@ Redis container is the quickest way to see readiness degrade while liveness stay
 | `PUBLIC_RATE_LIMIT_PER_MINUTE`| no       | `600`         | Sustained public request rate per address.   |
 | `PUBLIC_RATE_LIMIT_BURST`     | no       | `120`         | Burst capacity per address.                  |
 | `WEB_ORIGINS`                 | no       | —             | Comma-separated exact origins allowed in a browser. Empty refuses all cross-origin requests. |
+| `CLERK_SECRET_KEY`            | in prod  | —             | Authenticates the API to Clerk when fetching the JWKS. Empty leaves the account endpoints unmounted. |
+| `CLERK_AUTHORIZED_PARTIES`    | in prod  | —             | Comma-separated `azp` allowlist. Without it a token minted for another Clerk application is accepted. |
+| `ACCOUNT_RATE_LIMIT_PER_MINUTE`| no      | `120`         | Sustained authenticated request rate per account.                                            |
+| `ACCOUNT_RATE_LIMIT_BURST`    | no       | `40`          | Burst capacity per account.                                                                  |
 
 Missing or invalid variables are all reported together at startup, so a misconfigured
 deployment fails once with a complete message rather than one variable at a time.
@@ -64,6 +68,9 @@ not client ones, and must not move when the API version does.
 | `GET /v1/universe`                      | public | Stored universe snapshot. `minQuoteVolume`, `limit`.          |
 | `GET /v1/klines?symbol=&timeframe=`     | public | Closed candles, cache-first. Ineligible symbol is `404`.      |
 | `GET /v1/status`                        | public | Weight budget, backoff state, degraded subsystems.            |
+| `GET/PUT /v1/watchlist`                 | Clerk  | The caller's own watchlist. `PUT` replaces the whole list.    |
+| `PUT/DELETE /v1/watchlist/:symbol`      | Clerk  | Add or remove one symbol. Full list answers `409`.            |
+| `GET/PUT /v1/settings`                  | Clerk  | The caller's own scanner settings, validated on write.        |
 
 The public endpoints carry a per-address token bucket. It is per-process rather than shared
 through Redis: the limiter sits on the hot path of the endpoints that must keep serving when
@@ -84,6 +91,29 @@ the moment a session token is attached.
 `/v1/klines` will only spend upstream weight on a symbol that is in the stored universe, so
 an arbitrary request parameter cannot be turned into a Binance request. Concurrent misses
 for the same series collapse into one upstream call.
+
+### Authentication
+
+Identity comes from a verified Clerk session token and from nowhere else. The owner key is
+`claims.Subject`; no endpoint accepts an account identifier in a body, a query parameter, or
+a header. That is the difference between "my watchlist" and "any watchlist I can name".
+
+Tokens are additionally checked against `CLERK_AUTHORIZED_PARTIES`. A token minted for
+another Clerk application is a perfectly valid token — it is simply not for this API — so
+without the allowlist it would be accepted here.
+
+Every rejection answers `401` with the same message whatever went wrong: distinguishing
+"expired" from "wrong party" from "malformed" tells a caller probing the API which of their
+guesses was closer. The detail goes to the logs under the request id instead.
+
+The middleware wraps Clerk's `WithHeaderAuthorization` rather than
+`RequireHeaderAuthorization`. The latter answers a bare `403` with an empty body when the
+token is missing, which escapes the uniform error envelope; enforcing the claims in Echo
+keeps one response shape across every rejection reason.
+
+Without `CLERK_SECRET_KEY` the account endpoints are not mounted at all. Mounting them with
+no way to verify a token would answer `401` to a correct request, which reads as a bug in
+the client rather than as a misconfigured server.
 
 ### Degraded modes
 

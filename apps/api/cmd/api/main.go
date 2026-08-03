@@ -16,8 +16,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/clerk/clerk-sdk-go/v2"
 	"github.com/labstack/echo/v4"
 
+	"github.com/musashi0x/trade-for-life/apps/api/internal/accountapi"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/auth"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/binance"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/cache"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/config"
@@ -132,6 +135,39 @@ func run() error {
 		Budget: budget,
 		Logger: logger,
 	}).Register(public)
+
+	// Account-scoped endpoints. Mounted only when Clerk is configured: mounting them
+	// without a way to verify a token would answer 401 to a correct request, which reads as
+	// a bug in the client rather than as a misconfigured server.
+	if cfg.AuthEnabled() {
+		clerk.SetKey(cfg.ClerkSecretKey)
+
+		authenticated := v1.Group("",
+			auth.Middleware(auth.Options{
+				AuthorizedParties: cfg.ClerkAuthorizedParties,
+				Logger:            logger,
+			}),
+			// Keyed by the verified account, so one account spread across many addresses is
+			// still limited and an office behind one NAT is not limited as one caller. It
+			// runs after verification for the same reason: the key has to be one the caller
+			// cannot choose.
+			httpx.RateLimitByKey(
+				httpx.NewRateLimiter(cfg.AccountRateLimitPerMinute, cfg.AccountRateLimitBurst),
+				func(c echo.Context) string {
+					owner, _ := auth.OwnerFromContext(c.Request().Context())
+					return owner
+				},
+			),
+		)
+
+		accountapi.New(accountapi.Options{
+			Store:  store.NewAccountStore(db),
+			Logger: logger,
+		}).Register(authenticated)
+	} else {
+		logger.Warn("clerk is not configured; account endpoints are not mounted",
+			slog.String("variable", "CLERK_SECRET_KEY"))
+	}
 
 	server := &http.Server{
 		Addr:    fmt.Sprintf(":%d", cfg.Port),

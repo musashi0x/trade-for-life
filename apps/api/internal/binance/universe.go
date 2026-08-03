@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // leveragedTokenSuffixes mark tokens that track a multiple of an underlying asset.
@@ -50,6 +52,29 @@ type SymbolInfo struct {
 	QuoteVolume24h        float64 `json:"quoteVolume24h"`
 	LastPrice             float64 `json:"lastPrice"`
 	PriceChangePercent24h float64 `json:"priceChangePercent24h"`
+}
+
+// MaxSymbolLength bounds a symbol in bytes. Binance's longest pair is well inside this; the
+// bound is generous because a base asset is not always ASCII — `币安人生USDT` is a listed
+// pair, and four CJK runes cost twelve bytes on their own.
+const MaxSymbolLength = 48
+
+// IsSafeSymbol reports whether a caller-supplied symbol can be used as a cache key, a query
+// parameter, and a log attribute.
+//
+// It checks safety, not shape. What symbols exist is decided by the stored universe, which
+// is the only thing that actually knows; an uppercase-alphanumeric rule looks tighter and is
+// simply wrong, because it would reject pairs Binance really lists.
+func IsSafeSymbol(value string) bool {
+	if value == "" || len(value) > MaxSymbolLength {
+		return false
+	}
+	for _, r := range value {
+		if unicode.IsControl(r) || unicode.IsSpace(r) || r == utf8.RuneError {
+			return false
+		}
+	}
+	return utf8.ValidString(value)
 }
 
 // IsLeveragedToken reports whether a base asset is a leveraged token.

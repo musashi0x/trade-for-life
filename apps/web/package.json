@@ -15,6 +15,7 @@
     "fixtures:generate": "tsx scripts/generate-fixtures.ts"
   },
   "dependencies": {
+    "@clerk/nextjs": "^7.6.4",
     "@trade-for-life/contracts": "workspace:*",
     "next": "^16.2.12",
     "react": "^19.2.0",

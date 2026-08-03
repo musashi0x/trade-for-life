@@ -32,6 +32,14 @@ const (
 	DefaultPublicRateLimitBurst     = httpx.DefaultPublicRateLimitBurst
 )
 
+// Account rate-limit defaults. These endpoints are watchlist and settings edits — user
+// actions, not a scan sweep — so the ceiling is far below the public one and still orders of
+// magnitude above what a person generates.
+const (
+	DefaultAccountRateLimitPerMinute = 120
+	DefaultAccountRateLimitBurst     = 40
+)
+
 // Config is the fully validated configuration for either binary.
 type Config struct {
 	// Service names the running binary in every log line.
@@ -52,7 +60,24 @@ type Config struct {
 	// cross-origin access at all, which is the right default for a deployment that has not
 	// been told which origins to trust.
 	WebOrigins []string
+
+	// ClerkSecretKey authenticates the API to Clerk when fetching the JWKS used to verify
+	// session tokens. Required in production; empty in development leaves the authenticated
+	// endpoints unmounted rather than mounted and unverifiable.
+	ClerkSecretKey string
+
+	// ClerkAuthorizedParties is the `azp` allowlist. A token minted for another Clerk
+	// application is a valid token and would otherwise be accepted here.
+	ClerkAuthorizedParties []string
+
+	// AccountRateLimitPerMinute and AccountRateLimitBurst bound what one verified account
+	// may ask of the authenticated endpoints.
+	AccountRateLimitPerMinute int
+	AccountRateLimitBurst     int
 }
+
+// AuthEnabled reports whether the authenticated endpoints can be served.
+func (c *Config) AuthEnabled() bool { return c.ClerkSecretKey != "" }
 
 // IsProduction reports whether the process is running in a deployed environment.
 func (c *Config) IsProduction() bool { return c.Env == Production }
@@ -82,6 +107,9 @@ func (c *Config) LogValue() slog.Value {
 		slog.Int("public_rate_limit_per_minute", c.PublicRateLimitPerMinute),
 		slog.Int("public_rate_limit_burst", c.PublicRateLimitBurst),
 		slog.Any("web_origins", c.WebOrigins),
+		slog.Bool("auth_enabled", c.AuthEnabled()),
+		slog.Int("clerk_authorized_parties", len(c.ClerkAuthorizedParties)),
+		slog.Int("account_rate_limit_per_minute", c.AccountRateLimitPerMinute),
 	)
 }
 
@@ -150,6 +178,36 @@ func Load(service string) (*Config, error) {
 		problems = append(problems, err.Error())
 	}
 
+	cfg.AccountRateLimitPerMinute, err = positiveInt(
+		"ACCOUNT_RATE_LIMIT_PER_MINUTE", DefaultAccountRateLimitPerMinute)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+
+	cfg.AccountRateLimitBurst, err = positiveInt(
+		"ACCOUNT_RATE_LIMIT_BURST", DefaultAccountRateLimitBurst)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+
+	cfg.ClerkSecretKey = os.Getenv("CLERK_SECRET_KEY")
+	cfg.ClerkAuthorizedParties = csvList("CLERK_AUTHORIZED_PARTIES")
+
+	// Required in production only. A developer running the API to work on market data
+	// should not have to hold Clerk credentials, and leaving the authenticated endpoints
+	// unmounted is honest about what that build can serve — mounting them with no way to
+	// verify a token would answer 401 to a correct request and read as a bug in the client.
+	if cfg.Env == Production {
+		if cfg.ClerkSecretKey == "" {
+			problems = append(problems, "CLERK_SECRET_KEY is required in production")
+		}
+		if len(cfg.ClerkAuthorizedParties) == 0 {
+			problems = append(problems,
+				"CLERK_AUTHORIZED_PARTIES is required in production: without it a token "+
+					"minted for another Clerk application is accepted by this API")
+		}
+	}
+
 	if len(problems) > 0 {
 		return nil, fmt.Errorf("invalid configuration:\n  - %s", strings.Join(problems, "\n  - "))
 	}
@@ -199,6 +257,21 @@ func originList(key string) ([]string, error) {
 		origins = append(origins, strings.TrimSuffix(origin, "/"))
 	}
 	return origins, nil
+}
+
+// csvList reads a comma-separated list, dropping empty entries.
+func csvList(key string) []string {
+	raw := os.Getenv(key)
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var values []string
+	for _, part := range strings.Split(raw, ",") {
+		if value := strings.TrimSpace(part); value != "" {
+			values = append(values, value)
+		}
+	}
+	return values
 }
 
 // positiveInt reads an optional positive integer, rejecting zero and negatives rather than

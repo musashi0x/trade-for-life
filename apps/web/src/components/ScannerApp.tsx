@@ -2,6 +2,7 @@
 
 import { useEffect } from 'react';
 import { useScanner } from '@/hooks/useScanner';
+import { AccountBar } from './AccountBar';
 import { ScreenerTable } from './ScreenerTable';
 import { StatusBar } from './StatusBar';
 import { WatchlistPanel } from './WatchlistPanel';
@@ -25,6 +26,7 @@ export function ScannerApp() {
           {scanner.settings.minAlignedTimeframes}+ timeframes including{' '}
           {scanner.settings.anchorTimeframe}
         </p>
+        <AccountBar />
       </header>
 
       {scanner.banner && (

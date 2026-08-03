@@ -13,8 +13,6 @@ import (
 	"net/http"
 	"strconv"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/labstack/echo/v4"
 	"golang.org/x/sync/singleflight"
@@ -23,12 +21,6 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
 )
-
-// maxSymbolLength bounds what is accepted as a symbol before any lookup, in bytes. Binance's
-// longest pair is well inside this; the bound exists so an oversized value cannot reach a
-// query. It is generous because a base asset is not always ASCII — `币安人生USDT` is a real
-// listed pair, and four CJK runes cost twelve bytes on their own.
-const maxSymbolLength = 48
 
 // defaultUniverseLimit caps an unbounded universe request. The full eligible set is a few
 // hundred pairs, so this is a guard rather than pagination.
@@ -305,21 +297,10 @@ func symbolParam(c echo.Context) (string, error) {
 	if raw == "" {
 		return "", httpx.BadRequest("symbol is required").WithDetail("field", "symbol")
 	}
-	if len(raw) > maxSymbolLength || !isSafeSymbol(raw) {
+	if !binance.IsSafeSymbol(raw) {
 		return "", httpx.BadRequest("symbol is malformed").WithDetail("field", "symbol")
 	}
 	return raw, nil
-}
-
-// isSafeSymbol rejects what cannot appear in a Binance symbol and would be a hazard in a
-// cache key or a log attribute: control characters and whitespace.
-func isSafeSymbol(value string) bool {
-	for _, r := range value {
-		if unicode.IsControl(r) || unicode.IsSpace(r) || r == utf8.RuneError {
-			return false
-		}
-	}
-	return utf8.ValidString(value)
 }
 
 func timeframeParam(c echo.Context) (indicators.Timeframe, error) {

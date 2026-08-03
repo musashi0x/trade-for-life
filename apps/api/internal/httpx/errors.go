@@ -3,6 +3,7 @@
 package httpx
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -17,6 +18,7 @@ const (
 	CodeUnauthorized     = "unauthorized"
 	CodeForbidden        = "forbidden"
 	CodeNotFound         = "not_found"
+	CodeConflict         = "conflict"
 	CodePayloadTooLarge  = "payload_too_large"
 	CodeRateLimited      = "rate_limited"
 	CodeUnavailable      = "service_unavailable"
@@ -150,6 +152,21 @@ func ErrorHandler(err error, c echo.Context) {
 		)
 	}
 
+	if c.Request().Method == http.MethodHead {
+		_ = c.NoContent(apiErr.Status)
+		return
+	}
+	if err := c.JSON(apiErr.Status, EnvelopeFor(apiErr, requestID)); err != nil {
+		logger.Error("failed to write error response", "error", err.Error())
+	}
+}
+
+// EnvelopeFor builds the response body for an error.
+//
+// The correlation identifier is attached only to server-side failures: on a `4xx` the
+// caller already knows what they did wrong, and the identifier exists so a user reporting
+// something unexplained can quote a value that finds the server-side line.
+func EnvelopeFor(apiErr *APIError, requestID string) ErrorResponse {
 	details := apiErr.Details
 	if apiErr.Status >= http.StatusInternalServerError && requestID != "" {
 		if details == nil {
@@ -158,19 +175,23 @@ func ErrorHandler(err error, c echo.Context) {
 		details["request_id"] = requestID
 	}
 
-	body := ErrorResponse{Error: ErrorBody{
+	return ErrorResponse{Error: ErrorBody{
 		Code:    apiErr.Code,
 		Message: apiErr.Message,
 		Details: details,
 	}}
+}
 
-	if c.Request().Method == http.MethodHead {
-		_ = c.NoContent(apiErr.Status)
-		return
-	}
-	if err := c.JSON(apiErr.Status, body); err != nil {
-		logger.Error("failed to write error response", "error", err.Error())
-	}
+// WriteError renders an error through the envelope onto a plain http.ResponseWriter.
+//
+// Needed where a response is produced outside Echo's handler chain — a wrapped
+// net/http middleware that rejects a request before any Echo handler runs. Without it those
+// paths answer with a bare status code and an empty body, which is a second response shape
+// for a client to have to handle.
+func WriteError(w http.ResponseWriter, apiErr *APIError, requestID string) {
+	w.Header().Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	w.WriteHeader(apiErr.Status)
+	_ = json.NewEncoder(w).Encode(EnvelopeFor(apiErr, requestID))
 }
 
 // fromEcho maps Echo's own errors — chiefly routing 404s and 405s — into the envelope so
@@ -186,6 +207,8 @@ func fromEcho(e *echo.HTTPError) *APIError {
 		code = CodeForbidden
 	case http.StatusNotFound, http.StatusMethodNotAllowed:
 		code = CodeNotFound
+	case http.StatusConflict:
+		code = CodeConflict
 	case http.StatusRequestEntityTooLarge:
 		code = CodePayloadTooLarge
 	case http.StatusTooManyRequests:

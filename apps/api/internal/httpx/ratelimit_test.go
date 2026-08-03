@@ -142,6 +142,43 @@ func TestRateLimitedRequestDoesNotReachTheHandler(t *testing.T) {
 	}
 }
 
+// The authenticated limit is keyed by the verified account, so one account spread across
+// many addresses is still limited and an office behind one NAT is not limited as one caller.
+func TestRateLimitByKeyIsolatesAccountsRegardlessOfAddress(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	limiter := newRateLimiter(60, 1, func() time.Time { return now })
+
+	account := "account"
+	e := NewEcho(logging.New(logging.Options{
+		Service: "test", Level: slog.LevelError, Writer: io.Discard,
+	}))
+	e.GET("/v1/watchlist", func(c echo.Context) error {
+		return c.NoContent(http.StatusOK)
+	}, RateLimitByKey(limiter, func(echo.Context) string { return account }))
+
+	call := func(remoteAddr string) int {
+		request := httptest.NewRequest(http.MethodGet, "/v1/watchlist", nil)
+		request.RemoteAddr = remoteAddr
+		recorder := httptest.NewRecorder()
+		e.ServeHTTP(recorder, request)
+		return recorder.Code
+	}
+
+	if code := call("203.0.113.1:1000"); code != http.StatusOK {
+		t.Fatalf("first request status = %d, want 200", code)
+	}
+	// Same account, different address: still the same bucket.
+	if code := call("198.51.100.9:2000"); code != http.StatusTooManyRequests {
+		t.Errorf("second request from another address status = %d, want 429", code)
+	}
+
+	// A different account from the very address that was just rejected is unaffected.
+	account = "other-account"
+	if code := call("198.51.100.9:2000"); code != http.StatusOK {
+		t.Errorf("a second account was limited by the first account's usage (status %d)", code)
+	}
+}
+
 func TestRateLimiterBoundsItsKeySpace(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	limiter := newRateLimiter(60, 1, func() time.Time { return now })

@@ -130,9 +130,27 @@ func (l *RateLimiter) pruneLocked(now time.Time) {
 // is spoofable by a caller that can forge those headers, which is why this is a containment
 // measure and not an authorization one.
 func RateLimitByAddress(limiter *RateLimiter) echo.MiddlewareFunc {
+	return rateLimit(limiter,
+		func(c echo.Context) string { return c.RealIP() },
+		"too many requests from this address")
+}
+
+// RateLimitByKey rejects callers exceeding a rate measured against a key the caller cannot
+// choose — the verified account, for the authenticated endpoints.
+//
+// Keyed by account rather than by address so that one account hammering the API from many
+// addresses is still limited, and so that many users behind one office NAT are not limited
+// as though they were one caller.
+func RateLimitByKey(limiter *RateLimiter, key func(echo.Context) string) echo.MiddlewareFunc {
+	return rateLimit(limiter, key, "too many requests for this account")
+}
+
+func rateLimit(
+	limiter *RateLimiter, key func(echo.Context) string, message string,
+) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
-			allowed, retryAfter := limiter.Allow(c.RealIP())
+			allowed, retryAfter := limiter.Allow(key(c))
 			if allowed {
 				return next(c)
 			}
@@ -147,8 +165,7 @@ func RateLimitByAddress(limiter *RateLimiter) echo.MiddlewareFunc {
 
 			// The work is not performed: rejecting after doing it would spend the very
 			// budget the limit exists to protect.
-			return RateLimited("too many requests from this address").
-				WithDetail("retry_after_seconds", seconds)
+			return RateLimited(message).WithDetail("retry_after_seconds", seconds)
 		}
 	}
 }

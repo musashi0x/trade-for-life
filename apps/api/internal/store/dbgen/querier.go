@@ -18,6 +18,15 @@ type Querier interface {
 	// introduce their endpoints. These exist so the generated package is real from the start
 	// rather than an empty placeholder.
 	GetSymbol(ctx context.Context, symbol string) (Symbol, error)
+	// Queries backing per-account scanner settings.
+	//
+	// Every one of these is scoped by clerk_user_id in the statement itself rather than by the
+	// caller remembering to filter. A query that could return another account's row is one
+	// forgotten WHERE clause away from being a data leak, so the constraint lives here.
+	GetUserSettings(ctx context.Context, clerkUserID string) (UserSetting, error)
+	// Used by the first-sign-in migration to tell "never saved anything" from "saved and then
+	// cleared", which the prompt must not conflate.
+	HasUserSettings(ctx context.Context, clerkUserID string) (bool, error)
 	ListEligibleSymbols(ctx context.Context, arg ListEligibleSymbolsParams) ([]Symbol, error)
 	ListWatchlist(ctx context.Context, clerkUserID string) ([]string, error)
 	// Queries backing live stream subscriptions.
@@ -30,6 +39,10 @@ type Querier interface {
 	MarkSymbolsIneligible(ctx context.Context, dollar_1 []string) error
 	RemoveWatchlistSymbol(ctx context.Context, arg RemoveWatchlistSymbolParams) error
 	UpsertSymbol(ctx context.Context, arg UpsertSymbolParams) error
+	// Insert-or-replace: settings are a single document per account, so a partial update is
+	// expressed by the caller reading, merging, and writing the whole row. That keeps the
+	// database from having to encode which subsets are valid together.
+	UpsertUserSettings(ctx context.Context, arg UpsertUserSettingsParams) (UserSetting, error)
 }
 
 var _ Querier = (*Queries)(nil)
