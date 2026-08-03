@@ -1,0 +1,11 @@
+{
+  "generatedFrom": "apps/web/src/lib/indicators (TypeScript reference implementation)",
+  "note": "Generated once, then frozen. Change the fixtures first, then both implementations. See README.md.",
+  "counts": {
+    "series": 18,
+    "ema": 31,
+    "trend": 13,
+    "cross": 3,
+    "mtf": 10
+  }
+}
