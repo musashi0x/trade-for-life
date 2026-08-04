@@ -6,6 +6,28 @@ import { TIMEFRAMES } from '@/lib/timeframes';
 import { filterResults, sortResults, type SortKey } from '@/lib/scanner/results';
 import { TrendBadge } from './TrendBadge';
 import { ChartLinks } from './ChartLinks';
+import { Select, type SelectOption } from './ui/Select';
+
+type DirectionFilter = 'UP' | 'DOWN' | '';
+
+// Hoisted: the option lists are constant, and rebuilding them per render would hand the
+// memoised `Select` a new array identity on every keystroke in the search box.
+const timeframeOptions: readonly SelectOption<Timeframe | ''>[] = [
+  { value: '', label: 'All timeframes' },
+  ...TIMEFRAMES.map((tf) => ({ value: tf, label: tf })),
+];
+
+const directionOptions: readonly SelectOption<DirectionFilter>[] = [
+  { value: '', label: 'Both directions' },
+  { value: 'UP', label: 'Up only' },
+  { value: 'DOWN', label: 'Down only' },
+];
+
+const sortOptions: readonly SelectOption<SortKey>[] = [
+  { value: 'recency', label: 'Freshest alignment' },
+  { value: 'volume', label: '24h volume' },
+  { value: 'change', label: '24h change' },
+];
 
 function formatPrice(value: number): string {
   if (!Number.isFinite(value)) return '—';
@@ -34,7 +56,7 @@ export function ScreenerTable({
   onToggleWatch: (symbol: string) => void;
 }) {
   const [timeframe, setTimeframe] = useState<Timeframe | ''>('');
-  const [direction, setDirection] = useState<'UP' | 'DOWN' | ''>('');
+  const [direction, setDirection] = useState<DirectionFilter>('');
   const [mtfOnly, setMtfOnly] = useState(false);
   const [search, setSearch] = useState('');
   const [sortKey, setSortKey] = useState<SortKey>('recency');
@@ -61,39 +83,27 @@ export function ScreenerTable({
           onChange={(e) => setSearch(e.target.value)}
           aria-label="Search symbol"
         />
-        <select
-          className={controlClass}
+        <Select
+          size="lg"
           value={timeframe}
-          onChange={(e) => setTimeframe(e.target.value as Timeframe | '')}
-          aria-label="Filter by timeframe"
-        >
-          <option value="">All timeframes</option>
-          {TIMEFRAMES.map((tf) => (
-            <option key={tf} value={tf}>
-              {tf}
-            </option>
-          ))}
-        </select>
-        <select
-          className={controlClass}
+          options={timeframeOptions}
+          onValueChange={setTimeframe}
+          label="Filter by timeframe"
+        />
+        <Select
+          size="lg"
           value={direction}
-          onChange={(e) => setDirection(e.target.value as 'UP' | 'DOWN' | '')}
-          aria-label="Filter by direction"
-        >
-          <option value="">Both directions</option>
-          <option value="UP">Up only</option>
-          <option value="DOWN">Down only</option>
-        </select>
-        <select
-          className={controlClass}
+          options={directionOptions}
+          onValueChange={setDirection}
+          label="Filter by direction"
+        />
+        <Select
+          size="lg"
           value={sortKey}
-          onChange={(e) => setSortKey(e.target.value as SortKey)}
-          aria-label="Sort results"
-        >
-          <option value="recency">Freshest alignment</option>
-          <option value="volume">24h volume</option>
-          <option value="change">24h change</option>
-        </select>
+          options={sortOptions}
+          onValueChange={setSortKey}
+          label="Sort results"
+        />
         <label className="flex items-center gap-2 text-sm text-[var(--color-text-muted)]">
           <input
             type="checkbox"

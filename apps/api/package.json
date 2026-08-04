@@ -1,0 +1,9 @@
+{
+  "name": "@trade-for-life/api",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Workspace shim so `pnpm dev` can start the Go API alongside the web app. The Go module remains the source of truth; there is no Node build here.",
+  "scripts": {
+    "dev": "set -a; [ -f .env ] && . ./.env; set +a; go run ./cmd/api"
+  }
+}

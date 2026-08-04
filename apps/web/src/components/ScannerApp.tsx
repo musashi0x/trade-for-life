@@ -1,10 +1,13 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { usePaneWidth } from '@/hooks/usePaneWidth';
 import { useScanner } from '@/hooks/useScanner';
+import { FOCUS_PANE, TRIAGE_PANE } from '@/lib/layout';
 import { AccountBar } from './AccountBar';
 import { MigrationPrompt } from './MigrationPrompt';
 import { StatusBar } from './StatusBar';
+import { ThemeToggle } from './ThemeToggle';
 import { FocusPane } from './workstation/FocusPane';
 import { ResultList } from './workstation/ResultList';
 import { SettingsModal } from './workstation/SettingsModal';
@@ -24,6 +27,20 @@ import { TriagePanel } from './workstation/TriagePanel';
 export function ScannerApp() {
   const scanner = useScanner();
   const { start } = scanner;
+
+  // One ref for the grid, shared by both pane hooks so they measure the same box and each
+  // knows how much room the other has taken.
+  const gridRef = useRef<HTMLDivElement | null>(null);
+  const triagePane = usePaneWidth({
+    pane: TRIAGE_PANE,
+    sibling: FOCUS_PANE,
+    containerRef: gridRef,
+  });
+  const focusPane = usePaneWidth({
+    pane: FOCUS_PANE,
+    sibling: TRIAGE_PANE,
+    containerRef: gridRef,
+  });
 
   /** Explicit user/alert selection. When null, fall back to the freshest forming row. */
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
@@ -69,7 +86,11 @@ export function ScannerApp() {
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
-          target.isContentEditable)
+          target.isContentEditable ||
+          // A dropdown built from buttons instead of a native <select> has no tag name to
+          // match on, and it consumes letters itself for typeahead — without this, picking
+          // "DOWN" by keyboard would also toggle Settings on the way past 's'.
+          target.closest('[role="combobox"], [role="listbox"]'))
       ) {
         return;
       }
@@ -176,6 +197,7 @@ export function ScannerApp() {
           >
             Settings
           </button>
+          <ThemeToggle />
           <AccountBar />
         </div>
       </header>
@@ -227,9 +249,16 @@ export function ScannerApp() {
       {/*
         One constrained grid row: minmax(0,1fr) so columns share the remaining viewport
         height and scroll inside, instead of growing the document past the footer.
+
+        Both side tracks are plain `var()`s with fallbacks rather than `minmax()`: the resize
+        handles own those widths, and the fallbacks are what the server renders before
+        usePaneWidth restores the stored values.
       */}
-      <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)] overflow-hidden lg:grid-cols-[minmax(240px,300px)_minmax(0,1fr)_minmax(300px,460px)]">
-        <div className="min-h-0 overflow-hidden max-lg:max-h-[32vh] lg:max-h-none">
+      <div
+        ref={gridRef}
+        className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)] overflow-hidden lg:grid-cols-[var(--triage-width,300px)_minmax(0,1fr)_var(--focus-width,460px)]"
+      >
+        <div className="relative min-h-0 overflow-hidden max-lg:max-h-[32vh] lg:max-h-none">
           <TriagePanel
             alerts={scanner.alerts}
             watchlist={scanner.watchlist}
@@ -237,6 +266,12 @@ export function ScannerApp() {
             onToggleWatch={scanner.toggleWatch}
             onClear={scanner.clearAlerts}
           />
+          <div
+            {...triagePane.separatorProps}
+            className="group absolute inset-y-0 right-0 z-10 hidden w-[9px] cursor-col-resize touch-none select-none focus:outline-none lg:block"
+          >
+            <div className="ml-auto h-full w-px bg-transparent transition-colors group-hover:bg-[var(--color-border-focus)] group-focus-visible:bg-[var(--color-accent)]" />
+          </div>
         </div>
         <div className="min-h-0 overflow-hidden">
           <ResultList
@@ -247,10 +282,23 @@ export function ScannerApp() {
             selectedSymbol={activeSymbol}
             onSelect={focusSymbol}
             onToggleWatch={scanner.toggleWatch}
+            peekCandles={scanner.peekCandles}
             progressNote={progressNote}
           />
         </div>
-        <div className="min-h-0 overflow-hidden max-lg:max-h-[40vh] lg:max-h-none">
+        <div className="relative min-h-0 overflow-hidden max-lg:max-h-[40vh] lg:max-h-none">
+          {/*
+            Both separators are hidden below `lg`, where the layout stacks and there is no
+            horizontal split to drag. The hit area is 9px but the visible line is 1px, sitting
+            on the pane's own border. It stays fully inside the column — the grid clips
+            overflow, so a handle straddling the border would lose half its target area.
+          */}
+          <div
+            {...focusPane.separatorProps}
+            className="group absolute inset-y-0 left-0 z-10 hidden w-[9px] cursor-col-resize touch-none select-none focus:outline-none lg:block"
+          >
+            <div className="h-full w-px bg-transparent transition-colors group-hover:bg-[var(--color-border-focus)] group-focus-visible:bg-[var(--color-accent)]" />
+          </div>
           <FocusPane
             row={selectedRow}
             settings={scanner.settings}
@@ -259,6 +307,7 @@ export function ScannerApp() {
             }
             onToggleWatch={scanner.toggleWatch}
             pendingSymbol={selectedRow ? null : activeSymbol}
+            loadCandles={scanner.loadCandles}
           />
         </div>
       </div>

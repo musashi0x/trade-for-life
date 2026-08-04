@@ -1,7 +1,10 @@
 'use client';
 
-import type { ScanResult, ScannerSettings, Timeframe } from '@/types';
+import { useState } from 'react';
+import type { Candle, ScanResult, ScannerSettings, Timeframe } from '@/types';
 import { TIMEFRAMES, compareTimeframes } from '@/lib/timeframes';
+import { useKlineHistory } from '@/hooks/useKlineHistory';
+import { ribbonLineColor } from '@/lib/ui/ribbonHistory';
 import { binanceUrl, tradingViewUrl } from '@/lib/scanner/results';
 import {
   ageColor,
@@ -17,27 +20,28 @@ import {
   stateColor,
   stateLabel,
 } from '@/lib/ui/ladder';
-import { RibbonSpark } from './RibbonSpark';
+import { RibbonChart } from './RibbonChart';
 import { TimeframeLadder } from './TimeframeLadder';
 
-/**
- * Right column: answers “is this real?” for the focused symbol without leaving
- * the workstation — ribbon snapshot, agreement ladder, verdict, and chart links.
- */
-export function FocusPane({
-  row,
-  settings,
-  watched,
-  onToggleWatch,
-  pendingSymbol = null,
-}: {
+/** Candles drawn in the focus chart. Enough to show the ribbon's shape, not its history. */
+const CHART_CANDLES = 120;
+
+export interface FocusPaneProps {
   row: ScanResult | null;
   settings: ScannerSettings;
   watched: boolean;
   onToggleWatch: (symbol: string) => void;
   /** Symbol selected (e.g. from an alert) before the engine has a known row for it. */
   pendingSymbol?: string | null;
-}) {
+  /** Cache-first candle reader, used for the ribbon chart. */
+  loadCandles: (symbol: string, timeframe: Timeframe) => Promise<Candle[]>;
+}
+
+/**
+ * Right column: answers “is this real?” for the focused symbol without leaving
+ * the workstation — ribbon chart, agreement ladder, verdict, and chart links.
+ */
+export function FocusPane({ row, pendingSymbol = null, ...rest }: FocusPaneProps) {
   if (!row) {
     return (
       <aside className="flex h-full min-h-0 flex-col border-l border-[var(--color-border-subtle)] bg-[var(--color-panel)]">
@@ -56,6 +60,18 @@ export function FocusPane({
     );
   }
 
+  // Keyed on the symbol so selecting a new pair resets the chart's timeframe to that
+  // pair's own most relevant frame rather than inheriting the last one inspected.
+  return <FocusBody key={row.symbol} row={row} {...rest} />;
+}
+
+function FocusBody({
+  row,
+  settings,
+  watched,
+  onToggleWatch,
+  loadCandles,
+}: Omit<FocusPaneProps, 'row' | 'pendingSymbol'> & { row: ScanResult }) {
   const tag = confirmationTag(row.mtf);
   const dirColor = rowDirectionColor(row);
   const analysis = primaryAnalysis(row, settings.anchorTimeframe);
@@ -63,11 +79,21 @@ export function FocusPane({
   const primaryTf: Timeframe =
     row.mtf?.timeframes[0] ?? row.formingTimeframes[0] ?? settings.anchorTimeframe;
 
-  // Which frame the ribbon snapshot is actually drawn from. Mirrors `primaryAnalysis` so
-  // the caption cannot name one timeframe while the chart shows another.
-  const ribbonTf =
+  // The frame the chart opens on: the freshest forming one, falling back to the anchor.
+  // Everything drawn and captioned below reads from `chartTf`, so the tabs can move the
+  // view off this frame without the two disagreeing.
+  const defaultTf: Timeframe =
     row.formingTimeframes.find((tf) => row.analyses[tf]) ??
-    (row.analyses[settings.anchorTimeframe] ? settings.anchorTimeframe : null);
+    (row.analyses[settings.anchorTimeframe] ? settings.anchorTimeframe : primaryTf);
+
+  const [chartTf, setChartTf] = useState<Timeframe>(defaultTf);
+  const chartAnalysis = row.analyses[chartTf];
+  const history = useKlineHistory(row.symbol, chartTf, loadCandles);
+
+  const chartSpread =
+    chartAnalysis && !chartAnalysis.insufficientHistory
+      ? `${(chartAnalysis.emaDistance * 100).toFixed(2)}%`
+      : null;
 
   const age =
     row.mtf?.freshestCandlesSinceAlignment ?? row.freshestCandlesSinceAlignment ?? null;
@@ -127,30 +153,88 @@ export function FocusPane({
 
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="border-b border-[var(--color-border-subtle)] px-4 py-3">
-          <div className="mb-2 flex items-center justify-between">
-            <span className="text-[9px] font-semibold tracking-[0.1em] text-[var(--color-text-dim)]">
-              RIBBON
-            </span>
-            <span className="mono text-[10px] text-[var(--color-text-faint)]">
-              {ribbonTf ?? '—'} · spread {spreadPct !== null ? `${spreadPct}%` : '—'}
+          <div className="mb-2 flex items-center gap-3">
+            <div
+              role="tablist"
+              aria-label="Chart timeframe"
+              className="flex shrink-0 overflow-hidden rounded border border-[var(--color-border-subtle)]"
+            >
+              {TIMEFRAMES.map((tf) => {
+                const active = tf === chartTf;
+                const enabled = settings.enabledTimeframes.includes(tf);
+                return (
+                  <button
+                    key={tf}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setChartTf(tf)}
+                    className={[
+                      'mono px-2 py-1 text-[11px] font-semibold',
+                      active
+                        ? 'bg-[var(--color-surface-hover)] text-[var(--color-text-strong)]'
+                        : 'hover:bg-[var(--color-row-hover)]',
+                    ].join(' ')}
+                    style={
+                      active
+                        ? undefined
+                        : {
+                            color: enabled
+                              ? 'var(--color-text-dim)'
+                              : 'var(--color-text-ghost)',
+                          }
+                    }
+                  >
+                    {tf}
+                  </button>
+                );
+              })}
+            </div>
+            <span
+              className="truncate text-[11px]"
+              style={{ color: stateColor(chartAnalysis) }}
+              title={stateLabel(chartAnalysis)}
+            >
+              {stateLabel(chartAnalysis)}
+              {chartSpread !== null && (
+                <span className="text-[var(--color-text-faint)]">
+                  {' '}
+                  · ribbon spread {chartSpread}
+                </span>
+              )}
             </span>
           </div>
-          <div className="flex justify-center rounded border border-[var(--color-hairline)] bg-[var(--color-surface)] px-2 py-3">
-            <RibbonSpark
-              emaValues={analysis?.emaValues ?? []}
-              lastClose={analysis?.lastClose ?? row.lastPrice}
-              color={dirColor}
+
+          <div className="flex justify-center rounded border border-[var(--color-hairline)] bg-[var(--color-surface)] px-2 py-2">
+            <RibbonChart
+              candles={history.candles}
               periods={settings.emaPeriods}
-              showLabels
+              color={dirColor}
+              candlesSinceAlignment={chartAnalysis?.alignment.candlesSinceAlignment ?? null}
+              limit={CHART_CANDLES}
+              status={history.status}
               width={280}
-              height={104}
+              height={148}
             />
           </div>
-          <p className="mt-2 text-[10px] leading-relaxed text-[var(--color-text-faint)]">
-            Current EMA levels by period (not a historical series). A clean fan is aligned; an
-            amber segment is a crossing, so the ribbon is tangled on this frame. The dashed rule
-            is the last close, pinned to the edge with an arrow when it sits outside the ribbon.
-          </p>
+
+          <div className="mt-1.5 flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              {settings.emaPeriods.map((period, i) => (
+                <span
+                  key={period}
+                  className="mono flex items-center gap-1 text-[10px]"
+                  style={{ color: ribbonLineColor(i, settings.emaPeriods.length, dirColor) }}
+                >
+                  <span aria-hidden="true">—</span>
+                  {period}
+                </span>
+              ))}
+            </div>
+            <span className="mono shrink-0 text-[10px] text-[var(--color-text-faint)]">
+              last {CHART_CANDLES} × {chartTf}
+            </span>
+          </div>
         </div>
 
         <div className="px-4 py-3">

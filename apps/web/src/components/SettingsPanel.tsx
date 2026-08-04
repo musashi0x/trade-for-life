@@ -6,9 +6,15 @@ import { TIMEFRAMES } from '@/lib/timeframes';
 import { parseImport, serializeExport } from '@/lib/storage/persistence';
 import { validateEmaPeriods } from '@/lib/indicators/trend';
 import type { NotificationPermissionState } from '@/lib/alerts/delivery';
+import { Select, type SelectOption } from './ui/Select';
 
 const inputClass =
   'w-24 rounded border border-[var(--color-border-subtle)] bg-[var(--color-surface)] px-2 py-1 text-sm';
+
+const anchorOptions: readonly SelectOption<Timeframe>[] = TIMEFRAMES.map((tf) => ({
+  value: tf,
+  label: tf,
+}));
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
@@ -209,20 +215,19 @@ export function SettingsPanel({
       </Field>
 
       <div className="text-sm">
-        <label className="flex items-center justify-between gap-3">
+        {/* Not a <label>: the trigger is a button, and wrapping it would make the caption
+            toggle the popup on every stray click in the settings column. */}
+        <div className="flex items-center justify-between gap-3">
           <span className="text-[var(--color-text-muted)]">Anchor timeframe</span>
-          <select
-            className={inputClass}
+          <Select
+            size="lg"
+            className="w-24"
             value={settings.anchorTimeframe}
-            onChange={(e) => onChange({ anchorTimeframe: e.target.value as Timeframe })}
-          >
-            {TIMEFRAMES.map((tf) => (
-              <option key={tf} value={tf}>
-                {tf}
-              </option>
-            ))}
-          </select>
-        </label>
+            options={anchorOptions}
+            onValueChange={(anchorTimeframe) => onChange({ anchorTimeframe })}
+            label="Anchor timeframe"
+          />
+        </div>
         <p className="mt-1 text-xs text-[var(--color-text-muted)]">
           A confirmation must include at least one timeframe this long or longer. Without it, 5m and
           15m — which line up on the same one-hour move — would count as two agreeing timeframes.

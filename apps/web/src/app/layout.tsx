@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from 'next';
 import { ClerkProvider } from '@clerk/nextjs';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
+import { THEME_BOOTSTRAP_SCRIPT } from '@/lib/theme';
 import './globals.css';
 
 const siteName = 'EMA Trend Scanner';
@@ -56,9 +57,11 @@ export const metadata: Metadata = {
 export const viewport: Viewport = {
   themeColor: [
     { media: '(prefers-color-scheme: dark)', color: '#0b0e13' },
-    { media: '(prefers-color-scheme: light)', color: '#0b0e13' },
+    { media: '(prefers-color-scheme: light)', color: '#ffffff' },
   ],
-  colorScheme: 'dark',
+  // Matches the media queries above rather than pinning one scheme, so browser UI (form
+  // controls, scrollbars) starts on the right side before the bootstrap script runs.
+  colorScheme: 'light dark',
   width: 'device-width',
   initialScale: 1,
 };
@@ -66,7 +69,19 @@ export const viewport: Viewport = {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <ClerkProvider>
-      <html lang="en">
+      {/*
+        suppressHydrationWarning: the bootstrap script sets `data-theme` on <html> before
+        React hydrates, so the attribute is expected to differ from the server markup.
+      */}
+      <html lang="en" suppressHydrationWarning>
+        <head>
+          {/*
+            Inline and render-blocking on purpose. Deferring the theme to an effect would
+            paint the dark shell first and then repaint — a full-frame flash on every load
+            for anyone on light.
+          */}
+          <script dangerouslySetInnerHTML={{ __html: THEME_BOOTSTRAP_SCRIPT }} />
+        </head>
         <body className="h-full overflow-hidden antialiased">
           {/*
             Inside the provider rather than around it: a boundary above ClerkProvider would

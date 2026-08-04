@@ -1,7 +1,15 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import type { Alert, PersistedState, ScanProgress, ScanResult, ScannerSettings } from '@/types';
+import type {
+  Alert,
+  Candle,
+  PersistedState,
+  ScanProgress,
+  ScanResult,
+  ScannerSettings,
+  Timeframe,
+} from '@/types';
 import { MarketDataClient, type ApiClientState } from '@/lib/api/marketData';
 import { KlineCache } from '@/lib/binance/klineCache';
 import { KlineStream, type ConnectionStatus } from '@/lib/binance/klineStream';
@@ -49,6 +57,10 @@ export interface UseScannerValue {
   knownResults: ScanResult[];
   /** Look up one symbol's last-known row (forming or not). */
   resolveResult: (symbol: string) => ScanResult | null;
+  /** Closed candles for one symbol and timeframe, cache-first. Powers the focus chart. */
+  loadCandles: (symbol: string, timeframe: Timeframe) => Promise<Candle[]>;
+  /** Cached candles only, never a fetch. Powers the list's row sparklines. */
+  peekCandles: (symbol: string, timeframe: Timeframe) => Candle[] | null;
   progress: ScanProgress;
   universeSize: number;
   /** Client-side request state plus the backend's own view of upstream health. */
@@ -141,6 +153,7 @@ export function useScanner(): UseScannerValue {
   const streamRef = useRef<KlineStream | null>(null);
   const deduperRef = useRef<AlertDeduper>(new AlertDeduper());
   const clientRef = useRef<MarketDataClient | null>(null);
+  const cacheRef = useRef<KlineCache | null>(null);
 
   /** Pull forming + known catalogs from the engine in one place so every path stays aligned. */
   const publishEngineState = useCallback((engine: ScanEngine) => {
@@ -211,6 +224,7 @@ export function useScanner(): UseScannerValue {
     const client = new MarketDataClient();
     clientRef.current = client;
     const cache = new KlineCache();
+    cacheRef.current = cache;
 
     const engine = new ScanEngine({
       client,
@@ -265,8 +279,47 @@ export function useScanner(): UseScannerValue {
       engine.stop();
       engineRef.current = null;
       streamRef.current = null;
+      clientRef.current = null;
+      cacheRef.current = null;
     };
   }, [raiseAlerts, publishEngineState]);
+
+  /**
+   * Candles for one symbol and timeframe, for the focus pane's chart.
+   *
+   * Served from the scan's own cache whenever it is fresh, which in steady state it is —
+   * the sweep has already paid for these candles, and drawing a chart is not a reason to
+   * spend the shared upstream budget a second time.
+   */
+  const loadCandles = useCallback(
+    async (symbol: string, timeframe: Timeframe): Promise<Candle[]> => {
+      const upper = symbol.trim().toUpperCase();
+      const cache = cacheRef.current;
+      const cached = cache?.get(upper, timeframe);
+      if (cached && cache && !cache.isStale(upper, timeframe)) return cached;
+
+      const client = clientRef.current;
+      if (!client) return cached ?? [];
+
+      const candles = await client.fetchKlines(upper, timeframe);
+      cache?.set(upper, timeframe, candles);
+      return candles;
+    },
+    [],
+  );
+
+  /**
+   * Cached candles only, for the list's row sparklines.
+   *
+   * Deliberately never fetches: a list of several hundred rows asking for its own series
+   * would spend the upstream budget on decoration. A row the sweep has not reached yet
+   * gets no chart, which is honest — there is nothing known to draw.
+   */
+  const peekCandles = useCallback(
+    (symbol: string, timeframe: Timeframe): Candle[] | null =>
+      cacheRef.current?.get(symbol.trim().toUpperCase(), timeframe) ?? null,
+    [],
+  );
 
   // Keep stream subscriptions aligned with the watchlist and enabled timeframes.
   useEffect(() => {
@@ -365,6 +418,8 @@ export function useScanner(): UseScannerValue {
       results,
       knownResults,
       resolveResult,
+      loadCandles,
+      peekCandles,
       progress,
       universeSize,
       api,
@@ -392,6 +447,8 @@ export function useScanner(): UseScannerValue {
       results,
       knownResults,
       resolveResult,
+      loadCandles,
+      peekCandles,
       progress,
       universeSize,
       api,

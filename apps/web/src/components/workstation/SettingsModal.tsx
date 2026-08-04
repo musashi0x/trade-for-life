@@ -6,17 +6,35 @@ import { TIMEFRAMES } from '@/lib/timeframes';
 import { parseImport, serializeExport } from '@/lib/storage/persistence';
 import { validateEmaPeriods } from '@/lib/indicators/trend';
 import type { NotificationPermissionState } from '@/lib/alerts/delivery';
+import { Select, type SelectOption } from '../ui/Select';
 
 const inputClass =
   'w-28 rounded border border-[var(--color-border-subtle)] bg-[var(--color-surface)] px-2 py-1 text-[12px] mono';
 
-function Field({ label, children, hint }: { label: string; children: React.ReactNode; hint?: string }) {
+const anchorOptions: readonly SelectOption<Timeframe>[] = TIMEFRAMES.map((tf) => ({
+  value: tf,
+  label: tf,
+}));
+
+function Field({
+  label,
+  children,
+  hint,
+  // A `<label>` around a button-based control (the Select trigger) makes every click on the
+  // caption open the popup, so those fields opt out and carry their name via `aria-label`.
+  wrap: Wrap = 'label',
+}: {
+  label: string;
+  children: React.ReactNode;
+  hint?: string;
+  wrap?: 'label' | 'div';
+}) {
   return (
     <div className="text-[12px]">
-      <label className="flex items-center justify-between gap-3">
+      <Wrap className="flex items-center justify-between gap-3">
         <span className="text-[var(--color-text-muted)]">{label}</span>
         {children}
-      </label>
+      </Wrap>
       {hint && <p className="mt-1 text-[10.5px] leading-snug text-[var(--color-text-faint)]">{hint}</p>}
     </div>
   );
@@ -191,7 +209,7 @@ function SettingsDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="w-full max-w-lg rounded border border-[var(--color-border-strong)] bg-[var(--color-surface)] shadow-[0_24px_64px_rgba(0,0,0,0.6)]"
+        className="w-full max-w-lg rounded border border-[var(--color-border-strong)] bg-[var(--color-surface)] shadow-[0_24px_64px_var(--color-modal-shadow)]"
         onClick={(e) => e.stopPropagation()}
       >
         <header className="flex items-center justify-between border-b border-[var(--color-border-subtle)] px-4 py-3">
@@ -291,19 +309,16 @@ function SettingsDialog({
             </Field>
             <Field
               label="Anchor timeframe"
+              wrap="div"
               hint="A confirmation must include at least one frame at or above the anchor. Without it, 5m and 15m would count as two agreeing timeframes on the same one-hour move."
             >
-              <select
-                className={inputClass}
+              <Select
+                className="w-28 mono"
+                label="Anchor timeframe"
                 value={settings.anchorTimeframe}
-                onChange={(e) => onChange({ anchorTimeframe: e.target.value as Timeframe })}
-              >
-                {TIMEFRAMES.map((tf) => (
-                  <option key={tf} value={tf}>
-                    {tf}
-                  </option>
-                ))}
-              </select>
+                options={anchorOptions}
+                onValueChange={(anchorTimeframe) => onChange({ anchorTimeframe })}
+              />
             </Field>
           </section>
 

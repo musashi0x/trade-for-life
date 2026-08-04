@@ -1,18 +1,30 @@
 'use client';
 
 import { useMemo, useState } from 'react';
-import type { ScanResult, ScannerSettings } from '@/types';
+import type { Candle, ScanResult, ScannerSettings, Timeframe } from '@/types';
 import { sortResults } from '@/lib/scanner/results';
-import {
-  ageColor,
-  formatAge,
-  formatChange,
-  formatPrice,
-  formatVolume,
-} from '@/lib/ui/format';
+import { formatChange, formatPrice, formatVolume } from '@/lib/ui/format';
 import { primaryAnalysis, rowDirectionColor } from '@/lib/ui/ladder';
-import { LadderColumnHeader, TimeframeLadder } from './TimeframeLadder';
+import { TrendBadge } from '../TrendBadge';
+import { Select, type SelectOption } from '../ui/Select';
+import { RibbonChart } from './RibbonChart';
 import { RibbonSpark } from './RibbonSpark';
+
+type DirectionFilter = 'UP' | 'DOWN' | '';
+
+const directionOptions: readonly SelectOption<DirectionFilter>[] = [
+  { value: '', label: 'Both' },
+  { value: 'UP', label: '▲ UP' },
+  { value: 'DOWN', label: '▼ DOWN' },
+];
+
+/**
+ * Candles behind a row's sparkline.
+ *
+ * Shorter than the focus chart's window: at 72px the recent shape is all that survives,
+ * and a longer window would only flatten it.
+ */
+const ROW_CANDLES = 60;
 
 export type ListTab = 'confirmed' | 'forming' | 'watch' | 'all';
 
@@ -35,6 +47,7 @@ export function ResultList({
   selectedSymbol,
   onSelect,
   onToggleWatch,
+  peekCandles,
   progressNote,
 }: {
   /** Forming screener rows (confirmed + unconfirmed). */
@@ -49,13 +62,15 @@ export function ResultList({
   selectedSymbol: string | null;
   onSelect: (symbol: string) => void;
   onToggleWatch: (symbol: string) => void;
+  /** Cached candles for a row's sparkline. Never fetches — see `useScanner.peekCandles`. */
+  peekCandles: (symbol: string, timeframe: Timeframe) => Candle[] | null;
   /** Footer counts from the latest scan cycle. */
   progressNote?: string;
 }) {
   const [tab, setTab] = useState<ListTab>('confirmed');
   const [freshMax, setFreshMax] = useState<number | null>(null);
   const [search, setSearch] = useState('');
-  const [direction, setDirection] = useState<'UP' | 'DOWN' | ''>('');
+  const [direction, setDirection] = useState<DirectionFilter>('');
 
   const knownBySymbol = useMemo(() => {
     const map = new Map<string, ScanResult>();
@@ -163,16 +178,13 @@ export function ResultList({
           >
             FRESH ≤3c
           </button>
-          <select
-            aria-label="Filter by direction"
+          <Select
+            size="sm"
+            label="Filter by direction"
             value={direction}
-            onChange={(e) => setDirection(e.target.value as 'UP' | 'DOWN' | '')}
-            className="rounded border border-[var(--color-border-subtle)] bg-[var(--color-panel)] px-1.5 py-0.5 text-[10px] text-[var(--color-text-muted)]"
-          >
-            <option value="">Both</option>
-            <option value="UP">▲ UP</option>
-            <option value="DOWN">▼ DOWN</option>
-          </select>
+            options={directionOptions}
+            onValueChange={setDirection}
+          />
           <input
             type="search"
             placeholder="Symbol"
@@ -190,7 +202,8 @@ export function ResultList({
       <div
         className="grid shrink-0 items-center gap-2 border-b border-[var(--color-border-subtle)] bg-[var(--color-panel)] px-3 py-1.5 text-[9px] font-semibold tracking-[0.1em] text-[var(--color-text-dim)]"
         style={{
-          gridTemplateColumns: '18px 88px 82px 58px 58px 80px minmax(148px,1fr) 48px',
+          gridTemplateColumns:
+            '18px 88px 82px 58px 58px 80px minmax(200px,1.5fr) minmax(140px,1fr)',
         }}
       >
         <span />
@@ -199,10 +212,8 @@ export function ResultList({
         <span className="text-right">24H</span>
         <span className="text-right">VOL</span>
         <span>RIBBON</span>
-        <span>
-          <LadderColumnHeader />
-        </span>
-        <span className="text-right">FRESH</span>
+        <span>FORMING ON</span>
+        <span>MULTI-TF</span>
       </div>
 
       <ul className="min-h-0 flex-1 overflow-y-auto">
@@ -220,6 +231,7 @@ export function ResultList({
               selected={selectedSymbol === row.symbol}
               onSelect={() => onSelect(row.symbol)}
               onToggleWatch={() => onToggleWatch(row.symbol)}
+              peekCandles={peekCandles}
             />
           ))
         )}
@@ -241,6 +253,7 @@ function ResultRow({
   selected,
   onSelect,
   onToggleWatch,
+  peekCandles,
 }: {
   row: ScanResult;
   settings: ScannerSettings;
@@ -248,13 +261,14 @@ function ResultRow({
   selected: boolean;
   onSelect: () => void;
   onToggleWatch: () => void;
+  peekCandles: (symbol: string, timeframe: Timeframe) => Candle[] | null;
 }) {
   const analysis = primaryAnalysis(row, settings.anchorTimeframe);
   const dirColor = rowDirectionColor(row);
-  const age =
-    row.mtf?.freshestCandlesSinceAlignment ?? row.freshestCandlesSinceAlignment;
-  const ageSaturated =
-    row.formingTimeframes.some((tf) => row.analyses[tf]?.alignment.saturated) ?? false;
+
+  // Drawn from the same frame the row's other numbers describe, so the sparkline is a
+  // picture of this row rather than of some other timeframe's ribbon.
+  const candles = analysis ? peekCandles(row.symbol, analysis.timeframe) : null;
 
   return (
     <li
@@ -263,7 +277,8 @@ function ResultRow({
         selected ? 'bg-[var(--color-row-sel)]' : 'hover:bg-[var(--color-row-hover)]',
       ].join(' ')}
       style={{
-        gridTemplateColumns: '18px 88px 82px 58px 58px 80px minmax(148px,1fr) 48px',
+        gridTemplateColumns:
+          '18px 88px 82px 58px 58px 80px minmax(200px,1.5fr) minmax(140px,1fr)',
       }}
     >
       <button
@@ -321,31 +336,72 @@ function ResultRow({
         {formatVolume(row.quoteVolume24h)}
       </button>
 
-      <button type="button" onClick={onSelect} className="flex justify-start">
-        <RibbonSpark
-          emaValues={analysis?.emaValues ?? []}
-          lastClose={analysis?.lastClose ?? row.lastPrice}
-          color={dirColor}
-          width={72}
-          height={20}
-        />
-      </button>
-
-      <button type="button" onClick={onSelect} className="min-w-0 overflow-hidden text-left">
-        <TimeframeLadder
-          analyses={row.analyses}
-          anchor={settings.anchorTimeframe}
-          size="sm"
-        />
-      </button>
-
       <button
         type="button"
         onClick={onSelect}
-        className="mono text-right text-[11px] tabular"
-        style={{ color: ageColor(age) }}
+        className="flex justify-start"
+        title={
+          candles
+            ? `Last ${ROW_CANDLES} × ${analysis?.timeframe} — close over the EMA ribbon`
+            : 'Current EMA levels by period — no cached candles for this frame yet'
+        }
       >
-        {formatAge(age, ageSaturated)}
+        {/* Falls back to the level snapshot rather than an empty cell: a row the sweep has
+            classified but whose candles have been evicted still has a ribbon to show. */}
+        {candles ? (
+          <RibbonChart
+            candles={candles}
+            periods={settings.emaPeriods}
+            color={dirColor}
+            limit={ROW_CANDLES}
+            compact
+            width={72}
+            height={20}
+          />
+        ) : (
+          <RibbonSpark
+            emaValues={analysis?.emaValues ?? []}
+            lastClose={analysis?.lastClose ?? row.lastPrice}
+            color={dirColor}
+            width={72}
+            height={20}
+          />
+        )}
+      </button>
+
+      <button type="button" onClick={onSelect} className="min-w-0 text-left">
+        <span className="flex flex-wrap gap-1">
+          {row.formingTimeframes.map((tf) => {
+            const tfAnalysis = row.analyses[tf];
+            return tfAnalysis ? <TrendBadge key={tf} analysis={tfAnalysis} /> : null;
+          })}
+        </span>
+      </button>
+
+      <button type="button" onClick={onSelect} className="min-w-0 text-left">
+        {row.mtf ? (
+          <span
+            className={[
+              'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-xs font-medium',
+              row.mtf.direction === 'UP'
+                ? 'border-[var(--color-up)] text-[var(--color-up)]'
+                : 'border-[var(--color-down)] text-[var(--color-down)]',
+            ].join(' ')}
+            title={`Confirmed ${row.mtf.direction === 'UP' ? 'up' : 'down'} on ${row.mtf.timeframes.join(', ')} — this row alerted`}
+          >
+            <span aria-hidden="true">{row.mtf.direction === 'UP' ? '▲' : '▼'}</span>
+            {row.mtf.timeframes.join('+')}
+          </span>
+        ) : (
+          // Listed but unconfirmed: the row is informational only, and saying
+          // so is what stops "why didn't this notify me?".
+          <span
+            className="text-xs text-[var(--color-text-muted)]"
+            title="Forming on one timeframe only — no alert was raised"
+          >
+            no alert
+          </span>
+        )}
       </button>
     </li>
   );
