@@ -1,0 +1,666 @@
+[
+  {
+    "name": "confirms_with_anchor_and_forming",
+    "analyses": {
+      "1h": {
+        "timeframe": "1h",
+        "state": "FORMING_UP",
+        "emaValues": [
+          5,
+          4,
+          3,
+          2,
+          1
+        ],
+        "alignment": {
+          "direction": "UP",
+          "candlesSinceAlignment": 1,
+          "alignedSinceCloseTime": 1000,
+          "saturated": false
+        },
+        "crossedOnLastCandle": false,
+        "emaDistance": 0.01,
+        "inTouchBand": false,
+        "lastClose": 100,
+        "lastCandleOpenTime": 1000,
+        "insufficientHistory": false
+      },
+      "4h": {
+        "timeframe": "4h",
+        "state": "ESTABLISHED_UP",
+        "emaValues": [
+          5,
+          4,
+          3,
+          2,
+          1
+        ],
+        "alignment": {
+          "direction": "UP",
+          "candlesSinceAlignment": 1,
+          "alignedSinceCloseTime": 1000,
+          "saturated": false
+        },
+        "crossedOnLastCandle": false,
+        "emaDistance": 0.01,
+        "inTouchBand": false,
+        "lastClose": 100,
+        "lastCandleOpenTime": 1000,
+        "insufficientHistory": false
+      }
+    },
+    "settings": {
+      "enabledTimeframes": [
+        "5m",
+        "15m",
+        "1h",
+        "4h",
+        "1d"
+      ],
+      "minAlignedTimeframes": 2,
+      "anchorTimeframe": "1h"
+    },
+    "expected": {
+      "direction": "UP",
+      "timeframes": [
+        "1h",
+        "4h"
+      ],
+      "freshestCandlesSinceAlignment": 1
+    }
+  },
+  {
+    "name": "no_forming_member_is_not_an_event",
+    "analyses": {
+      "1h": {
+        "timeframe": "1h",
+        "state": "ESTABLISHED_UP",
+        "emaValues": [
+          5,
+          4,
+          3,
+          2,
+          1
+        ],
+        "alignment": {
+          "direction": "UP",
+          "candlesSinceAlignment": 1,
+          "alignedSinceCloseTime": 1000,
+          "saturated": false
+        },
+        "crossedOnLastCandle": false,
+        "emaDistance": 0.01,
+        "inTouchBand": false,
+        "lastClose": 100,
+        "lastCandleOpenTime": 1000,
+        "insufficientHistory": false
+      },
+      "4h": {
+        "timeframe": "4h",
+        "state": "ESTABLISHED_UP",
+        "emaValues": [
+          5,
+          4,
+          3,
+          2,
+          1
+        ],
+        "alignment": {
+          "direction": "UP",
+          "candlesSinceAlignment": 1,
+          "alignedSinceCloseTime": 1000,
+          "saturated": false
+        },
+        "crossedOnLastCandle": false,
+        "emaDistance": 0.01,
+        "inTouchBand": false,
+        "lastClose": 100,
+        "lastCandleOpenTime": 1000,
+        "insufficientHistory": false
+      }
+    },
+    "settings": {
+      "enabledTimeframes": [
+        "5m",
+        "15m",
+        "1h",
+        "4h",
+        "1d"
+      ],
+      "minAlignedTimeframes": 2,
+      "anchorTimeframe": "1h"
+    },
+    "expected": null
+  },
+  {
+    "name": "intraday_pair_without_anchor_is_rejected",
+    "analyses": {
+      "5m": {
+        "timeframe": "5m",
+        "state": "FORMING_UP",
+        "emaValues": [
+          5,
+          4,
+          3,
+          2,
+          1
+        ],
+        "alignment": {
+          "direction": "UP",
+          "candlesSinceAlignment": 1,
+          "alignedSinceCloseTime": 1000,
+          "saturated": false
+        },
+        "crossedOnLastCandle": false,
+        "emaDistance": 0.01,
+        "inTouchBand": false,
+        "lastClose": 100,
+        "lastCandleOpenTime": 1000,
+        "insufficientHistory": false
+      },
+      "15m": {
+        "timeframe": "15m",
+        "state": "ESTABLISHED_UP",
+        "emaValues": [
+          5,
+          4,
+          3,
+          2,
+          1
+        ],
+        "alignment": {
+          "direction": "UP",
+          "candlesSinceAlignment": 1,
+          "alignedSinceCloseTime": 1000,
+          "saturated": false
+        },
+        "crossedOnLastCandle": false,
+        "emaDistance": 0.01,
+        "inTouchBand": false,
+        "lastClose": 100,
+        "lastCandleOpenTime": 1000,
+        "insufficientHistory": false
+      }
+    },
+    "settings": {
+      "enabledTimeframes": [
+        "5m",
+        "15m",
+        "1h",
+        "4h",
+        "1d"
+      ],
+      "minAlignedTimeframes": 2,
+      "anchorTimeframe": "1h"
+    },
+    "expected": null
+  },
+  {
+    "name": "single_timeframe_never_confirms",
+    "analyses": {
+      "1h": {
+        "timeframe": "1h",
+        "state": "FORMING_UP",
+        "emaValues": [
+          5,
+          4,
+          3,
+          2,
+          1
+        ],
+        "alignment": {
+          "direction": "UP",
+          "candlesSinceAlignment": 1,
+          "alignedSinceCloseTime": 1000,
+          "saturated": false
+        },
+        "crossedOnLastCandle": false,
+        "emaDistance": 0.01,
+        "inTouchBand": false,
+        "lastClose": 100,
+        "lastCandleOpenTime": 1000,
+        "insufficientHistory": false
+      }
+    },
+    "settings": {
+      "enabledTimeframes": [
+        "5m",
+        "15m",
+        "1h",
+        "4h",
+        "1d"
+      ],
+      "minAlignedTimeframes": 2,
+      "anchorTimeframe": "1h"
+    },
+    "expected": null
+  },
+  {
+    "name": "opposing_directions_do_not_combine",
+    "analyses": {
+      "1h": {
+        "timeframe": "1h",
+        "state": "FORMING_UP",
+        "emaValues": [
+          5,
+          4,
+          3,
+          2,
+          1
+        ],
+        "alignment": {
+          "direction": "UP",
+          "candlesSinceAlignment": 1,
+          "alignedSinceCloseTime": 1000,
+          "saturated": false
+        },
+        "crossedOnLastCandle": false,
+        "emaDistance": 0.01,
+        "inTouchBand": false,
+        "lastClose": 100,
+        "lastCandleOpenTime": 1000,
+        "insufficientHistory": false
+      },
+      "4h": {
+        "timeframe": "4h",
+        "state": "ESTABLISHED_DOWN",
+        "emaValues": [
+          5,
+          4,
+          3,
+          2,
+          1
+        ],
+        "alignment": {
+          "direction": "DOWN",
+          "candlesSinceAlignment": 1,
+          "alignedSinceCloseTime": 1000,
+          "saturated": false
+        },
+        "crossedOnLastCandle": false,
+        "emaDistance": 0.01,
+        "inTouchBand": false,
+        "lastClose": 100,
+        "lastCandleOpenTime": 1000,
+        "insufficientHistory": false
+      }
+    },
+    "settings": {
+      "enabledTimeframes": [
+        "5m",
+        "15m",
+        "1h",
+        "4h",
+        "1d"
+      ],
+      "minAlignedTimeframes": 2,
+      "anchorTimeframe": "1h"
+    },
+    "expected": null
+  },
+  {
+    "name": "insufficient_history_member_is_skipped",
+    "analyses": {
+      "1h": {
+        "timeframe": "1h",
+        "state": "FORMING_UP",
+        "emaValues": [
+          5,
+          4,
+          3,
+          2,
+          1
+        ],
+        "alignment": {
+          "direction": "UP",
+          "candlesSinceAlignment": 1,
+          "alignedSinceCloseTime": 1000,
+          "saturated": false
+        },
+        "crossedOnLastCandle": false,
+        "emaDistance": 0.01,
+        "inTouchBand": false,
+        "lastClose": 100,
+        "lastCandleOpenTime": 1000,
+        "insufficientHistory": false
+      },
+      "4h": {
+        "timeframe": "4h",
+        "state": "ESTABLISHED_UP",
+        "emaValues": [
+          5,
+          4,
+          3,
+          2,
+          1
+        ],
+        "alignment": {
+          "direction": "UP",
+          "candlesSinceAlignment": 1,
+          "alignedSinceCloseTime": 1000,
+          "saturated": false
+        },
+        "crossedOnLastCandle": false,
+        "emaDistance": 0.01,
+        "inTouchBand": false,
+        "lastClose": 100,
+        "lastCandleOpenTime": 1000,
+        "insufficientHistory": true
+      }
+    },
+    "settings": {
+      "enabledTimeframes": [
+        "5m",
+        "15m",
+        "1h",
+        "4h",
+        "1d"
+      ],
+      "minAlignedTimeframes": 2,
+      "anchorTimeframe": "1h"
+    },
+    "expected": null
+  },
+  {
+    "name": "down_direction_confirms",
+    "analyses": {
+      "1h": {
+        "timeframe": "1h",
+        "state": "FORMING_DOWN",
+        "emaValues": [
+          5,
+          4,
+          3,
+          2,
+          1
+        ],
+        "alignment": {
+          "direction": "DOWN",
+          "candlesSinceAlignment": 1,
+          "alignedSinceCloseTime": 1000,
+          "saturated": false
+        },
+        "crossedOnLastCandle": false,
+        "emaDistance": 0.01,
+        "inTouchBand": false,
+        "lastClose": 100,
+        "lastCandleOpenTime": 1000,
+        "insufficientHistory": false
+      },
+      "1d": {
+        "timeframe": "1d",
+        "state": "ESTABLISHED_DOWN",
+        "emaValues": [
+          5,
+          4,
+          3,
+          2,
+          1
+        ],
+        "alignment": {
+          "direction": "DOWN",
+          "candlesSinceAlignment": 1,
+          "alignedSinceCloseTime": 1000,
+          "saturated": false
+        },
+        "crossedOnLastCandle": false,
+        "emaDistance": 0.01,
+        "inTouchBand": false,
+        "lastClose": 100,
+        "lastCandleOpenTime": 1000,
+        "insufficientHistory": false
+      }
+    },
+    "settings": {
+      "enabledTimeframes": [
+        "5m",
+        "15m",
+        "1h",
+        "4h",
+        "1d"
+      ],
+      "minAlignedTimeframes": 2,
+      "anchorTimeframe": "1h"
+    },
+    "expected": {
+      "direction": "DOWN",
+      "timeframes": [
+        "1h",
+        "1d"
+      ],
+      "freshestCandlesSinceAlignment": 1
+    }
+  },
+  {
+    "name": "freshest_is_the_minimum_since_alignment",
+    "analyses": {
+      "1h": {
+        "timeframe": "1h",
+        "state": "FORMING_UP",
+        "emaValues": [
+          5,
+          4,
+          3,
+          2,
+          1
+        ],
+        "alignment": {
+          "direction": "UP",
+          "candlesSinceAlignment": 7,
+          "alignedSinceCloseTime": 1000,
+          "saturated": false
+        },
+        "crossedOnLastCandle": false,
+        "emaDistance": 0.01,
+        "inTouchBand": false,
+        "lastClose": 100,
+        "lastCandleOpenTime": 1000,
+        "insufficientHistory": false
+      },
+      "4h": {
+        "timeframe": "4h",
+        "state": "ESTABLISHED_UP",
+        "emaValues": [
+          5,
+          4,
+          3,
+          2,
+          1
+        ],
+        "alignment": {
+          "direction": "UP",
+          "candlesSinceAlignment": 2,
+          "alignedSinceCloseTime": 1000,
+          "saturated": false
+        },
+        "crossedOnLastCandle": false,
+        "emaDistance": 0.01,
+        "inTouchBand": false,
+        "lastClose": 100,
+        "lastCandleOpenTime": 1000,
+        "insufficientHistory": false
+      }
+    },
+    "settings": {
+      "enabledTimeframes": [
+        "5m",
+        "15m",
+        "1h",
+        "4h",
+        "1d"
+      ],
+      "minAlignedTimeframes": 2,
+      "anchorTimeframe": "1h"
+    },
+    "expected": {
+      "direction": "UP",
+      "timeframes": [
+        "1h",
+        "4h"
+      ],
+      "freshestCandlesSinceAlignment": 2
+    }
+  },
+  {
+    "name": "anchor_above_enabled_falls_back_to_longest",
+    "analyses": {
+      "15m": {
+        "timeframe": "15m",
+        "state": "FORMING_UP",
+        "emaValues": [
+          5,
+          4,
+          3,
+          2,
+          1
+        ],
+        "alignment": {
+          "direction": "UP",
+          "candlesSinceAlignment": 1,
+          "alignedSinceCloseTime": 1000,
+          "saturated": false
+        },
+        "crossedOnLastCandle": false,
+        "emaDistance": 0.01,
+        "inTouchBand": false,
+        "lastClose": 100,
+        "lastCandleOpenTime": 1000,
+        "insufficientHistory": false
+      },
+      "1h": {
+        "timeframe": "1h",
+        "state": "ESTABLISHED_UP",
+        "emaValues": [
+          5,
+          4,
+          3,
+          2,
+          1
+        ],
+        "alignment": {
+          "direction": "UP",
+          "candlesSinceAlignment": 1,
+          "alignedSinceCloseTime": 1000,
+          "saturated": false
+        },
+        "crossedOnLastCandle": false,
+        "emaDistance": 0.01,
+        "inTouchBand": false,
+        "lastClose": 100,
+        "lastCandleOpenTime": 1000,
+        "insufficientHistory": false
+      }
+    },
+    "settings": {
+      "enabledTimeframes": [
+        "5m",
+        "15m",
+        "1h"
+      ],
+      "minAlignedTimeframes": 2,
+      "anchorTimeframe": "4h"
+    },
+    "expected": {
+      "direction": "UP",
+      "timeframes": [
+        "15m",
+        "1h"
+      ],
+      "freshestCandlesSinceAlignment": 1
+    }
+  },
+  {
+    "name": "three_aligned_with_higher_floor",
+    "analyses": {
+      "15m": {
+        "timeframe": "15m",
+        "state": "FORMING_UP",
+        "emaValues": [
+          5,
+          4,
+          3,
+          2,
+          1
+        ],
+        "alignment": {
+          "direction": "UP",
+          "candlesSinceAlignment": 1,
+          "alignedSinceCloseTime": 1000,
+          "saturated": false
+        },
+        "crossedOnLastCandle": false,
+        "emaDistance": 0.01,
+        "inTouchBand": false,
+        "lastClose": 100,
+        "lastCandleOpenTime": 1000,
+        "insufficientHistory": false
+      },
+      "1h": {
+        "timeframe": "1h",
+        "state": "ESTABLISHED_UP",
+        "emaValues": [
+          5,
+          4,
+          3,
+          2,
+          1
+        ],
+        "alignment": {
+          "direction": "UP",
+          "candlesSinceAlignment": 1,
+          "alignedSinceCloseTime": 1000,
+          "saturated": false
+        },
+        "crossedOnLastCandle": false,
+        "emaDistance": 0.01,
+        "inTouchBand": false,
+        "lastClose": 100,
+        "lastCandleOpenTime": 1000,
+        "insufficientHistory": false
+      },
+      "4h": {
+        "timeframe": "4h",
+        "state": "ESTABLISHED_UP",
+        "emaValues": [
+          5,
+          4,
+          3,
+          2,
+          1
+        ],
+        "alignment": {
+          "direction": "UP",
+          "candlesSinceAlignment": 1,
+          "alignedSinceCloseTime": 1000,
+          "saturated": false
+        },
+        "crossedOnLastCandle": false,
+        "emaDistance": 0.01,
+        "inTouchBand": false,
+        "lastClose": 100,
+        "lastCandleOpenTime": 1000,
+        "insufficientHistory": false
+      }
+    },
+    "settings": {
+      "enabledTimeframes": [
+        "5m",
+        "15m",
+        "1h",
+        "4h",
+        "1d"
+      ],
+      "minAlignedTimeframes": 3,
+      "anchorTimeframe": "1h"
+    },
+    "expected": {
+      "direction": "UP",
+      "timeframes": [
+        "15m",
+        "1h",
+        "4h"
+      ],
+      "freshestCandlesSinceAlignment": 1
+    }
+  }
+]

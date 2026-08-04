@@ -1,0 +1,4 @@
+# Keep the build context to sources the image actually needs.
+.git
+*.md
+sqlc.yaml

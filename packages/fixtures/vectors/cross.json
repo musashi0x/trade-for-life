@@ -1,0 +1,33 @@
+[
+  {
+    "name": "bullish_cross",
+    "series": "down_then_up_100_12",
+    "fastPeriod": 8,
+    "slowPeriod": 21,
+    "expected": {
+      "index": 105,
+      "direction": "UP",
+      "candlesSinceCross": 6,
+      "crossCloseTime": 381599999
+    }
+  },
+  {
+    "name": "bearish_cross",
+    "series": "up_then_down_100_12",
+    "fastPeriod": 8,
+    "slowPeriod": 21,
+    "expected": {
+      "index": 105,
+      "direction": "DOWN",
+      "candlesSinceCross": 6,
+      "crossCloseTime": 381599999
+    }
+  },
+  {
+    "name": "never_crosses",
+    "series": "monotonic_up_150",
+    "fastPeriod": 8,
+    "slowPeriod": 21,
+    "expected": null
+  }
+]

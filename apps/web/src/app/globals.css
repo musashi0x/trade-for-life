@@ -1,0 +1,121 @@
+@import 'tailwindcss';
+
+/*
+ * Dark is the default theme, and every token below is semantic (`page`, `text-muted`,
+ * `border-subtle`) rather than literal. The light theme is nothing but a second set of
+ * values for these same names — components never branch on the theme, so a component that
+ * uses a raw hex or a `dark:` variant is a bug, not a shortcut.
+ */
+@theme {
+  --color-page: #07090d;
+  --color-surface: #0b0e13;
+  --color-panel: #0e1319;
+  --color-surface-raised: #141922;
+  --color-surface-hover: #1c222d;
+  --color-row-hover: #141b24;
+  --color-row-sel: #151d27;
+  --color-border-subtle: #232b38;
+  --color-border-strong: #2b3442;
+  --color-border-focus: #3d4657;
+  --color-hairline: #12171f;
+  --color-text-primary: #e6eaf2;
+  --color-text-strong: #cfd6e4;
+  --color-text-secondary: #a7b1c2;
+  --color-text-muted: #8b95a7;
+  --color-text-dim: #6b7688;
+  --color-text-faint: #4d5768;
+  --color-text-ghost: #5c6678;
+  --color-up: #16c784;
+  --color-down: #ea3943;
+  --color-accent: #4c8dff;
+  --color-accent-hover: #7aabff;
+  --color-warn: #f0b90b;
+  --color-warn-border: #5a4a15;
+  --color-warn-bg: #241f10;
+  --color-spark-mid: #333c4a;
+  --color-chart-grid: #151c25;
+  --color-overlay: rgba(4, 6, 9, 0.72);
+  --color-modal-shadow: rgba(0, 0, 0, 0.6);
+}
+
+/*
+ * `data-theme` is written by the bootstrap script in <head> before first paint (see
+ * THEME_BOOTSTRAP_SCRIPT), so switching themes never flashes the other one.
+ *
+ * The elevation order inverts rather than mirrors: in dark, the page is the darkest layer
+ * and panels lift out of it; on light, the page is the tinted layer and panels are plain
+ * white. Up/down and accent are darkened well past their dark-theme values — #16c784 on
+ * white is roughly 2:1 against text, which is unreadable for a price column.
+ */
+:root[data-theme='light'] {
+  --color-page: #f2f4f8;
+  --color-surface: #ffffff;
+  --color-panel: #ffffff;
+  --color-surface-raised: #ffffff;
+  --color-surface-hover: #e9edf4;
+  --color-row-hover: #eef1f7;
+  --color-row-sel: #e2ebfb;
+  --color-border-subtle: #dde2ea;
+  --color-border-strong: #c5ccd8;
+  --color-border-focus: #9aa4b4;
+  --color-hairline: #eaeef4;
+  --color-text-primary: #0f141c;
+  --color-text-strong: #232b37;
+  --color-text-secondary: #414b5b;
+  --color-text-muted: #566072;
+  --color-text-dim: #677183;
+  --color-text-faint: #808a9b;
+  --color-text-ghost: #737d8e;
+  --color-up: #0b8f5b;
+  --color-down: #c62330;
+  --color-accent: #1f5fd8;
+  --color-accent-hover: #1747a5;
+  --color-warn: #8a5d00;
+  --color-warn-border: #e3ca8b;
+  --color-warn-bg: #fbf3de;
+  --color-spark-mid: #b9c1cf;
+  --color-chart-grid: #e4e9f1;
+  --color-overlay: rgba(23, 30, 41, 0.42);
+  /* A dark-theme drop shadow reads as smudge on white — lift is carried by the border there. */
+  --color-modal-shadow: rgba(15, 23, 42, 0.16);
+}
+
+html {
+  color-scheme: dark;
+  height: 100%;
+  overflow: hidden;
+}
+
+/* Keeps form controls, scrollbars, and the browser's own canvas on the same theme. */
+:root[data-theme='light'] {
+  color-scheme: light;
+}
+
+body {
+  height: 100%;
+  overflow: hidden;
+  margin: 0;
+  background-color: var(--color-page);
+  color: var(--color-text-primary);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Clerk (and similar) often wrap the tree in a root div — keep the height chain intact. */
+body > div {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* Numeric table columns stay aligned as prices update in place. */
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Workstation monospace metrics (prices, ages, ladder). */
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}

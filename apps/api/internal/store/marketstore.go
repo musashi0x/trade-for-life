@@ -1,0 +1,80 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/musashi0x/trade-for-life/apps/api/internal/binance"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/store/dbgen"
+)
+
+// MarketStore serves the read side of the shared universe.
+//
+// It is separate from IngestStore because the two have opposite shapes: ingestion writes
+// the universe from one single-instance worker, while this is read by every API replica and
+// must never write.
+type MarketStore struct {
+	queries *dbgen.Queries
+}
+
+// NewMarketStore builds the read adapter.
+func NewMarketStore(db *DB) *MarketStore {
+	return &MarketStore{queries: dbgen.New(db.Pool)}
+}
+
+// Universe returns the eligible symbols above the volume floor, highest volume first,
+// alongside the newest row timestamp so a caller can tell how fresh the snapshot is.
+func (s *MarketStore) Universe(
+	ctx context.Context, minQuoteVolume float64, limit int,
+) ([]binance.SymbolInfo, time.Time, error) {
+	if limit <= 0 {
+		limit = 100_000
+	}
+
+	rows, err := s.queries.ListEligibleSymbols(ctx, dbgen.ListEligibleSymbolsParams{
+		QuoteVolume24h: minQuoteVolume,
+		Limit:          int32(limit),
+	})
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("list eligible symbols: %w", err)
+	}
+
+	universe := make([]binance.SymbolInfo, len(rows))
+	var updatedAt time.Time
+	for i, row := range rows {
+		universe[i] = binance.SymbolInfo{
+			Symbol:                row.Symbol,
+			BaseAsset:             row.BaseAsset,
+			QuoteAsset:            row.QuoteAsset,
+			QuoteVolume24h:        row.QuoteVolume24h,
+			LastPrice:             row.LastPrice,
+			PriceChangePercent24h: row.PriceChangePercent24h,
+		}
+		// The rows are refreshed as one transaction, so the newest timestamp describes the
+		// whole snapshot rather than one pair.
+		if row.UpdatedAt.Valid && row.UpdatedAt.Time.After(updatedAt) {
+			updatedAt = row.UpdatedAt.Time
+		}
+	}
+
+	return universe, updatedAt, nil
+}
+
+// IsEligible reports whether a symbol is currently in the tradable universe.
+//
+// The kline endpoint checks this before it will spend upstream weight, so an arbitrary
+// symbol from a request cannot be turned into a Binance request.
+func (s *MarketStore) IsEligible(ctx context.Context, symbol string) (bool, error) {
+	row, err := s.queries.GetSymbol(ctx, symbol)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("get symbol: %w", err)
+	}
+	return row.Eligible, nil
+}

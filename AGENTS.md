@@ -1,0 +1,288 @@
+# Trade-for-Life — Agent Instructions
+
+This file is the canonical project guide for AI coding agents (Grok, Claude Code, Codex, Cursor, and others). Prefer it over training-data guesses when project conventions conflict.
+
+## What this product is
+
+**Trade-for-Life** screens the **Binance USDT spot** market for multi-EMA ribbon trends across multiple timeframes, with watchlists, settings, and alerts.
+
+Architecture direction (in progress under OpenSpec change `backend-platform-foundation`):
+
+- **Go API** (`apps/api`) owns market-data ingestion, server-side scanning, alert evaluation, and authenticated account data.
+- **Next.js web** (`apps/web`) is the client: Clerk for identity, API/SSE for server state; anonymous mode may still use local preview paths.
+- **Shared contracts** (`packages/contracts`) hold domain + API TypeScript types.
+- **Shared fixtures** (`packages/fixtures`) hold golden JSON vectors; **Go and TypeScript indicator implementations must stay numerically identical**.
+
+### Explicit non-goals
+
+Do **not** implement unless the user explicitly asks and the design is updated:
+
+- Trade execution or any exchange write path
+- Exchanges other than Binance spot
+- Mobile push / email / third-party webhook alert channels (SSE + in-app + browser notifications only)
+- Multi-tenant organizations or shared accounts
+- Dropping client-side indicator code (it stays for optimistic UI; server is authoritative)
+
+---
+
+## Repository map
+
+```
+trade-for-life/
+├── apps/
+│   ├── web/                 # Next.js 16 + React 19 + TypeScript + Clerk + Tailwind
+│   └── api/                 # Go module (Echo, pgx, sqlc, goose, Redis, Clerk SDK)
+├── packages/
+│   ├── contracts/           # Shared TS types (domain + API)
+│   └── fixtures/            # Golden vectors (Go + Vitest parity)
+├── openspec/                # Spec-driven change proposals (local; may be gitignored)
+├── docker-compose.yml       # Local Postgres :55432, Redis :56379
+├── pnpm-workspace.yaml
+├── turbo.json
+├── skills-lock.json         # Agent skills provenance
+└── AGENTS.md                # This file
+```
+
+### Go binaries (`apps/api`)
+
+| Command        | Role |
+| -------------- | ---- |
+| `cmd/api`      | HTTP API — stateless, horizontally scalable |
+| `cmd/worker`   | Ingestion + scan + alerts — **single instance by design** |
+| `cmd/migrate`  | Goose migrations — **never** run at API process startup |
+
+Worker is single-instance because it holds Binance WebSocket connections and the shared request-weight budget (limits are per-IP).
+
+---
+
+## Commands
+
+Root (JS/TS monorepo):
+
+```bash
+pnpm install
+pnpm dev          # turbo run dev
+pnpm build
+pnpm test
+pnpm typecheck
+pnpm lint
+pnpm format
+```
+
+Web package:
+
+```bash
+pnpm --filter @trade-for-life/web dev
+pnpm --filter @trade-for-life/web test
+pnpm --filter @trade-for-life/web fixtures:generate
+```
+
+API (from `apps/api`):
+
+```bash
+docker compose up -d   # from repo root
+export DATABASE_URL='postgres://tfl:tfl@localhost:55432/tfl?sslmode=disable'
+export REDIS_URL='redis://localhost:56379'
+go run ./cmd/migrate
+go run ./cmd/api
+# optional: go run ./cmd/worker
+
+go test ./...
+sqlc generate          # after editing internal/store/queries/*.sql
+```
+
+Probes: `GET /livez`, `GET /readyz` (not under `/v1`). Resource API lives under **`/v1`**.
+
+---
+
+## Skill routing (load these for better results)
+
+Project skills live under `.agents/skills/` (often gitignored). Restore with `npx skills` using `skills-lock.json` when missing.
+
+### Always: Go work
+
+Before any Go coding, review, debugging, troubleshooting, or setup task, load the `samber/cc-skills-golang@golang-how-to` skill first — it routes to whichever other Go skills the task needs.
+
+## Required Go skills
+
+These MUST be applied on Go-related work even if the user does not name them:
+
+- `samber/cc-skills-golang@golang-error-handling`
+- `samber/cc-skills-golang@golang-safety`
+- `samber/cc-skills-golang@golang-security`
+- `samber/cc-skills-golang@golang-testing`
+- `samber/cc-skills-golang@golang-context`
+- `samber/cc-skills-golang@golang-database` — when touching Postgres/sqlc/pgx/migrations
+- `samber/cc-skills-golang@golang-concurrency` — when touching worker, streams, scan loops, or shared budget
+- `samber/cc-skills-golang@golang-observability` — when touching logging or cycle summaries
+
+Also useful for this repo: `golang-code-style`, `golang-structs-interfaces`, `golang-design-patterns`, `golang-gopls`, `golang-troubleshooting`, `golang-performance`, `golang-lint`.
+
+### Next.js / React / TypeScript
+
+| Work | Load skill |
+| ---- | ---------- |
+| App Router, RSC, data fetching | `nextjs-app-router-patterns` |
+| Performance, bundle, waterfalls | `vercel-react-best-practices` |
+| Verify behavior in a running app | `next-dev-loop` (requires `next dev`) |
+| Complex types, generics, utilities | `typescript-advanced-types` |
+
+### Clerk / auth
+
+| Work | Load skill |
+| ---- | ---------- |
+| Any Clerk task (router) | `clerk` |
+| Next.js Clerk patterns | `clerk-nextjs-patterns` |
+| Setup / env / keys | `clerk-setup`, `clerk-cli` |
+| Webhooks / user sync | `clerk-webhooks` |
+| Backend API / users list | `clerk-backend-api` |
+| Custom UI / appearance | `clerk-custom-ui` |
+| Auth E2E tests | `clerk-testing` |
+
+### Spec-driven changes (OpenSpec)
+
+| Work | Load skill |
+| ---- | ---------- |
+| Explore before changing | `openspec-explore` |
+| Propose a change | `openspec-propose` |
+| Implement tasks | `openspec-apply-change` |
+| Archive completed change | `openspec-archive-change` |
+
+---
+
+## Stack conventions
+
+### Authentication (Clerk)
+
+- **Web:** `@clerk/nextjs` — `ClerkProvider`, `clerkMiddleware`. Middleware keeps the session fresh; **do not** use Next middleware as the sole authorization for account data.
+- **API:** `clerk-sdk-go/v2` bearer verification. Owner key is **`claims.Subject` (Clerk user ID)** only.
+- **Never** accept an account/user id from body, query, or custom header as the owner key.
+- Check **`CLERK_AUTHORIZED_PARTIES`** (`azp` allowlist) in production.
+- Auth rejections use a **uniform `401` message**; details go to logs with the request id — do not leak whether the token was expired vs wrong party.
+- Without `CLERK_SECRET_KEY`, account routes must **not** be mounted (misconfig must not look like a client bug).
+
+### HTTP API (`apps/api`)
+
+- Framework: **Echo** (`net/http`-compatible so Clerk middleware wraps cleanly). Do not switch to Fiber/fasthttp without an explicit design change.
+- Error envelope: `{ "error": { "code", "message", "details?" } }` via `internal/httpx`.
+- Public market-data endpoints stay public; per-user endpoints require Clerk.
+- CORS: exact `WEB_ORIGINS` only — no `*`.
+- Rate limits: public per-address token bucket (process-local); account per-user; upstream Binance budget is the hard shared ceiling (Redis when available).
+- `/v1/klines` must only fetch symbols in the stored universe (no arbitrary upstream spend).
+
+### Data stores
+
+| Store | Owns |
+| ----- | ---- |
+| **Postgres** | watchlists, settings, alert history, universe snapshot (`symbols`) |
+| **Redis** | kline cache, weight budget, alert dedupe TTLs, SSE fan-out |
+
+- SQL: **sqlc** generates `internal/store/dbgen` — **never hand-edit generated code**. Edit `internal/store/queries/*.sql` then `sqlc generate`.
+- Migrations: **goose** under `migrations/`; apply only via `cmd/migrate`.
+
+### Logging (`apps/api`)
+
+- Single-line **JSON** to stdout via `log/slog` (`time`, `level`, `msg`, `service`).
+- **Redact** Authorization, session tokens, and connection strings before logging.
+- Correlation: `request_id` on requests; scan cycles use cycle identifiers.
+- Prefer one **cycle summary** line (numeric fields as JSON numbers) over per-symbol info spam.
+- `error` = needs a human; `warn` = handled degradation.
+
+### Web (`apps/web`)
+
+- Next.js **App Router**, TypeScript strict, Vitest for unit tests.
+- Domain/API types: prefer **`@trade-for-life/contracts`** over duplicating shapes.
+- Client modules that call the API should stay free of React/Clerk where possible (inject `getToken`).
+- Anonymous mode may use localStorage; signed-in state is server-owned (migration path on first sign-in).
+
+### Indicator / scan parity (critical)
+
+1. **Fixtures are the cross-language spec.** Generate once, then freeze (`packages/fixtures/README.md`).
+2. Intentional algorithm change order:
+   1. Regenerate and **review** fixture diffs.
+   2. Update **both** Go and TypeScript implementations.
+3. Never regenerate fixtures only to silence a failing test.
+4. Hand-written tests (`ema`/`trend`/`mtf`/`scanEngine`) remain the correctness proof; goldens are the **parity** mechanism.
+5. Generator lives in the web package: `pnpm --filter @trade-for-life/web fixtures:generate`.
+
+---
+
+## Coding standards
+
+### General
+
+- Match existing style, naming, and package layout in the files you touch.
+- Prefer small, focused diffs; no drive-by refactors or unsolicited docs.
+- Do not commit secrets, `.env*`, or credentials.
+- Prefer project types and envelopes already defined in contracts / `httpx` over inventing parallel shapes.
+
+### Go
+
+- Package layout: `cmd/*` mains, domain logic under `internal/*`.
+- Propagate `context.Context`; honor cancellation on I/O and long loops.
+- Wrap errors with `%w`; use stable API error codes for handlers.
+- Table-driven tests; keep golden tests reading shared fixtures.
+- After SQL changes: `sqlc generate` and ensure migrations stay reversible where the project already supports down migrations.
+
+### TypeScript / React
+
+- Prefer function components and hooks.
+- Keep server-authoritative data flowing through the API client; do not reintroduce per-browser Binance weight budget as the primary path.
+- When changing shared domain types, update `packages/contracts` and both consumers.
+
+### Commits / PRs
+
+- Prefer clear, complete-sentence commit messages that explain *why*.
+- Mention fixture diffs explicitly in PR text when algorithm behavior changes.
+- Do not force-push shared branches or amend published history unless asked.
+
+---
+
+## Working with OpenSpec
+
+Spec-driven changes live under `openspec/` (may be local-only depending on ignore rules).
+
+1. **Explore** requirements before large work (`openspec-explore`).
+2. **Propose** with proposal + design + specs + tasks (`openspec-propose`).
+3. **Implement** by working tasks in order (`openspec-apply-change`); keep tasks.md status honest.
+4. **Archive** only when implementation and verification are done (`openspec-archive-change`).
+
+Authoritative product specs for shipped behavior: `openspec/specs/`. Active work: `openspec/changes/<name>/`.
+
+---
+
+## Safety and review checklist
+
+Before finishing a non-trivial change:
+
+- [ ] `pnpm test` / `pnpm typecheck` (or targeted package filters) when JS/TS touched
+- [ ] `go test ./...` in `apps/api` when Go touched
+- [ ] No secrets in logs or committed files
+- [ ] Auth: owner is still only Clerk subject; no client-supplied user id trust
+- [ ] Indicator math: both languages + fixtures still agree if formulas/thresholds changed
+- [ ] Worker remains single-instance semantics if ingestion/budget code changed
+- [ ] Migrations not embedded into API process startup
+
+---
+
+## Quick “where does X live?”
+
+| Concern | Location |
+| ------- | -------- |
+| HTTP errors / correlation | `apps/api/internal/httpx` |
+| Auth middleware | `apps/api/internal/auth` |
+| Account API | `apps/api/internal/accountapi` |
+| Binance client / streams / budget | `apps/api/internal/binance` |
+| Indicators (Go) | `apps/api/internal/indicators` |
+| Scan results | `apps/api/internal/scanner` |
+| SQL + sqlc | `apps/api/internal/store` |
+| Logging / redaction | `apps/api/internal/logging` |
+| Web scanner UI | `apps/web/src/components`, `hooks/useScanner.ts` |
+| Web indicators (TS) | `apps/web/src/lib/indicators` |
+| Account HTTP client | `apps/web/src/lib/api/accountClient.ts` |
+| Market data client | `apps/web/src/lib/api/marketData.ts` |
+| Clerk middleware / pages | `apps/web/src/middleware.ts`, `app/sign-in`, `app/sign-up` |
+| Shared types | `packages/contracts` |
+| Golden vectors | `packages/fixtures/vectors` |
+
+When unsure, read `apps/api/README.md` and the active OpenSpec design before inventing new patterns.

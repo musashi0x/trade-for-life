@@ -1,0 +1,528 @@
+[
+  {
+    "name": "forming_up",
+    "series": "ribbon_flip_up",
+    "timeframe": "1h",
+    "config": {
+      "emaPeriods": [
+        7,
+        25,
+        50,
+        100,
+        200
+      ],
+      "formationWindow": 5,
+      "touchThreshold": 0.0015
+    },
+    "expected": {
+      "timeframe": "1h",
+      "state": "FORMING_UP",
+      "emaValues": [
+        2480.0400023881975,
+        2173.590963005175,
+        1955.6917629175264,
+        1807.5214751371125,
+        1778.4128857942653
+      ],
+      "alignment": {
+        "direction": "UP",
+        "candlesSinceAlignment": 3,
+        "alignedSinceCloseTime": 1025999999,
+        "saturated": false
+      },
+      "cross": {
+        "index": 261,
+        "direction": "UP",
+        "candlesSinceCross": 26,
+        "crossCloseTime": 943199999
+      },
+      "crossedOnLastCandle": false,
+      "emaDistance": 0.1409874463957701,
+      "inTouchBand": false,
+      "lastClose": 2600,
+      "lastCandleOpenTime": 1033200000,
+      "insufficientHistory": false
+    }
+  },
+  {
+    "name": "forming_down",
+    "series": "ribbon_flip_down",
+    "timeframe": "4h",
+    "config": {
+      "emaPeriods": [
+        7,
+        25,
+        50,
+        100,
+        200
+      ],
+      "formationWindow": 5,
+      "touchThreshold": 0.0015
+    },
+    "expected": {
+      "timeframe": "4h",
+      "state": "FORMING_DOWN",
+      "emaValues": [
+        519.9599976118019,
+        826.409036994825,
+        1044.3082370824736,
+        1192.4785248628875,
+        1221.5871142057347
+      ],
+      "alignment": {
+        "direction": "DOWN",
+        "candlesSinceAlignment": 3,
+        "alignedSinceCloseTime": 1025999999,
+        "saturated": false
+      },
+      "cross": {
+        "index": 261,
+        "direction": "DOWN",
+        "candlesSinceCross": 26,
+        "crossCloseTime": 943199999
+      },
+      "crossedOnLastCandle": false,
+      "emaDistance": 0.3708200487465653,
+      "inTouchBand": false,
+      "lastClose": 400,
+      "lastCandleOpenTime": 1033200000,
+      "insufficientHistory": false
+    }
+  },
+  {
+    "name": "aged_past_window",
+    "series": "ribbon_flip_up_260_32",
+    "timeframe": "1h",
+    "config": {
+      "emaPeriods": [
+        7,
+        25,
+        50,
+        100,
+        200
+      ],
+      "formationWindow": 5,
+      "touchThreshold": 0.0015
+    },
+    "expected": {
+      "timeframe": "1h",
+      "state": "ESTABLISHED_UP",
+      "emaValues": [
+        2640.0126570056404,
+        2318.908378868923,
+        2066.0515468141625,
+        1876.2175619581021,
+        1814.56873361549
+      ],
+      "alignment": {
+        "direction": "UP",
+        "candlesSinceAlignment": 7,
+        "alignedSinceCloseTime": 1025999999,
+        "saturated": false
+      },
+      "cross": {
+        "index": 261,
+        "direction": "UP",
+        "candlesSinceCross": 30,
+        "crossCloseTime": 943199999
+      },
+      "crossedOnLastCandle": false,
+      "emaDistance": 0.1384721712434969,
+      "inTouchBand": false,
+      "lastClose": 2760,
+      "lastCandleOpenTime": 1047600000,
+      "insufficientHistory": false
+    }
+  },
+  {
+    "name": "established_up_from_flip",
+    "series": "ribbon_flip_up_260_60",
+    "timeframe": "1h",
+    "config": {
+      "emaPeriods": [
+        7,
+        25,
+        50,
+        100,
+        200
+      ],
+      "formationWindow": 5,
+      "touchThreshold": 0.0015
+    },
+    "expected": {
+      "timeframe": "1h",
+      "state": "ESTABLISHED_UP",
+      "emaValues": [
+        3760.000004018337,
+        3404.137177564595,
+        2993.318899937153,
+        2526.1577182528604,
+        2193.4723596744557
+      ],
+      "alignment": {
+        "direction": "UP",
+        "candlesSinceAlignment": 35,
+        "alignedSinceCloseTime": 1025999999,
+        "saturated": false
+      },
+      "cross": {
+        "index": 261,
+        "direction": "UP",
+        "candlesSinceCross": 58,
+        "crossCloseTime": 943199999
+      },
+      "crossedOnLastCandle": false,
+      "emaDistance": 0.10453833317855175,
+      "inTouchBand": false,
+      "lastClose": 3880,
+      "lastCandleOpenTime": 1148400000,
+      "insufficientHistory": false
+    }
+  },
+  {
+    "name": "tangled_stays_neutral",
+    "series": "tangled_after_cross",
+    "timeframe": "1h",
+    "config": {
+      "emaPeriods": [
+        7,
+        25,
+        50,
+        100,
+        200
+      ],
+      "formationWindow": 5,
+      "touchThreshold": 0.0015
+    },
+    "expected": {
+      "timeframe": "1h",
+      "state": "NEUTRAL",
+      "emaValues": [
+        1473.2672692202032,
+        1465.565086069172,
+        1478.4678846034421,
+        1520.5547300532385,
+        1616.0052175136225
+      ],
+      "alignment": {
+        "direction": null,
+        "candlesSinceAlignment": 0,
+        "alignedSinceCloseTime": null,
+        "saturated": false
+      },
+      "cross": {
+        "index": 289,
+        "direction": "UP",
+        "candlesSinceCross": 4,
+        "crossCloseTime": 1043999999
+      },
+      "crossedOnLastCandle": false,
+      "emaDistance": 0.005255435752559761,
+      "inTouchBand": false,
+      "lastClose": 1482,
+      "lastCandleOpenTime": 1054800000,
+      "insufficientHistory": false
+    }
+  },
+  {
+    "name": "established_up",
+    "series": "monotonic_up_300",
+    "timeframe": "1d",
+    "config": {
+      "emaPeriods": [
+        7,
+        25,
+        50,
+        100,
+        200
+      ],
+      "formationWindow": 5,
+      "touchThreshold": 0.0015
+    },
+    "expected": {
+      "timeframe": "1d",
+      "state": "ESTABLISHED_UP",
+      "emaValues": [
+        396,
+        387,
+        374.5,
+        349.5,
+        299.5
+      ],
+      "alignment": {
+        "direction": "UP",
+        "candlesSinceAlignment": 100,
+        "alignedSinceCloseTime": 719999999,
+        "saturated": true
+      },
+      "crossedOnLastCandle": false,
+      "emaDistance": 0.023255813953488372,
+      "inTouchBand": false,
+      "lastClose": 399,
+      "lastCandleOpenTime": 1076400000,
+      "insufficientHistory": false
+    }
+  },
+  {
+    "name": "established_down",
+    "series": "monotonic_down_300",
+    "timeframe": "1d",
+    "config": {
+      "emaPeriods": [
+        7,
+        25,
+        50,
+        100,
+        200
+      ],
+      "formationWindow": 5,
+      "touchThreshold": 0.0015
+    },
+    "expected": {
+      "timeframe": "1d",
+      "state": "ESTABLISHED_DOWN",
+      "emaValues": [
+        1704,
+        1713,
+        1725.5,
+        1750.5,
+        1800.5
+      ],
+      "alignment": {
+        "direction": "DOWN",
+        "candlesSinceAlignment": 100,
+        "alignedSinceCloseTime": 719999999,
+        "saturated": true
+      },
+      "crossedOnLastCandle": false,
+      "emaDistance": 0.005253940455341506,
+      "inTouchBand": false,
+      "lastClose": 1701,
+      "lastCandleOpenTime": 1076400000,
+      "insufficientHistory": false
+    }
+  },
+  {
+    "name": "flat_neutral",
+    "series": "flat_300",
+    "timeframe": "1h",
+    "config": {
+      "emaPeriods": [
+        7,
+        25,
+        50,
+        100,
+        200
+      ],
+      "formationWindow": 5,
+      "touchThreshold": 0.0015
+    },
+    "expected": {
+      "timeframe": "1h",
+      "state": "NEUTRAL",
+      "emaValues": [
+        100,
+        100,
+        100,
+        100,
+        100
+      ],
+      "alignment": {
+        "direction": null,
+        "candlesSinceAlignment": 0,
+        "alignedSinceCloseTime": null,
+        "saturated": false
+      },
+      "crossedOnLastCandle": false,
+      "emaDistance": 0,
+      "inTouchBand": true,
+      "lastClose": 100,
+      "lastCandleOpenTime": 1076400000,
+      "insufficientHistory": false
+    }
+  },
+  {
+    "name": "insufficient_history",
+    "series": "monotonic_up_249",
+    "timeframe": "5m",
+    "config": {
+      "emaPeriods": [
+        7,
+        25,
+        50,
+        100,
+        200
+      ],
+      "formationWindow": 5,
+      "touchThreshold": 0.0015
+    },
+    "expected": {
+      "timeframe": "5m",
+      "state": "NEUTRAL",
+      "emaValues": [],
+      "alignment": {
+        "direction": null,
+        "candlesSinceAlignment": 0,
+        "alignedSinceCloseTime": null,
+        "saturated": false
+      },
+      "crossedOnLastCandle": false,
+      "emaDistance": "Infinity",
+      "inTouchBand": false,
+      "lastClose": 348,
+      "lastCandleOpenTime": 892800000,
+      "insufficientHistory": true
+    }
+  },
+  {
+    "name": "saturated_alignment",
+    "series": "monotonic_up_260",
+    "timeframe": "5m",
+    "config": {
+      "emaPeriods": [
+        7,
+        25,
+        50,
+        100,
+        200
+      ],
+      "formationWindow": 5,
+      "touchThreshold": 0.0015,
+      "alignmentLookback": 50
+    },
+    "expected": {
+      "timeframe": "5m",
+      "state": "ESTABLISHED_UP",
+      "emaValues": [
+        356,
+        347,
+        334.5,
+        309.5,
+        259.5
+      ],
+      "alignment": {
+        "direction": "UP",
+        "candlesSinceAlignment": 50,
+        "alignedSinceCloseTime": 755999999,
+        "saturated": true
+      },
+      "crossedOnLastCandle": false,
+      "emaDistance": 0.025936599423631124,
+      "inTouchBand": false,
+      "lastClose": 359,
+      "lastCandleOpenTime": 932400000,
+      "insufficientHistory": false
+    }
+  },
+  {
+    "name": "short_series",
+    "series": "monotonic_up_120",
+    "timeframe": "15m",
+    "config": {
+      "emaPeriods": [
+        7,
+        25,
+        50,
+        100,
+        200
+      ],
+      "formationWindow": 5,
+      "touchThreshold": 0.0015
+    },
+    "expected": {
+      "timeframe": "15m",
+      "state": "NEUTRAL",
+      "emaValues": [],
+      "alignment": {
+        "direction": null,
+        "candlesSinceAlignment": 0,
+        "alignedSinceCloseTime": null,
+        "saturated": false
+      },
+      "crossedOnLastCandle": false,
+      "emaDistance": "Infinity",
+      "inTouchBand": false,
+      "lastClose": 219,
+      "lastCandleOpenTime": 428400000,
+      "insufficientHistory": true
+    }
+  },
+  {
+    "name": "price_contradicts_alignment",
+    "series": "ribbon_flip_up_then_drop",
+    "timeframe": "1h",
+    "config": {
+      "emaPeriods": [
+        7,
+        25,
+        50,
+        100,
+        200
+      ],
+      "formationWindow": 5,
+      "touchThreshold": 0.0015
+    },
+    "expected": {
+      "timeframe": "1h",
+      "state": "NEUTRAL",
+      "emaValues": [
+        2380.030001791148,
+        2166.391658158623,
+        1960.56659574429,
+        1812.917089490833,
+        1781.4137526022826
+      ],
+      "alignment": {
+        "direction": "UP",
+        "candlesSinceAlignment": 4,
+        "alignedSinceCloseTime": 1025999999,
+        "saturated": false
+      },
+      "cross": {
+        "index": 261,
+        "direction": "UP",
+        "candlesSinceCross": 27,
+        "crossCloseTime": 943199999
+      },
+      "crossedOnLastCandle": false,
+      "emaDistance": 0.09861482933058931,
+      "inTouchBand": false,
+      "lastClose": 2080,
+      "lastCandleOpenTime": 1036800000,
+      "insufficientHistory": false
+    }
+  },
+  {
+    "name": "settling_margin_insufficient",
+    "series": "monotonic_up_260",
+    "timeframe": "5m",
+    "config": {
+      "emaPeriods": [
+        7,
+        25,
+        50,
+        100,
+        220
+      ],
+      "formationWindow": 5,
+      "touchThreshold": 0.0015
+    },
+    "expected": {
+      "timeframe": "5m",
+      "state": "NEUTRAL",
+      "emaValues": [],
+      "alignment": {
+        "direction": null,
+        "candlesSinceAlignment": 0,
+        "alignedSinceCloseTime": null,
+        "saturated": false
+      },
+      "crossedOnLastCandle": false,
+      "emaDistance": "Infinity",
+      "inTouchBand": false,
+      "lastClose": 359,
+      "lastCandleOpenTime": 932400000,
+      "insufficientHistory": true
+    }
+  }
+]

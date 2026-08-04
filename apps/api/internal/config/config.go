@@ -1,0 +1,378 @@
+// Package config loads and validates process configuration from the environment.
+//
+// Every required variable is checked at startup and all missing ones are reported
+// together, so a misconfigured deployment fails immediately with one complete message
+// rather than one variable at a time across successive restarts.
+package config
+
+import (
+	"fmt"
+	"log/slog"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
+)
+
+// Environment names the deployment context. It gates behaviour that should differ between
+// a developer's machine and a running deployment, never behaviour that affects results.
+type Environment string
+
+const (
+	Development Environment = "development"
+	Production  Environment = "production"
+)
+
+// Public rate-limit defaults, sized from what one scanning tab needs rather than from an
+// abstract sense of "reasonable" — see internal/httpx for the derivation.
+const (
+	DefaultPublicRateLimitPerMinute = httpx.DefaultPublicRateLimitPerMinute
+	DefaultPublicRateLimitBurst     = httpx.DefaultPublicRateLimitBurst
+)
+
+// Account rate-limit defaults. These endpoints are watchlist and settings edits — user
+// actions, not a scan sweep — so the ceiling is far below the public one and still orders of
+// magnitude above what a person generates.
+const (
+	DefaultAccountRateLimitPerMinute = 120
+	DefaultAccountRateLimitBurst     = 40
+)
+
+// DefaultAlertRetentionDays is how long a raised alert stays in history.
+//
+// Thirty days is set by what the feed is for rather than by what storage costs. The feed
+// answers "what did I miss", and an alert is a statement about a market that has since
+// moved — a confirmation from two months ago cannot be acted on, and nobody scrolls back for
+// it. Thirty days still covers a month away from the app and about thirty closes of the
+// slowest timeframe the scanner runs, so the alerts on the longest cycle are not the ones
+// that expire first.
+//
+// It is a window rather than a per-account cap because a cap truncates a busy month for one
+// account while leaving a quiet year for another, and "why did mine disappear sooner" is a
+// worse thing to have to explain than one rule for everybody.
+const DefaultAlertRetentionDays = 30
+
+// Config is the fully validated configuration for either binary.
+type Config struct {
+	// Service names the running binary in every log line.
+	Service     string
+	Env         Environment
+	Port        int
+	LogLevel    slog.Level
+	DatabaseURL string
+	RedisURL    string
+
+	// PublicRateLimitPerMinute and PublicRateLimitBurst bound what one address may ask of
+	// the public endpoints. They exist because those endpoints spend the shared Binance
+	// weight budget on the caller's behalf.
+	PublicRateLimitPerMinute int
+	PublicRateLimitBurst     int
+
+	// WebOrigins are the exact origins allowed to make browser requests. Empty means no
+	// cross-origin access at all, which is the right default for a deployment that has not
+	// been told which origins to trust.
+	WebOrigins []string
+
+	// ClerkSecretKey authenticates the API to Clerk when fetching the JWKS used to verify
+	// session tokens. Required in production; empty in development leaves the authenticated
+	// endpoints unmounted rather than mounted and unverifiable.
+	ClerkSecretKey string
+
+	// ClerkAuthorizedParties is the `azp` allowlist. A token minted for another Clerk
+	// application is a valid token and would otherwise be accepted here.
+	ClerkAuthorizedParties []string
+
+	// RequireAuth extends the session requirement from the account endpoints to every
+	// resource endpoint, including market data and the shared screener.
+	//
+	// It defaults to true in production and false in development, which is the shape the
+	// product wants: a developer runs `go run ./cmd/api` against local Postgres without
+	// holding Clerk credentials, and a deployment serves nothing to a caller it cannot
+	// identify. REQUIRE_AUTH overrides it upwards — never downwards in production, where an
+	// explicit false is refused rather than obeyed.
+	RequireAuth bool
+
+	// AccountRateLimitPerMinute and AccountRateLimitBurst bound what one verified account
+	// may ask of the authenticated endpoints.
+	AccountRateLimitPerMinute int
+	AccountRateLimitBurst     int
+
+	// AlertRetention is how long a raised alert stays in history before the sweep deletes
+	// it. Configurable so a deployment can widen the window without a release, but it has a
+	// working default: an unset retention would mean unbounded growth, which is not a
+	// sensible thing to fall back to.
+	AlertRetention time.Duration
+}
+
+// AuthEnabled reports whether the authenticated endpoints can be served.
+func (c *Config) AuthEnabled() bool { return c.ClerkSecretKey != "" }
+
+// IsProduction reports whether the process is running in a deployed environment.
+func (c *Config) IsProduction() bool { return c.Env == Production }
+
+// String renders the config for logging with the connection strings redacted.
+//
+// The credentials in DatabaseURL and RedisURL must never reach a log line, and the most
+// likely way for that to happen is someone logging the whole struct. Implementing
+// fmt.Stringer means that mistake produces a redacted line rather than a leak.
+func (c *Config) String() string {
+	return fmt.Sprintf(
+		"config{service:%s env:%s port:%d log_level:%s database_url:%s redis_url:%s}",
+		c.Service, c.Env, c.Port, c.LogLevel, redactURL(c.DatabaseURL), redactURL(c.RedisURL),
+	)
+}
+
+// LogValue implements slog.LogValuer so that logging a Config as an attribute is redacted
+// the same way as formatting it. slog does not route attribute values through Stringer.
+func (c *Config) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("service", c.Service),
+		slog.String("env", string(c.Env)),
+		slog.Int("port", c.Port),
+		slog.String("log_level", c.LogLevel.String()),
+		slog.String("database_url", redactURL(c.DatabaseURL)),
+		slog.String("redis_url", redactURL(c.RedisURL)),
+		slog.Int("public_rate_limit_per_minute", c.PublicRateLimitPerMinute),
+		slog.Int("public_rate_limit_burst", c.PublicRateLimitBurst),
+		slog.Any("web_origins", c.WebOrigins),
+		slog.Bool("auth_enabled", c.AuthEnabled()),
+		slog.Bool("require_auth", c.RequireAuth),
+		slog.Int("clerk_authorized_parties", len(c.ClerkAuthorizedParties)),
+		slog.Int("account_rate_limit_per_minute", c.AccountRateLimitPerMinute),
+		slog.Int64("alert_retention_hours", int64(c.AlertRetention/time.Hour)),
+	)
+}
+
+// redactURL delegates to the logging package so there is one definition of what a redacted
+// connection string looks like.
+func redactURL(raw string) string { return logging.RedactURL(raw) }
+
+// Load reads configuration for the named service, returning every validation problem at
+// once rather than stopping at the first.
+func Load(service string) (*Config, error) {
+	var problems []string
+
+	cfg := &Config{Service: service}
+
+	switch env := Environment(getenvDefault("APP_ENV", string(Development))); env {
+	case Development, Production:
+		cfg.Env = env
+	default:
+		problems = append(problems, fmt.Sprintf("APP_ENV must be %q or %q, got %q", Development, Production, env))
+	}
+
+	// Railway injects PORT. Defaulting keeps `go run ./cmd/api` working with no setup.
+	portRaw := getenvDefault("PORT", "8080")
+	port, err := strconv.Atoi(portRaw)
+	switch {
+	case err != nil:
+		problems = append(problems, fmt.Sprintf("PORT must be an integer, got %q", portRaw))
+	case port < 1 || port > 65535:
+		problems = append(problems, fmt.Sprintf("PORT must be between 1 and 65535, got %d", port))
+	default:
+		cfg.Port = port
+	}
+
+	levelRaw := getenvDefault("LOG_LEVEL", "info")
+	level, err := parseLevel(levelRaw)
+	if err != nil {
+		problems = append(problems, err.Error())
+	} else {
+		cfg.LogLevel = level
+	}
+
+	cfg.DatabaseURL = os.Getenv("DATABASE_URL")
+	if cfg.DatabaseURL == "" {
+		problems = append(problems, "DATABASE_URL is required")
+	}
+
+	cfg.RedisURL = os.Getenv("REDIS_URL")
+	if cfg.RedisURL == "" {
+		problems = append(problems, "REDIS_URL is required")
+	}
+
+	cfg.PublicRateLimitPerMinute, err = positiveInt(
+		"PUBLIC_RATE_LIMIT_PER_MINUTE", DefaultPublicRateLimitPerMinute)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+
+	cfg.PublicRateLimitBurst, err = positiveInt(
+		"PUBLIC_RATE_LIMIT_BURST", DefaultPublicRateLimitBurst)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+
+	cfg.WebOrigins, err = originList("WEB_ORIGINS")
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+
+	cfg.AccountRateLimitPerMinute, err = positiveInt(
+		"ACCOUNT_RATE_LIMIT_PER_MINUTE", DefaultAccountRateLimitPerMinute)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+
+	cfg.AccountRateLimitBurst, err = positiveInt(
+		"ACCOUNT_RATE_LIMIT_BURST", DefaultAccountRateLimitBurst)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+
+	retentionDays, err := positiveInt("ALERT_RETENTION_DAYS", DefaultAlertRetentionDays)
+	if err != nil {
+		problems = append(problems, err.Error())
+	} else {
+		cfg.AlertRetention = time.Duration(retentionDays) * 24 * time.Hour
+	}
+
+	cfg.ClerkSecretKey = os.Getenv("CLERK_SECRET_KEY")
+	cfg.ClerkAuthorizedParties = csvList("CLERK_AUTHORIZED_PARTIES")
+
+	// Required in production only. A developer running the API to work on market data
+	// should not have to hold Clerk credentials, and leaving the authenticated endpoints
+	// unmounted is honest about what that build can serve — mounting them with no way to
+	// verify a token would answer 401 to a correct request and read as a bug in the client.
+	if cfg.Env == Production {
+		if cfg.ClerkSecretKey == "" {
+			problems = append(problems, "CLERK_SECRET_KEY is required in production")
+		}
+		if len(cfg.ClerkAuthorizedParties) == 0 {
+			problems = append(problems,
+				"CLERK_AUTHORIZED_PARTIES is required in production: without it a token "+
+					"minted for another Clerk application is accepted by this API")
+		}
+	}
+
+	requireAuth, err := requireAuthSetting(cfg.Env)
+	if err != nil {
+		problems = append(problems, err.Error())
+	} else {
+		cfg.RequireAuth = requireAuth
+	}
+
+	// Refused rather than downgraded. Serving every endpoint anonymously because the token
+	// verifier is missing is the exact failure this setting exists to prevent, and silently
+	// opening the API is a worse outcome than refusing to start.
+	if cfg.RequireAuth && cfg.ClerkSecretKey == "" {
+		problems = append(problems,
+			"CLERK_SECRET_KEY is required when REQUIRE_AUTH is set: every endpoint needs a "+
+				"verified session and there would be no way to verify one")
+	}
+
+	if len(problems) > 0 {
+		return nil, fmt.Errorf("invalid configuration:\n  - %s", strings.Join(problems, "\n  - "))
+	}
+	return cfg, nil
+}
+
+// requireAuthSetting resolves REQUIRE_AUTH against the environment's default.
+//
+// The asymmetry is deliberate. Unset means "whatever this environment should do", an
+// explicit true is honoured everywhere so the gate can be exercised locally before it ships,
+// and an explicit false in production is an error rather than an instruction: turning the
+// whole API anonymous is not something a deployment should be able to do by fat-fingering an
+// environment variable.
+func requireAuthSetting(env Environment) (bool, error) {
+	raw, ok := os.LookupEnv("REQUIRE_AUTH")
+	if !ok || strings.TrimSpace(raw) == "" {
+		return env == Production, nil
+	}
+
+	value, err := strconv.ParseBool(strings.TrimSpace(raw))
+	if err != nil {
+		return env == Production, fmt.Errorf("REQUIRE_AUTH must be a boolean, got %q", raw)
+	}
+	if !value && env == Production {
+		return true, fmt.Errorf(
+			"REQUIRE_AUTH must not be false in production: it would serve market data, the " +
+				"screener, and every other endpoint to unauthenticated callers")
+	}
+	return value, nil
+}
+
+// parseLevel maps the configured level name onto slog's levels.
+func parseLevel(raw string) (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "debug":
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
+	case "warn", "warning":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return 0, fmt.Errorf("LOG_LEVEL must be one of debug, info, warn, error; got %q", raw)
+	}
+}
+
+// originList reads a comma-separated list of exact origins.
+//
+// A wildcard is rejected rather than accepted and worked around: `*` cannot be combined
+// with credentials, so allowing it here would produce a configuration that looks permissive
+// and then fails in the browser once a session token is attached.
+func originList(key string) ([]string, error) {
+	raw := os.Getenv(key)
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+
+	var origins []string
+	for _, part := range strings.Split(raw, ",") {
+		origin := strings.TrimSpace(part)
+		if origin == "" {
+			continue
+		}
+		if origin == "*" {
+			return nil, fmt.Errorf("%s must list exact origins; %q is not allowed", key, origin)
+		}
+		if !strings.HasPrefix(origin, "http://") && !strings.HasPrefix(origin, "https://") {
+			return nil, fmt.Errorf(
+				"%s entries must include the scheme, got %q", key, origin)
+		}
+		origins = append(origins, strings.TrimSuffix(origin, "/"))
+	}
+	return origins, nil
+}
+
+// csvList reads a comma-separated list, dropping empty entries.
+func csvList(key string) []string {
+	raw := os.Getenv(key)
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var values []string
+	for _, part := range strings.Split(raw, ",") {
+		if value := strings.TrimSpace(part); value != "" {
+			values = append(values, value)
+		}
+	}
+	return values
+}
+
+// positiveInt reads an optional positive integer, rejecting zero and negatives rather than
+// silently substituting the default: a deployment that sets a limit to 0 means something by
+// it, and quietly ignoring the value would hide the mistake.
+func positiveInt(key string, fallback int) (int, error) {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < 1 {
+		return 0, fmt.Errorf("%s must be a positive integer, got %q", key, raw)
+	}
+	return value, nil
+}
+
+func getenvDefault(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}

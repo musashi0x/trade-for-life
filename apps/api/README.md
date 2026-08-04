@@ -1,0 +1,289 @@
+# trade-for-life API
+
+Go service backing the scanner: market-data ingestion, server-side scanning, alert
+evaluation, and the authenticated HTTP API.
+
+## Binaries
+
+| Command        | Role                                                                       |
+| -------------- | -------------------------------------------------------------------------- |
+| `cmd/api`      | HTTP API. Stateless, scales horizontally.                                  |
+| `cmd/worker`   | Ingestion, scan loop, alert evaluation. **Single instance by design.**     |
+| `cmd/migrate`  | Applies migrations. Run as an explicit deploy step, never at API startup.  |
+
+The worker is single-instance because it holds the Binance WebSocket connections and owns
+the shared request-weight budget. Binance limits are per-IP, so a second worker would
+double upstream load against one budget.
+
+Migration is a separate command for the mirror-image reason: API replicas scale
+horizontally, and several of them racing to migrate the same database on deploy is a
+failure mode worth not having at all.
+
+## Local development
+
+Postgres and Redis come from the compose file at the repository root. Its ports are
+deliberately non-default so they never collide with an instance already running locally.
+
+```bash
+docker compose up -d
+```
+
+```bash
+export DATABASE_URL='postgres://tfl:tfl@localhost:55432/tfl?sslmode=disable'
+export REDIS_URL='redis://localhost:56379'
+go run ./cmd/migrate
+go run ./cmd/api
+```
+
+Probe it with `curl localhost:8080/livez` and `curl localhost:8080/readyz`. Stopping the
+Redis container is the quickest way to see readiness degrade while liveness stays up.
+
+| Variable                      | Required | Default       | Notes                                        |
+| ----------------------------- | -------- | ------------- | -------------------------------------------- |
+| `DATABASE_URL`                | yes      | —             | Postgres connection string.                  |
+| `REDIS_URL`                   | yes      | —             | Redis connection string.                     |
+| `PORT`                        | no       | `8080`        | Injected by the platform.                    |
+| `LOG_LEVEL`                   | no       | `info`        | `debug`, `info`, `warn`, `error`.            |
+| `APP_ENV`                     | no       | `development` | `development` or `production`.               |
+| `PUBLIC_RATE_LIMIT_PER_MINUTE`| no       | `600`         | Sustained public request rate per address.   |
+| `PUBLIC_RATE_LIMIT_BURST`     | no       | `120`         | Burst capacity per address.                  |
+| `WEB_ORIGINS`                 | no       | —             | Comma-separated exact origins allowed in a browser. Empty refuses all cross-origin requests. |
+| `CLERK_SECRET_KEY`            | in prod  | —             | Authenticates the API to Clerk when fetching the JWKS. Empty leaves the account endpoints unmounted. |
+| `CLERK_AUTHORIZED_PARTIES`    | in prod  | —             | Comma-separated `azp` allowlist. Without it a token minted for another Clerk application is accepted. |
+| `ACCOUNT_RATE_LIMIT_PER_MINUTE`| no      | `120`         | Sustained authenticated request rate per account.                                            |
+| `ACCOUNT_RATE_LIMIT_BURST`    | no       | `40`          | Burst capacity per account.                                                                  |
+| `ALERT_RETENTION_DAYS`        | no       | `30`          | How long a raised alert stays in history before the sweep deletes it.                        |
+
+Missing or invalid variables are all reported together at startup, so a misconfigured
+deployment fails once with a complete message rather than one variable at a time.
+
+## HTTP surface
+
+Every resource endpoint sits under `/v1`. The probes do not: they are platform contracts,
+not client ones, and must not move when the API version does.
+
+| Endpoint                                | Auth   | Notes                                                         |
+| --------------------------------------- | ------ | ------------------------------------------------------------- |
+| `GET /livez`                            | none   | Succeeds whenever the process can serve HTTP.                 |
+| `GET /readyz`                           | none   | `503` naming the dependency when Postgres or Redis is down.   |
+| `GET /v1/universe`                      | public | Stored universe snapshot. `minQuoteVolume`, `limit`.          |
+| `GET /v1/klines?symbol=&timeframe=`     | public | Closed candles, cache-first. Ineligible symbol is `404`.      |
+| `GET /v1/status`                        | public | Weight budget, backoff state, degraded subsystems.            |
+| `GET /v1/scan?timeframes=`              | public | The shared screener. `timeframes` filters the stored rows and never triggers a rescan. |
+| `GET/PUT /v1/watchlist`                 | Clerk  | The caller's own watchlist. `PUT` replaces the whole list.    |
+| `PUT/DELETE /v1/watchlist/:symbol`      | Clerk  | Add or remove one symbol. Full list answers `409`.            |
+| `GET/PUT /v1/settings`                  | Clerk  | The caller's own scanner settings, validated on write.        |
+| `GET /v1/alerts?limit=&cursor=`         | Clerk  | The caller's own alert history, newest first. `includeSuppressed=true` adds the ones held back. |
+| `GET /v1/alerts/unread`                 | Clerk  | The caller's unread count on its own.                         |
+| `POST /v1/alerts/read`                  | Clerk  | Marks `{"ids":[…]}` or `{"all":true}` read. One is required.  |
+| `POST /v1/alerts/:id/read`              | Clerk  | Marks one alert read. Not the caller's is `404`.              |
+
+The public endpoints carry a per-address token bucket. It is per-process rather than shared
+through Redis: the limiter sits on the hot path of the endpoints that must keep serving when
+Redis is down, and it bounds abuse rather than metering a quota — the hard ceiling on
+upstream load is the shared weight budget, which is genuinely shared. Rejections answer
+`429` with `Retry-After` and do not execute the requested work.
+
+The sustained rate is sized from a real cold start rather than picked round: one scanning
+tab issues a request per symbol per timeframe, about 2000 for the full universe, and the
+browser-side path this replaced could manage roughly 450 a minute against Binance's own
+budget. Setting the limit below that would make the move to this API a visible regression.
+
+Browsers are additionally gated by `WEB_ORIGINS`. It is an exact-match list; `*` is rejected
+at load rather than accepted, because a wildcard cannot be combined with credentials and
+would otherwise produce a configuration that looks permissive and then fails in the browser
+the moment a session token is attached.
+
+`/v1/klines` will only spend upstream weight on a symbol that is in the stored universe, so
+an arbitrary request parameter cannot be turned into a Binance request. Concurrent misses
+for the same series collapse into one upstream call.
+
+### Authentication
+
+Identity comes from a verified Clerk session token and from nowhere else. The owner key is
+`claims.Subject`; no endpoint accepts an account identifier in a body, a query parameter, or
+a header. That is the difference between "my watchlist" and "any watchlist I can name".
+
+Tokens are additionally checked against `CLERK_AUTHORIZED_PARTIES`. A token minted for
+another Clerk application is a perfectly valid token — it is simply not for this API — so
+without the allowlist it would be accepted here.
+
+Every rejection answers `401` with the same message whatever went wrong: distinguishing
+"expired" from "wrong party" from "malformed" tells a caller probing the API which of their
+guesses was closer. The detail goes to the logs under the request id instead.
+
+The middleware wraps Clerk's `WithHeaderAuthorization` rather than
+`RequireHeaderAuthorization`. The latter answers a bare `403` with an empty body when the
+token is missing, which escapes the uniform error envelope; enforcing the claims in Echo
+keeps one response shape across every rejection reason.
+
+Without `CLERK_SECRET_KEY` the account endpoints are not mounted at all. Mounting them with
+no way to verify a token would answer `401` to a correct request, which reads as a bug in
+the client rather than as a misconfigured server.
+
+### Alert history
+
+History is paginated with an opaque cursor over `(fired_at, id)` — the sort key itself.
+`fired_at` alone is not unique, because one transaction raising several alerts stamps them
+all with the same `NOW()`, so the identifier is the tie-break that makes the order total.
+
+It is deliberately not the `seq` column. `seq` is assigned before commit, so its ordering is
+only trustworthy while a single writer holds it; that promise is spent on the event stream,
+whose cursor moves forward and never looks back. History can always be re-read from the top,
+so it does not borrow the same guarantee and does not become a second thing to fix if alert
+writing is ever sharded.
+
+Suppressed alerts — the ones a cooldown or a mute held back — are excluded by default and
+never counted as unread. Putting them in the feed later would deliver exactly what those
+existed to withhold. `includeSuppressed=true` serves the full record for the question the
+column exists to answer: did something fire and get held back.
+
+Alerts are kept for `ALERT_RETENTION_DAYS`, thirty by default. The number comes from what the
+feed is for rather than from what storage costs: the feed answers "what did I miss", and a
+confirmation from two months ago describes a market that has since moved. Thirty days still
+covers a month away from the app and about thirty closes of the slowest timeframe scanned. A
+rolling window rather than a per-account cap, because a cap truncates a busy month for one
+account and leaves a quiet year for another.
+
+The sweep runs in the API process on an hourly ticker, not in the worker: the API is the
+process that is always up, and the sweep is an idempotent batched `DELETE` that does not need
+the worker's exclusivity. Replicas coordinate through a transaction-scoped advisory lock, so
+only one sweeps at a time and one dying mid-pass releases it. **If the sweep never runs,
+nothing is lost and nothing breaks** — history is still served correctly and every endpoint
+still works; the `alerts` table simply grows without bound until reads slow and the disk
+fills. That is why a failed pass is a warning rather than an error, and why the next tick just
+tries again.
+
+### Degraded modes
+
+Two subsystems keep serving when Redis is unreachable rather than failing:
+
+| Subsystem       | Reduced behaviour                                              |
+| --------------- | -------------------------------------------------------------- |
+| `weight_budget` | Falls back to a per-process rolling window.                    |
+| `kline_cache`   | Reports every read as a miss; series are fetched upstream.      |
+
+Both are named on `/readyz` under `degraded` (status `degraded`, still `200`) and on
+`/v1/status`. Neither fails readiness: pulling a serving process out of rotation for a
+condition it was built to absorb would turn a degradation into an outage.
+
+## Regenerating database code
+
+```bash
+sqlc generate
+```
+
+Generated code lands in `internal/store/dbgen` and is never hand-edited.
+
+## Logging conventions
+
+Everything below is enforced or verified somewhere — by `internal/logging`, by a test, or
+by review. They are conventions because breaking them degrades the logs silently rather
+than loudly.
+
+### Structure
+
+Single-line JSON to stdout. Nothing writes to files; the platform captures stdout and
+parses JSON into queryable attributes. Every line carries `time`, `level`, `msg`, and
+`service`.
+
+### Levels
+
+`error` means **a human needs to look at this**. Nothing else.
+
+This is the rule most easily eroded, and eroding it costs the most: querying `@level:error`
+is only a usable alerting signal while the result set over a normal day is small enough to
+read. Conditions the system is designed to handle are warnings:
+
+| Condition                                  | Level   |
+| ------------------------------------------ | ------- |
+| Binance responds `429`/`418`, backoff runs | `warn`  |
+| WebSocket drops and reconnects             | `warn`  |
+| Readiness probe fails                      | `warn`  |
+| Client sends an invalid request            | `debug` |
+| Handler panics                             | `error` |
+| Write fails after its retries              | `error` |
+
+A `4xx` is not an error. It is the API working.
+
+### Numbers are numbers
+
+Measured quantities are emitted as JSON numbers, never formatted into the message:
+
+```go
+logger.Info("cycle complete", slog.Int("scan_duration_ms", 4231))  // filterable by range
+logger.Info(fmt.Sprintf("cycle took %dms", 4231))                  // not filterable at all
+```
+
+The platform's numeric filters (`@scan_duration_ms:>5000`) only work on numbers. This is
+what makes cycle summaries serve as the metrics surface instead of a metrics stack.
+
+### Volume
+
+Never one line per symbol per cycle at the default level. A few hundred symbols per cycle
+would bury everything else and outrun retention within hours.
+
+- Cycles emit a **summary**: a small constant number of lines.
+- Per-symbol detail is `debug` level, or `error`-level when that symbol fails.
+- Repeated identical failures carry an occurrence count rather than one line each.
+
+Every fetch cycle — a universe refresh, a reconnect backfill — emits one `fetch cycle
+complete` line carrying `weight_consumed`, `weight_ceiling`, `symbols_errored`, and
+`duration_ms` as JSON numbers, plus a `cycle` label naming which kind it was. That is what
+makes rate-limit headroom queryable: `@cycle:universe @weight_consumed:>500`.
+
+Coalescing is `internal/logging.Throttle`. The first occurrence of a failure always reports
+immediately; repeats inside the interval are counted and land on the next emitted line as
+`occurrences`, with `streak_ms` giving the streak's age. Recovery resets the streak, so a
+flap an hour later reports as new rather than as a continuation.
+
+### Correlation
+
+Two identifiers span the async boundary between the API and the worker:
+
+- `request_id` — per HTTP request. Generated, or adopted from an inbound `X-Request-Id`
+  when that value is safe to log. Returned in the error envelope's `details` on `5xx`, so a
+  user can quote something that finds the server-side line.
+- `cycle_id` — per scan cycle. Stamped on every line the cycle emits and persisted on each
+  alert row, so "why did this alert fire" resolves to that cycle's logs.
+
+An inbound request identifier is attacker-controlled. It is bounded in length and
+restricted to unreserved characters before being adopted; anything else is replaced with a
+generated one. Without that, a newline in the header forges log lines.
+
+### Secrets
+
+Redaction lives in the handler, not at call sites. An attribute under a sensitive key —
+`authorization`, `token`, `cookie`, `password`, `secret`, and the rest of the list in
+`internal/logging` — is replaced with `[redacted]` regardless of what the call site
+intended. Connection-string keys keep their scheme and host and lose everything else, so a
+line can still say which dependency failed without saying with what password.
+
+Relying on every future call site to remember to sanitise is not a control. `logging_test.go`
+asserts that a bearer token logged under any sensitive key never reaches the output.
+
+Clerk user identifiers **are** logged, deliberately. They are opaque and are what makes a
+support question answerable.
+
+### Logs are not the record
+
+Platform log retention is finite. The `alerts` table is the durable record of what fired.
+Nothing should ever need to search the logs to answer "did this user get their alert".
+
+## Scan cadence
+
+Measured over the live 409-symbol universe rather than estimated:
+
+| Cycle        | Duration   | Weight |
+| ------------ | ---------- | ------ |
+| Cold start   | 222,461 ms | 3,414  |
+| Steady state | 3,789 ms   | 390    |
+
+A steady-state cycle uses about 6% of its 60-second interval and 43% of the 900 weight
+ceiling, because the cache only refetches a series whose candle has actually closed. That
+answers the design's open question about per-timeframe cadence: **no staggering is needed**,
+and adding it would be scheduling complexity solving a problem the measurements say does not
+exist. Worth revisiting if the universe or the timeframe set grows substantially.
+
+The cold-start figure is what a restart costs before the cache is warm, not what the system
+does per minute.

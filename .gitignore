@@ -18,3 +18,6 @@ npm-debug.log*
 
 openspec
 .claude
+.turbo
+.agents
+agent
