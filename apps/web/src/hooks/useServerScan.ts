@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { Timeframe } from '@/types';
 import { ScanClient, freshnessOf, type ScanFreshness } from '@/lib/api/scanClient';
+import { useSessionToken } from './useSessionToken';
 
 /**
  * How often the server's screener is polled for freshness.
@@ -31,7 +32,8 @@ export const SERVER_SCAN_ENABLED = process.env.NEXT_PUBLIC_SERVER_SCAN === 'true
  */
 export function useServerScan(timeframes: readonly Timeframe[]): ScanFreshness | null {
   const [freshness, setFreshness] = useState<ScanFreshness | null>(null);
-  const client = useMemo(() => new ScanClient(), []);
+  const getToken = useSessionToken();
+  const client = useMemo(() => new ScanClient({ getToken }), [getToken]);
 
   // Joined rather than passed as an array, so a caller re-rendering with an equal-but-new
   // array does not restart the poll.

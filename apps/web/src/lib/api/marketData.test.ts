@@ -243,3 +243,59 @@ describe('RequestGate', () => {
     expect(ran).toBe(true);
   });
 });
+
+// Market data is public on a developer's machine and behind a session in production, so the
+// client offers a token whenever it can get one rather than branching on the deployment.
+describe('MarketDataClient session token', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  function statusFetch() {
+    return vi.fn(async () =>
+      new Response(JSON.stringify({ budget: null, degraded: [] }), { status: 200 }),
+    ) as unknown as typeof fetch;
+  }
+
+  function headerOf(fetchImpl: typeof fetch, name: string): string | null {
+    const calls = (fetchImpl as unknown as ReturnType<typeof vi.fn>).mock.calls;
+    const init = calls[0]?.[1] as { headers?: Record<string, string> } | undefined;
+    return init?.headers?.[name] ?? null;
+  }
+
+  it('sends no authorization header when no token source is configured', async () => {
+    const fetchImpl = statusFetch();
+    await new MarketDataClient({ baseUrl: BASE, fetchImpl }).fetchStatus();
+    expect(headerOf(fetchImpl, 'authorization')).toBeNull();
+  });
+
+  it('sends the bearer token when one is available', async () => {
+    const fetchImpl = statusFetch();
+    await new MarketDataClient({
+      baseUrl: BASE,
+      fetchImpl,
+      getToken: async () => 'session-token',
+    }).fetchStatus();
+    expect(headerOf(fetchImpl, 'authorization')).toBe('Bearer session-token');
+  });
+
+  it('omits the header rather than sending an empty one when signed out', async () => {
+    const fetchImpl = statusFetch();
+    await new MarketDataClient({
+      baseUrl: BASE,
+      fetchImpl,
+      getToken: async () => null,
+    }).fetchStatus();
+    expect(headerOf(fetchImpl, 'authorization')).toBeNull();
+  });
+
+  // Clerk rotates the session token, and a stale one is rejected exactly like a forged one.
+  it('asks for a token per request rather than caching one', async () => {
+    const fetchImpl = statusFetch();
+    const getToken = vi.fn(async () => 'session-token');
+    const client = new MarketDataClient({ baseUrl: BASE, fetchImpl, getToken });
+
+    await client.fetchStatus();
+    await client.fetchStatus();
+
+    expect(getToken).toHaveBeenCalledTimes(2);
+  });
+});

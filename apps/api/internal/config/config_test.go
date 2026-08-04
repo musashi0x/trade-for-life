@@ -110,3 +110,101 @@ func TestConfigRenderingRedactsCredentials(t *testing.T) {
 		}
 	}
 }
+
+// setProductionValid sets everything a production load needs apart from the setting under
+// test, so each case fails for the reason it is about.
+func setProductionValid(t *testing.T) {
+	t.Helper()
+	setValid(t)
+	t.Setenv("APP_ENV", "production")
+	t.Setenv("CLERK_SECRET_KEY", "sk_test_key")
+	t.Setenv("CLERK_AUTHORIZED_PARTIES", "https://app.example.com")
+}
+
+// The gate defaults by environment: a developer runs the API with no Clerk credentials, a
+// deployment serves nothing to a caller it cannot identify.
+func TestRequireAuthDefaultsByEnvironment(t *testing.T) {
+	t.Run("development", func(t *testing.T) {
+		setValid(t)
+
+		cfg, err := config.Load("api")
+		if err != nil {
+			t.Fatalf("Load() = %v, want no error", err)
+		}
+		if cfg.RequireAuth {
+			t.Error("RequireAuth = true, want false in development")
+		}
+	})
+
+	t.Run("production", func(t *testing.T) {
+		setProductionValid(t)
+
+		cfg, err := config.Load("api")
+		if err != nil {
+			t.Fatalf("Load() = %v, want no error", err)
+		}
+		if !cfg.RequireAuth {
+			t.Error("RequireAuth = false, want true in production")
+		}
+	})
+}
+
+func TestRequireAuthOverride(t *testing.T) {
+	t.Run("opts development in, so the gate can be exercised before it ships", func(t *testing.T) {
+		setValid(t)
+		t.Setenv("REQUIRE_AUTH", "true")
+		t.Setenv("CLERK_SECRET_KEY", "sk_test_key")
+
+		cfg, err := config.Load("api")
+		if err != nil {
+			t.Fatalf("Load() = %v, want no error", err)
+		}
+		if !cfg.RequireAuth {
+			t.Error("RequireAuth = false, want true when REQUIRE_AUTH=true")
+		}
+	})
+
+	// Refused rather than obeyed: opening every endpoint to anonymous callers must not be
+	// reachable by fat-fingering an environment variable in a deployment.
+	t.Run("refuses to be turned off in production", func(t *testing.T) {
+		setProductionValid(t)
+		t.Setenv("REQUIRE_AUTH", "false")
+
+		_, err := config.Load("api")
+		if err == nil {
+			t.Fatal("Load() = nil, want an error")
+		}
+		if !strings.Contains(err.Error(), "REQUIRE_AUTH") {
+			t.Errorf("error does not mention REQUIRE_AUTH: %v", err)
+		}
+	})
+
+	t.Run("rejects a non-boolean", func(t *testing.T) {
+		setValid(t)
+		t.Setenv("REQUIRE_AUTH", "yes-please")
+
+		_, err := config.Load("api")
+		if err == nil {
+			t.Fatal("Load() = nil, want an error")
+		}
+		if !strings.Contains(err.Error(), "REQUIRE_AUTH") {
+			t.Errorf("error does not mention REQUIRE_AUTH: %v", err)
+		}
+	})
+}
+
+// Requiring a session without the means to verify one would serve every endpoint to
+// everybody, which is the failure the setting exists to prevent.
+func TestRequireAuthNeedsClerkConfigured(t *testing.T) {
+	setValid(t)
+	t.Setenv("REQUIRE_AUTH", "true")
+	t.Setenv("CLERK_SECRET_KEY", "")
+
+	_, err := config.Load("api")
+	if err == nil {
+		t.Fatal("Load() = nil, want an error")
+	}
+	if !strings.Contains(err.Error(), "CLERK_SECRET_KEY") {
+		t.Errorf("error does not mention CLERK_SECRET_KEY: %v", err)
+	}
+}

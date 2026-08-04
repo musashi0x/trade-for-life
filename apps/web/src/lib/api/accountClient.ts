@@ -1,13 +1,9 @@
 import type { ScannerSettings } from '@/types';
-import { ApiError, API_BASE_URL, retryDelayMs } from './marketData';
+import { ApiError, API_BASE_URL, retryDelayMs, type TokenSource } from './marketData';
 
-/**
- * How the client obtains a session token.
- *
- * Passed in rather than imported so this module stays free of React and of Clerk: the token
- * source is `useAuth().getToken` in the app, and a plain function in a test.
- */
-export type TokenSource = () => Promise<string | null>;
+// Re-exported from where it is now defined: every client in this directory can carry a
+// session token, so the type belongs to the lowest-level module rather than to this one.
+export type { TokenSource };
 
 /** `GET /v1/watchlist` and every write that returns the resulting list. */
 export interface WatchlistResponse {

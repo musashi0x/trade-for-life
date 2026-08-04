@@ -85,6 +85,16 @@ type Config struct {
 	// application is a valid token and would otherwise be accepted here.
 	ClerkAuthorizedParties []string
 
+	// RequireAuth extends the session requirement from the account endpoints to every
+	// resource endpoint, including market data and the shared screener.
+	//
+	// It defaults to true in production and false in development, which is the shape the
+	// product wants: a developer runs `go run ./cmd/api` against local Postgres without
+	// holding Clerk credentials, and a deployment serves nothing to a caller it cannot
+	// identify. REQUIRE_AUTH overrides it upwards — never downwards in production, where an
+	// explicit false is refused rather than obeyed.
+	RequireAuth bool
+
 	// AccountRateLimitPerMinute and AccountRateLimitBurst bound what one verified account
 	// may ask of the authenticated endpoints.
 	AccountRateLimitPerMinute int
@@ -129,6 +139,7 @@ func (c *Config) LogValue() slog.Value {
 		slog.Int("public_rate_limit_burst", c.PublicRateLimitBurst),
 		slog.Any("web_origins", c.WebOrigins),
 		slog.Bool("auth_enabled", c.AuthEnabled()),
+		slog.Bool("require_auth", c.RequireAuth),
 		slog.Int("clerk_authorized_parties", len(c.ClerkAuthorizedParties)),
 		slog.Int("account_rate_limit_per_minute", c.AccountRateLimitPerMinute),
 		slog.Int64("alert_retention_hours", int64(c.AlertRetention/time.Hour)),
@@ -237,10 +248,51 @@ func Load(service string) (*Config, error) {
 		}
 	}
 
+	requireAuth, err := requireAuthSetting(cfg.Env)
+	if err != nil {
+		problems = append(problems, err.Error())
+	} else {
+		cfg.RequireAuth = requireAuth
+	}
+
+	// Refused rather than downgraded. Serving every endpoint anonymously because the token
+	// verifier is missing is the exact failure this setting exists to prevent, and silently
+	// opening the API is a worse outcome than refusing to start.
+	if cfg.RequireAuth && cfg.ClerkSecretKey == "" {
+		problems = append(problems,
+			"CLERK_SECRET_KEY is required when REQUIRE_AUTH is set: every endpoint needs a "+
+				"verified session and there would be no way to verify one")
+	}
+
 	if len(problems) > 0 {
 		return nil, fmt.Errorf("invalid configuration:\n  - %s", strings.Join(problems, "\n  - "))
 	}
 	return cfg, nil
+}
+
+// requireAuthSetting resolves REQUIRE_AUTH against the environment's default.
+//
+// The asymmetry is deliberate. Unset means "whatever this environment should do", an
+// explicit true is honoured everywhere so the gate can be exercised locally before it ships,
+// and an explicit false in production is an error rather than an instruction: turning the
+// whole API anonymous is not something a deployment should be able to do by fat-fingering an
+// environment variable.
+func requireAuthSetting(env Environment) (bool, error) {
+	raw, ok := os.LookupEnv("REQUIRE_AUTH")
+	if !ok || strings.TrimSpace(raw) == "" {
+		return env == Production, nil
+	}
+
+	value, err := strconv.ParseBool(strings.TrimSpace(raw))
+	if err != nil {
+		return env == Production, fmt.Errorf("REQUIRE_AUTH must be a boolean, got %q", raw)
+	}
+	if !value && env == Production {
+		return true, fmt.Errorf(
+			"REQUIRE_AUTH must not be false in production: it would serve market data, the " +
+				"screener, and every other endpoint to unauthenticated callers")
+	}
+	return value, nil
 }
 
 // parseLevel maps the configured level name onto slog's levels.

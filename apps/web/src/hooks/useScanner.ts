@@ -25,6 +25,7 @@ import { permissionStore } from '@/lib/alerts/permissionStore';
 import { accountStore, type StorageMode } from '@/lib/storage/accountStore';
 import { useAccountSync } from './useAccountSync';
 import { useServerScan } from './useServerScan';
+import { useSessionToken } from './useSessionToken';
 import type { ScanFreshness } from '@/lib/api/scanClient';
 import { addSymbol, removeSymbol } from '@/lib/storage/watchlist';
 
@@ -155,6 +156,12 @@ export function useScanner(): UseScannerValue {
   const clientRef = useRef<MarketDataClient | null>(null);
   const cacheRef = useRef<KlineCache | null>(null);
 
+  const getSessionToken = useSessionToken();
+  const tokenRef = useRef(getSessionToken);
+  useEffect(() => {
+    tokenRef.current = getSessionToken;
+  }, [getSessionToken]);
+
   /** Pull forming + known catalogs from the engine in one place so every path stays aligned. */
   const publishEngineState = useCallback((engine: ScanEngine) => {
     setResults(engine.getResults());
@@ -221,7 +228,9 @@ export function useScanner(): UseScannerValue {
 
   // Build the engine and stream once; they are long-lived and driven by refs.
   useEffect(() => {
-    const client = new MarketDataClient();
+    // Read through a ref so a token rotation does not tear down and rebuild the engine, the
+    // stream, and the cache — the client asks for the current token per request instead.
+    const client = new MarketDataClient({ getToken: () => tokenRef.current() });
     clientRef.current = client;
     const cache = new KlineCache();
     cacheRef.current = cache;

@@ -1,5 +1,5 @@
 import type { ScanResponse, Timeframe } from '@/types';
-import { ApiError, API_BASE_URL } from './marketData';
+import { ApiError, API_BASE_URL, type TokenSource } from './marketData';
 
 /**
  * Reads the shared screener from the backend.
@@ -10,10 +10,14 @@ import { ApiError, API_BASE_URL } from './marketData';
 export class ScanClient {
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly getToken?: TokenSource;
 
-  constructor(options: { baseUrl?: string; fetchImpl?: typeof fetch } = {}) {
+  constructor(
+    options: { baseUrl?: string; fetchImpl?: typeof fetch; getToken?: TokenSource } = {},
+  ) {
     this.baseUrl = (options.baseUrl ?? API_BASE_URL).replace(/\/$/, '');
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.getToken = options.getToken;
   }
 
   async scan(timeframes?: readonly Timeframe[]): Promise<ScanResponse> {
@@ -22,9 +26,13 @@ export class ScanClient {
         ? `?${new URLSearchParams({ timeframes: timeframes.join(',') })}`
         : '';
 
-    const response = await this.fetchImpl(`${this.baseUrl}/v1/scan${query}`, {
-      headers: { accept: 'application/json' },
-    });
+    // The screener shares the market-data group's access rule, so it carries a token on the
+    // same terms: sent when there is one, absent when there is not.
+    const headers: Record<string, string> = { accept: 'application/json' };
+    const token = await this.getToken?.();
+    if (token) headers.authorization = `Bearer ${token}`;
+
+    const response = await this.fetchImpl(`${this.baseUrl}/v1/scan${query}`, { headers });
 
     if (!response.ok) {
       let code = 'http_error';

@@ -128,11 +128,35 @@ func run() error {
 		})
 	})
 
-	// Public market data. The per-address limit is applied to this group only: it exists
-	// because these endpoints spend the shared Binance budget for an unauthenticated
-	// caller, which is not true of the account-scoped endpoints.
-	public := v1.Group("", httpx.RateLimitByAddress(
-		httpx.NewRateLimiter(cfg.PublicRateLimitPerMinute, cfg.PublicRateLimitBurst)))
+	// Clerk's key is set before any group is built, because the session requirement can now
+	// apply to the market-data group as well as to the account one.
+	if cfg.AuthEnabled() {
+		clerk.SetKey(cfg.ClerkSecretKey)
+	}
+
+	sessionRequired := auth.Middleware(auth.Options{
+		AuthorizedParties: cfg.ClerkAuthorizedParties,
+		Logger:            logger,
+	})
+
+	// Market data and the screener. The per-address limit is applied to this group only: it
+	// exists because these endpoints spend the shared Binance budget on the caller's behalf,
+	// which is not true of the account-scoped endpoints.
+	//
+	// Whether the group is reachable without a session is a deployment decision, not a
+	// property of the data: config.RequireAuth is true in production and false in
+	// development, so a developer runs the API with no Clerk credentials while a deployment
+	// serves nothing to a caller it cannot identify.
+	publicMiddleware := []echo.MiddlewareFunc{
+		httpx.RateLimitByAddress(
+			httpx.NewRateLimiter(cfg.PublicRateLimitPerMinute, cfg.PublicRateLimitBurst)),
+	}
+	if cfg.RequireAuth {
+		// Verification runs first: an unauthenticated caller should not be able to consume
+		// an address's rate-limit allowance on requests that were never going to be served.
+		publicMiddleware = append([]echo.MiddlewareFunc{sessionRequired}, publicMiddleware...)
+	}
+	public := v1.Group("", publicMiddleware...)
 
 	marketdata.New(marketdata.Options{
 		Store:  store.NewMarketStore(db),
@@ -142,18 +166,23 @@ func run() error {
 		Logger: logger,
 	}).Register(public)
 
-	// The screener. Public for the same reason the market data is: the results are shared,
-	// and a signed-out visitor sees exactly what a signed-in one sees before their own
-	// timeframe filter is applied.
+	// The screener. It shares the market-data group's access rule for the same reason it
+	// shares its rate limit: the rows are computed once and served to everyone, so there is
+	// no case where one of the two is readable and the other is not.
 	scanapi.New(scanapi.Options{
 		Store:  store.NewScanStore(db),
 		Logger: logger,
 	}).Register(public)
 
-	// Browser error reports. Public for a reason the others do not share: a signed-out
-	// visitor is precisely the case where a client-only failure is otherwise invisible, so
-	// requiring a session would blind the endpoint to the reports worth having. Identity is
-	// attached when the request carries a verifiable one and never taken from the body.
+	// Browser error reports. Reachable without a session even when RequireAuth is set, for a
+	// reason the other endpoints do not share: a signed-out visitor is precisely the case
+	// where a client-only failure is otherwise invisible, and the sign-in page itself is the
+	// page most worth hearing about. It discloses nothing — it only accepts a report — and
+	// identity is attached when the request carries a verifiable one, never taken from the
+	// body. It keeps the per-address limit, which is what bounds an anonymous writer.
+	reports := v1.Group("", httpx.RateLimitByAddress(
+		httpx.NewRateLimiter(cfg.PublicRateLimitPerMinute, cfg.PublicRateLimitBurst)))
+
 	var clientErrorAuth *clienterrors.AuthOptions
 	if cfg.AuthEnabled() {
 		clientErrorAuth = &clienterrors.AuthOptions{
@@ -163,19 +192,14 @@ func run() error {
 	clienterrors.New(clienterrors.Options{
 		Logger: logger,
 		Auth:   clientErrorAuth,
-	}).Register(public)
+	}).Register(reports)
 
 	// Account-scoped endpoints. Mounted only when Clerk is configured: mounting them
 	// without a way to verify a token would answer 401 to a correct request, which reads as
 	// a bug in the client rather than as a misconfigured server.
 	if cfg.AuthEnabled() {
-		clerk.SetKey(cfg.ClerkSecretKey)
-
 		authenticated := v1.Group("",
-			auth.Middleware(auth.Options{
-				AuthorizedParties: cfg.ClerkAuthorizedParties,
-				Logger:            logger,
-			}),
+			sessionRequired,
 			// Keyed by the verified account, so one account spread across many addresses is
 			// still limited and an office behind one NAT is not limited as one caller. It
 			// runs after verification for the same reason: the key has to be one the caller

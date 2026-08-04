@@ -226,12 +226,43 @@ function shouldRetry(error: unknown, attempt: number): boolean {
   return true; // network-level failure
 }
 
+/**
+ * How a client obtains a session token.
+ *
+ * Passed in rather than imported so these modules stay free of React and of Clerk: the token
+ * source is `useAuth().getToken` in the app, and a plain function in a test.
+ */
+export type TokenSource = () => Promise<string | null>;
+
+/**
+ * Attaches the session token when there is one.
+ *
+ * Market data is public on a developer's machine and behind a session in production
+ * (`REQUIRE_AUTH` on the API), so the client sends a token whenever it can get one rather
+ * than branching on which deployment it is talking to. A signed-out browser against a
+ * gated API gets a 401 it can act on; against an open one, the absent header changes
+ * nothing.
+ */
+async function withAuthorization(
+  getToken: TokenSource | undefined,
+  headers: Record<string, string>,
+): Promise<Record<string, string>> {
+  if (!getToken) return headers;
+
+  // Fetched per request rather than cached: Clerk rotates the session token, and a stale
+  // one is rejected exactly like a forged one.
+  const token = await getToken();
+  return token ? { ...headers, authorization: `Bearer ${token}` } : headers;
+}
+
 export interface MarketDataClientOptions {
   baseUrl?: string;
   gate?: RequestGate;
   fetchImpl?: typeof fetch;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  /** Omit when the API serves market data publicly; supply it when it does not. */
+  getToken?: TokenSource;
 }
 
 /**
@@ -250,6 +281,7 @@ export class MarketDataClient {
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
+  private readonly getToken?: TokenSource;
 
   constructor(options: MarketDataClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? API_BASE_URL).replace(/\/$/, '');
@@ -257,6 +289,7 @@ export class MarketDataClient {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.now = options.now ?? (() => Date.now());
     this.sleep = options.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+    this.getToken = options.getToken;
   }
 
   private async request<T>(path: string): Promise<T> {
@@ -266,11 +299,13 @@ export class MarketDataClient {
       try {
         return await this.queue.schedule(async () => {
           const url = `${this.baseUrl}${path}`;
+          const headers = await withAuthorization(this.getToken, {
+            accept: 'application/json',
+          });
+
           let response: Response;
           try {
-            response = await this.fetchImpl(url, {
-              headers: { accept: 'application/json' },
-            });
+            response = await this.fetchImpl(url, { headers });
           } catch (cause) {
             throw new NetworkError(url, cause);
           }
