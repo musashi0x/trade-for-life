@@ -18,6 +18,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"strings"
 
 	"github.com/labstack/echo/v4"
 
@@ -35,6 +36,9 @@ type Store interface {
 	RevokeLink(ctx context.Context, userID string) error
 	ListOptOut(ctx context.Context, userID string) ([]string, error)
 	ReplaceOptOut(ctx context.Context, userID string, symbols []string) error
+	GetWatchlistDirection(ctx context.Context, userID, symbol string) (string, error)
+	SetWatchlistDirection(ctx context.Context, userID, symbol, direction string) error
+	IsWatchlistSymbol(ctx context.Context, userID, symbol string) (bool, error)
 }
 
 // TokenMinter is the slice of the Telegram TokenStore the handlers need.
@@ -91,6 +95,7 @@ func (h *Handlers) Register(g *echo.Group) {
 	g.DELETE("/telegram/link", h.RevokeLink)
 	g.GET("/telegram/status", h.Status)
 	g.PUT("/telegram/opt-out", h.ReplaceOptOut)
+	g.PUT("/watchlist/:symbol/telegram-direction", h.UpdateWatchlistDirection)
 }
 
 // guardEnabled returns a 503 APIError when TELEGRAM_ENABLED is false.
@@ -218,6 +223,69 @@ func (h *Handlers) ReplaceOptOut(c echo.Context) error {
 		OptOut:      body.Symbols,
 		OptOutCount: len(body.Symbols),
 	})
+}
+
+type updateDirectionRequest struct {
+	Direction string `json:"direction"`
+}
+
+// UpdateWatchlistDirection sets the per-(user, symbol) Telegram direction
+// preference. The handler refuses direction sets on symbols that are not
+// on the user's watchlist (404 watchlist_symbol_not_found) and rejects
+// values other than UP_ONLY / DOWN_ONLY / BOTH (400 invalid_direction).
+// A 503 is returned when TELEGRAM_ENABLED is false; direction is a
+// Telegram-specific concept, so it follows the same feature-flag as
+// the rest of the Telegram endpoints.
+func (h *Handlers) UpdateWatchlistDirection(c echo.Context) error {
+	if err := h.guardEnabled(); err != nil {
+		return err
+	}
+	owner, err := auth.Owner(c)
+	if err != nil {
+		return err
+	}
+	symbol := strings.ToUpper(c.Param("symbol"))
+	if symbol == "" {
+		return httpx.BadRequest("symbol is required")
+	}
+
+	var body updateDirectionRequest
+	if err := c.Bind(&body); err != nil {
+		return httpx.BadRequest("request body is not valid JSON").WithCause(err)
+	}
+	switch body.Direction {
+	case "UP_ONLY", "DOWN_ONLY", "BOTH":
+		// valid
+	default:
+		return httpx.NewError(http.StatusBadRequest, "invalid_direction",
+			"direction must be one of UP_ONLY, DOWN_ONLY, BOTH").
+			WithDetail("received", body.Direction)
+	}
+
+	onWatchlist, err := h.store.IsWatchlistSymbol(c.Request().Context(), owner, symbol)
+	if err != nil {
+		return httpx.Internal(err)
+	}
+	if !onWatchlist {
+		return httpx.NewError(http.StatusNotFound, "watchlist_symbol_not_found",
+			"symbol is not on the user's watchlist").
+			WithDetail("symbol", symbol)
+	}
+
+	if err := h.store.SetWatchlistDirection(c.Request().Context(), owner, symbol, body.Direction); err != nil {
+		return httpx.Internal(err)
+	}
+	return c.JSON(http.StatusOK, &directionResponse{
+		Symbol:    symbol,
+		Direction: body.Direction,
+	})
+}
+
+// directionResponse is the shape returned by
+// PUT /v1/watchlist/:symbol/telegram-direction.
+type directionResponse struct {
+	Symbol    string `json:"symbol"`
+	Direction string `json:"direction"`
 }
 
 // linkResponse is the shape returned by POST /v1/telegram/link.

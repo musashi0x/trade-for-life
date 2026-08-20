@@ -190,6 +190,24 @@ func (s *TelegramStore) SetWatchlistDirection(ctx context.Context, userID, symbo
 	})
 }
 
+// IsWatchlistSymbol reports whether the symbol is on the user's watchlist.
+// The direction handler uses this to refuse direction sets on non-watchlist
+// symbols: a direction on a symbol that is not watched would silently never
+// fire, so the API returns 404 rather than write a row nobody reads.
+func (s *TelegramStore) IsWatchlistSymbol(ctx context.Context, userID, symbol string) (bool, error) {
+	_, err := s.q.IsWatchlistSymbol(ctx, dbgen.IsWatchlistSymbolParams{
+		ClerkUserID: userID,
+		Symbol:      symbol,
+	})
+	if err != nil {
+		if err.Error() == "no rows in result set" {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 // DeliveryTarget is one row the dispatcher will turn into a Telegram send:
 // (user, chat_id, kind). Kind is "GENERAL" or "WATCHLIST"; the dispatcher
 // formats the message differently in code paths that need to (today the

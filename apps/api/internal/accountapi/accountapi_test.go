@@ -19,6 +19,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/store/dbgen"
 )
 
 const (
@@ -31,17 +32,32 @@ const (
 type fakeStore struct {
 	watchlists map[string][]string
 	settings   map[string]account.Settings
+	direction  map[string]string
 }
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{
 		watchlists: map[string][]string{},
 		settings:   map[string]account.Settings{},
+		direction:  map[string]string{},
 	}
 }
 
 func (s *fakeStore) Watchlist(_ context.Context, owner string) ([]string, error) {
 	return append([]string(nil), s.watchlists[owner]...), nil
+}
+
+func (s *fakeStore) WatchlistWithDirection(_ context.Context, owner string) ([]dbgen.ListWatchlistRow, error) {
+	syms := s.watchlists[owner]
+	rows := make([]dbgen.ListWatchlistRow, 0, len(syms))
+	for _, sym := range syms {
+		dir := s.direction[owner+"|"+sym]
+		if dir == "" {
+			dir = "BOTH"
+		}
+		rows = append(rows, dbgen.ListWatchlistRow{Symbol: sym, TelegramDirection: dir})
+	}
+	return rows, nil
 }
 
 func (s *fakeStore) AddWatchlistSymbol(
@@ -349,5 +365,37 @@ func TestEndpointsRefuseWithoutAVerifiedOwner(t *testing.T) {
 		if bytes.Contains(recorder.Body.Bytes(), []byte("LEAKED")) {
 			t.Errorf("%s: served rows scoped to the empty owner", target)
 		}
+	}
+}
+
+// TestGetWatchlistIncludesTelegramDirection: GET /v1/watchlist must
+// include the per-row telegramDirection field so the settings page can
+// render the direction control without a second request.
+func TestGetWatchlistIncludesTelegramDirection(t *testing.T) {
+	store := newFakeStore()
+	store.watchlists[callerID] = []string{"BTCUSDT", "ETHUSDT"}
+	store.direction[callerID+"|BTCUSDT"] = "UP_ONLY"
+	// ETHUSDT has no row in the direction table; it should default to BOTH.
+
+	e := newServer(t, store, callerID)
+
+	recorder := do(e, http.MethodGet, "/v1/watchlist", "")
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (%s)", recorder.Code, recorder.Body.String())
+	}
+
+	body := decode[accountapi.WatchlistResponse](t, recorder)
+	if len(body.Rows) != 2 {
+		t.Fatalf("rows: got %d, want 2", len(body.Rows))
+	}
+	dirs := map[string]string{}
+	for _, r := range body.Rows {
+		dirs[r.Symbol] = r.TelegramDirection
+	}
+	if dirs["BTCUSDT"] != "UP_ONLY" {
+		t.Errorf("BTCUSDT direction: got %q, want UP_ONLY", dirs["BTCUSDT"])
+	}
+	if dirs["ETHUSDT"] != "BOTH" {
+		t.Errorf("ETHUSDT direction (default): got %q, want BOTH", dirs["ETHUSDT"])
 	}
 }

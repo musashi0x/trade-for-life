@@ -75,6 +75,11 @@ type Querier interface {
 	// is what history is ordered and expired by, and a writer with a skewed clock supplying its
 	// own would reorder a user's feed and hide rows behind the retention cutoff early.
 	InsertAlert(ctx context.Context, arg InsertAlertParams) (Alert, error)
+	// Returns the watchlist row, or no rows if the symbol is not on the user's
+	// watchlist. The handler uses this to validate PUT
+	// /v1/watchlist/:symbol/telegram-direction: a direction set on a non-watchlist
+	// symbol would silently never fire, so the API refuses the request.
+	IsWatchlistSymbol(ctx context.Context, arg IsWatchlistSymbolParams) (string, error)
 	// One page of history, newest first.
 	//
 	// The keyset is (fired_at, id) — the sort key itself, compared as a row. Paginating on a
@@ -114,7 +119,11 @@ type Querier interface {
 	// UNION dedupes the (user, kind) pair: a user with the symbol on both their watchlist
 	// and the universe gets exactly two rows, one per kind. Distinct is the safety net.
 	ListTelegramDeliveryTargets(ctx context.Context, arg ListTelegramDeliveryTargetsParams) ([]ListTelegramDeliveryTargetsRow, error)
-	ListWatchlist(ctx context.Context, clerkUserID string) ([]string, error)
+	// Returns one row per watchlist symbol, joined with the per-symbol Telegram
+	// direction preference. The COALESCE keeps the BOTH default visible to the
+	// web app: a row with no entry in telegram_watchlist_direction reads as
+	// BOTH, which the contract type expects for a freshly added symbol.
+	ListWatchlist(ctx context.Context, clerkUserID string) ([]ListWatchlistRow, error)
 	// All of a user's per-symbol direction rows, used by the web app's settings page.
 	ListWatchlistDirections(ctx context.Context, clerkUserID string) ([]ListWatchlistDirectionsRow, error)
 	// Queries backing live stream subscriptions.

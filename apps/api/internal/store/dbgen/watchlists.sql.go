@@ -7,6 +7,8 @@ package dbgen
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const addWatchlistSymbol = `-- name: AddWatchlistSymbol :exec
@@ -35,25 +37,63 @@ func (q *Queries) CountWatchlistSymbols(ctx context.Context, clerkUserID string)
 	return count, err
 }
 
-const listWatchlist = `-- name: ListWatchlist :many
+const isWatchlistSymbol = `-- name: IsWatchlistSymbol :one
 SELECT symbol FROM watchlists
-WHERE clerk_user_id = $1
-ORDER BY symbol
+WHERE clerk_user_id = $1 AND symbol = $2
 `
 
-func (q *Queries) ListWatchlist(ctx context.Context, clerkUserID string) ([]string, error) {
+type IsWatchlistSymbolParams struct {
+	ClerkUserID string
+	Symbol      string
+}
+
+// Returns the watchlist row, or no rows if the symbol is not on the user's
+// watchlist. The handler uses this to validate PUT
+// /v1/watchlist/:symbol/telegram-direction: a direction set on a non-watchlist
+// symbol would silently never fire, so the API refuses the request.
+func (q *Queries) IsWatchlistSymbol(ctx context.Context, arg IsWatchlistSymbolParams) (string, error) {
+	row := q.db.QueryRow(ctx, isWatchlistSymbol, arg.ClerkUserID, arg.Symbol)
+	var symbol string
+	err := row.Scan(&symbol)
+	return symbol, err
+}
+
+const listWatchlist = `-- name: ListWatchlist :many
+SELECT
+    w.symbol,
+    w.created_at,
+    COALESCE(d.direction, 'BOTH') AS telegram_direction
+FROM watchlists w
+LEFT JOIN telegram_watchlist_direction d
+  ON d.clerk_user_id = w.clerk_user_id
+ AND d.symbol        = w.symbol
+WHERE w.clerk_user_id = $1
+ORDER BY w.symbol
+`
+
+type ListWatchlistRow struct {
+	Symbol            string
+	CreatedAt         pgtype.Timestamptz
+	TelegramDirection string
+}
+
+// Returns one row per watchlist symbol, joined with the per-symbol Telegram
+// direction preference. The COALESCE keeps the BOTH default visible to the
+// web app: a row with no entry in telegram_watchlist_direction reads as
+// BOTH, which the contract type expects for a freshly added symbol.
+func (q *Queries) ListWatchlist(ctx context.Context, clerkUserID string) ([]ListWatchlistRow, error) {
 	rows, err := q.db.Query(ctx, listWatchlist, clerkUserID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []string{}
+	items := []ListWatchlistRow{}
 	for rows.Next() {
-		var symbol string
-		if err := rows.Scan(&symbol); err != nil {
+		var i ListWatchlistRow
+		if err := rows.Scan(&i.Symbol, &i.CreatedAt, &i.TelegramDirection); err != nil {
 			return nil, err
 		}
-		items = append(items, symbol)
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

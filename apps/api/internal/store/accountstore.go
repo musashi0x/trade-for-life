@@ -29,11 +29,22 @@ func NewAccountStore(db *DB) *AccountStore {
 
 // Watchlist returns the account's watched symbols, sorted.
 func (s *AccountStore) Watchlist(ctx context.Context, owner string) ([]string, error) {
-	symbols, err := s.queries.ListWatchlist(ctx, owner)
+	rows, err := s.queries.ListWatchlist(ctx, owner)
 	if err != nil {
 		return nil, fmt.Errorf("list watchlist: %w", err)
 	}
-	return symbols, nil
+	out := make([]string, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.Symbol)
+	}
+	return out, nil
+}
+
+// WatchlistWithDirection returns the account's watched symbols with the
+// per-symbol Telegram direction preference. Used by the handler that
+// serves GET /v1/watchlist to the web app's settings page.
+func (s *AccountStore) WatchlistWithDirection(ctx context.Context, owner string) ([]dbgen.ListWatchlistRow, error) {
+	return s.queries.ListWatchlist(ctx, owner)
 }
 
 // AddWatchlistSymbol adds a symbol, reporting whether the account is already at its cap.
@@ -62,7 +73,11 @@ func (s *AccountStore) AddWatchlistSymbol(
 		if err != nil {
 			return false, false, fmt.Errorf("list watchlist: %w", err)
 		}
-		if !contains(existing, symbol) {
+		existingSymbols := make([]string, 0, len(existing))
+		for _, r := range existing {
+			existingSymbols = append(existingSymbols, r.Symbol)
+		}
+		if !contains(existingSymbols, symbol) {
 			return false, true, nil
 		}
 	}
@@ -108,13 +123,17 @@ func (s *AccountStore) ReplaceWatchlist(ctx context.Context, owner string, symbo
 	if err != nil {
 		return fmt.Errorf("list watchlist: %w", err)
 	}
+	existingSymbols := make([]string, 0, len(existing))
+	for _, r := range existing {
+		existingSymbols = append(existingSymbols, r.Symbol)
+	}
 
 	desired := make(map[string]struct{}, len(symbols))
 	for _, symbol := range symbols {
 		desired[symbol] = struct{}{}
 	}
 
-	for _, symbol := range existing {
+	for _, symbol := range existingSymbols {
 		if _, keep := desired[symbol]; keep {
 			continue
 		}

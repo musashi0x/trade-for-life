@@ -22,15 +22,19 @@ import (
 // state in process; the test sets it up with the rows it needs, runs
 // the request, and asserts on the response.
 type fakeStore struct {
-	links   map[string]*store.TelegramLink
-	optOut  map[string][]string
-	mintErr error
+	links     map[string]*store.TelegramLink
+	optOut    map[string][]string
+	watchlist map[string]map[string]struct{} // userID -> set of symbols
+	direction map[string]string              // userID+"|"+symbol -> direction
+	mintErr   error
 }
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{
-		links:  map[string]*store.TelegramLink{},
-		optOut: map[string][]string{},
+		links:     map[string]*store.TelegramLink{},
+		optOut:    map[string][]string{},
+		watchlist: map[string]map[string]struct{}{},
+		direction: map[string]string{},
 	}
 }
 
@@ -71,6 +75,27 @@ func (f *fakeStore) ReplaceOptOut(ctx context.Context, userID string, symbols []
 	}
 	f.optOut[userID] = append([]string{}, symbols...)
 	return nil
+}
+
+func (f *fakeStore) GetWatchlistDirection(ctx context.Context, userID, symbol string) (string, error) {
+	if d, ok := f.direction[userID+"|"+symbol]; ok {
+		return d, nil
+	}
+	return "BOTH", nil
+}
+
+func (f *fakeStore) SetWatchlistDirection(ctx context.Context, userID, symbol, direction string) error {
+	f.direction[userID+"|"+symbol] = direction
+	return nil
+}
+
+func (f *fakeStore) IsWatchlistSymbol(ctx context.Context, userID, symbol string) (bool, error) {
+	set, ok := f.watchlist[userID]
+	if !ok {
+		return false, nil
+	}
+	_, found := set[symbol]
+	return found, nil
 }
 
 // nowStub returns a fixed timestamp so the test does not depend on the
@@ -299,5 +324,119 @@ func TestReplaceOptOut_ExceedsCap(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("status: %d", resp.StatusCode)
+	}
+}
+
+func TestUpdateDirection_HappyPath(t *testing.T) {
+	f := newFakeStore()
+	f.watchlist["user_1"] = map[string]struct{}{"BTCUSDT": {}}
+	m := &fakeMinter{}
+	srv := newTestServer(t, f, m, true, "TradeForLifeBot")
+
+	body := `{"direction":"UP_ONLY"}`
+	req, _ := http.NewRequest(http.MethodPut, srv.URL+"/v1/watchlist/BTCUSDT/telegram-direction", strings.NewReader(body))
+	req.Header.Set("X-Test-User", "user_1")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status: %d", resp.StatusCode)
+	}
+	if got := f.direction["user_1|BTCUSDT"]; got != "UP_ONLY" {
+		t.Errorf("direction stored: got %q want UP_ONLY", got)
+	}
+}
+
+func TestUpdateDirection_NotOnWatchlist(t *testing.T) {
+	f := newFakeStore()
+	// Note: user_1 has no entries in watchlist.
+	m := &fakeMinter{}
+	srv := newTestServer(t, f, m, true, "TradeForLifeBot")
+
+	body := `{"direction":"DOWN_ONLY"}`
+	req, _ := http.NewRequest(http.MethodPut, srv.URL+"/v1/watchlist/ETHUSDT/telegram-direction", strings.NewReader(body))
+	req.Header.Set("X-Test-User", "user_1")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status: %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestUpdateDirection_InvalidValue(t *testing.T) {
+	f := newFakeStore()
+	f.watchlist["user_1"] = map[string]struct{}{"SOLUSDT": {}}
+	m := &fakeMinter{}
+	srv := newTestServer(t, f, m, true, "TradeForLifeBot")
+
+	body := `{"direction":"SIDEWAYS"}`
+	req, _ := http.NewRequest(http.MethodPut, srv.URL+"/v1/watchlist/SOLUSDT/telegram-direction", strings.NewReader(body))
+	req.Header.Set("X-Test-User", "user_1")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status: %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestUpdateDirection_DisabledReturns503(t *testing.T) {
+	f := newFakeStore()
+	f.watchlist["user_1"] = map[string]struct{}{"BTCUSDT": {}}
+	m := &fakeMinter{}
+	srv := newTestServer(t, f, m, false, "TradeForLifeBot")
+
+	body := `{"direction":"BOTH"}`
+	req, _ := http.NewRequest(http.MethodPut, srv.URL+"/v1/watchlist/BTCUSDT/telegram-direction", strings.NewReader(body))
+	req.Header.Set("X-Test-User", "user_1")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status: %d, want 503", resp.StatusCode)
+	}
+}
+
+func TestUpdateDirection_PerUserIsolation(t *testing.T) {
+	f := newFakeStore()
+	f.watchlist["user_1"] = map[string]struct{}{"BTCUSDT": {}}
+	f.watchlist["user_2"] = map[string]struct{}{"BTCUSDT": {}}
+	m := &fakeMinter{}
+	srv := newTestServer(t, f, m, true, "TradeForLifeBot")
+
+	// user_1 sets UP_ONLY
+	body := `{"direction":"UP_ONLY"}`
+	req, _ := http.NewRequest(http.MethodPut, srv.URL+"/v1/watchlist/BTCUSDT/telegram-direction", strings.NewReader(body))
+	req.Header.Set("X-Test-User", "user_1")
+	req.Header.Set("Content-Type", "application/json")
+	resp, _ := http.DefaultClient.Do(req)
+	resp.Body.Close()
+
+	// user_2 sets DOWN_ONLY
+	body = `{"direction":"DOWN_ONLY"}`
+	req, _ = http.NewRequest(http.MethodPut, srv.URL+"/v1/watchlist/BTCUSDT/telegram-direction", strings.NewReader(body))
+	req.Header.Set("X-Test-User", "user_2")
+	req.Header.Set("Content-Type", "application/json")
+	resp, _ = http.DefaultClient.Do(req)
+	resp.Body.Close()
+
+	if got := f.direction["user_1|BTCUSDT"]; got != "UP_ONLY" {
+		t.Errorf("user_1 direction: got %q want UP_ONLY", got)
+	}
+	if got := f.direction["user_2|BTCUSDT"]; got != "DOWN_ONLY" {
+		t.Errorf("user_2 direction: got %q want DOWN_ONLY", got)
 	}
 }
