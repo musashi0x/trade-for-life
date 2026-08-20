@@ -239,9 +239,11 @@ func run() error {
 		// every endpoint, which is the documented rollout posture
 		// for environments that have not yet been registered with
 		// BotFather.
-		tgRdb := redisclient.NewClient(&redisclient.Options{
-			Addr: redisAddrFromURL(cfg.RedisURL),
-		})
+		tgRdbOpts, err := redisclient.ParseURL(cfg.RedisURL)
+		if err != nil {
+			return fmt.Errorf("parse REDIS_URL for telegram token store: %w", err)
+		}
+		tgRdb := redisclient.NewClient(tgRdbOpts)
 		defer func() { _ = tgRdb.Close() }()
 		tgTokens := telegram.NewTokenStore(tgRdb)
 		tgAccountStore := store.NewAccountStore(db)
@@ -325,37 +327,6 @@ func run() error {
 type apiBotNameOnly struct{ name string }
 
 func (b *apiBotNameOnly) BotName() string { return b.name }
-
-// redisAddrFromURL extracts host:port from a redis:// URL. The
-// telegram TokenStore and the dispatcher's go-redis client both need
-// the raw address; the URL form is parsed once at startup.
-func redisAddrFromURL(raw string) string {
-	for _, prefix := range []string{"redis://", "rediss://"} {
-		if len(raw) > len(prefix) && raw[:len(prefix)] == prefix {
-			raw = raw[len(prefix):]
-			break
-		}
-	}
-	if i := indexByte(raw, '@'); i >= 0 {
-		raw = raw[i+1:]
-	}
-	if i := indexByte(raw, '/'); i >= 0 {
-		raw = raw[:i]
-	}
-	if i := indexByte(raw, '?'); i >= 0 {
-		raw = raw[:i]
-	}
-	return raw
-}
-
-func indexByte(s string, c byte) int {
-	for i := 0; i < len(s); i++ {
-		if s[i] == c {
-			return i
-		}
-	}
-	return -1
-}
 
 // telegramStoreAdapter wraps *store.TelegramStore with the
 // telegramapi.Store interface. EnsureUserSettings is on the account

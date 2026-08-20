@@ -24,6 +24,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -113,7 +114,11 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	marketStore := store.NewMarketStore(db)
 	telegramStore := store.NewTelegramStore(dbgen.New(db.Pool))
 
-	rdb := redis.NewClient(&redis.Options{Addr: redisAddrFromURL(cfg.RedisURL)})
+	rdbOpts, err := redis.ParseURL(cfg.RedisURL)
+	if err != nil {
+		return fmt.Errorf("parse REDIS_URL for telegram token store: %w", err)
+	}
+	rdb := redis.NewClient(rdbOpts)
 	defer func() { _ = rdb.Close() }()
 
 	botClient := telegram.NewClient(telegram.ClientOptions{
@@ -255,38 +260,4 @@ type telegramLinkStoreAdapter struct {
 
 func (a *telegramLinkStoreAdapter) ConsumeLinkToken(ctx context.Context, userID, token string, chatID int64) (bool, error) {
 	return a.store.ConsumeLinkToken(ctx, userID, token, chatID)
-}
-
-// redisAddrFromURL extracts the host:port from a redis URL. The bot
-// and the dispatcher need a raw address to construct a go-redis client;
-// the URL form is parsed once at startup.
-func redisAddrFromURL(raw string) string {
-	// Strip the scheme.
-	for _, prefix := range []string{"redis://", "rediss://"} {
-		if len(raw) > len(prefix) && raw[:len(prefix)] == prefix {
-			raw = raw[len(prefix):]
-			break
-		}
-	}
-	// Strip userinfo.
-	if i := indexByte(raw, '@'); i >= 0 {
-		raw = raw[i+1:]
-	}
-	// Strip path and query.
-	if i := indexByte(raw, '/'); i >= 0 {
-		raw = raw[:i]
-	}
-	if i := indexByte(raw, '?'); i >= 0 {
-		raw = raw[:i]
-	}
-	return raw
-}
-
-func indexByte(s string, c byte) int {
-	for i := 0; i < len(s); i++ {
-		if s[i] == c {
-			return i
-		}
-	}
-	return -1
 }
