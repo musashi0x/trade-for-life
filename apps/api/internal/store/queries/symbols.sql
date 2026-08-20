@@ -18,6 +18,13 @@ LIMIT $2;
 -- name: CountEligibleSymbols :one
 SELECT COUNT(*) FROM symbols WHERE eligible;
 
+-- name: GetSymbolPriceChange24h :one
+-- Returns the 24h price-change percent for a single symbol, used by the
+-- Telegram dispatcher to populate the "%" line of the alert message. The
+-- universe snapshot the worker refreshes is the source of truth; an
+-- extra Binance call would defeat the point of having a shared cache.
+SELECT price_change_percent_24h FROM symbols WHERE symbol = $1;
+
 -- name: UpsertSymbol :exec
 INSERT INTO symbols (
     symbol, base_asset, quote_asset, quote_volume_24h,

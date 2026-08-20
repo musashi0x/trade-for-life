@@ -78,3 +78,18 @@ func (s *MarketStore) IsEligible(ctx context.Context, symbol string) (bool, erro
 	}
 	return row.Eligible, nil
 }
+
+// PriceChangePercent24h returns the symbol's 24h change from the universe
+// snapshot. Used by the Telegram dispatcher to populate the "%" line of
+// the alert message; reading from the snapshot avoids an extra Binance
+// call on every crossover event.
+func (s *MarketStore) PriceChangePercent24h(ctx context.Context, symbol string) (float64, error) {
+	v, err := s.queries.GetSymbolPriceChange24h(ctx, symbol)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("get symbol 24h change: %w", err)
+	}
+	return v, nil
+}

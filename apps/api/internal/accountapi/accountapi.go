@@ -17,6 +17,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/auth"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/binance"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/store/dbgen"
 )
 
 // Store is the per-account surface these endpoints need.
@@ -27,6 +28,10 @@ type Store interface {
 	ReplaceWatchlist(ctx context.Context, owner string, symbols []string) error
 	Settings(ctx context.Context, owner string) (account.Settings, bool, error)
 	SaveSettings(ctx context.Context, owner string, settings account.Settings) (account.Settings, error)
+	// WatchlistWithDirection returns the watchlist joined with the
+	// per-symbol Telegram direction preference. The web app's settings
+	// page renders the direction control without a second request.
+	WatchlistWithDirection(ctx context.Context, owner string) ([]dbgen.ListWatchlistRow, error)
 }
 
 // Options configures the handlers.
@@ -62,12 +67,24 @@ func (h *Handlers) Register(g *echo.Group) {
 }
 
 // WatchlistResponse is the shape of the watchlist endpoints.
+//
+// Symbols is kept for backward compatibility with the web app's existing
+// list renderer. Rows is the new shape: every symbol with its Telegram
+// direction preference, ready for the settings page's per-row direction
+// control without a second request.
 type WatchlistResponse struct {
-	Symbols []string `json:"symbols"`
-	Count   int      `json:"count"`
-	// Max is returned so the client can present the cap without hardcoding a second copy
-	// of it that can drift from the server's.
-	Max int `json:"max"`
+	Symbols []string                `json:"symbols"`
+	Rows    []WatchlistResponseRow  `json:"rows"`
+	Count   int                     `json:"count"`
+	Max     int                     `json:"max"`
+}
+
+// WatchlistResponseRow is one symbol on the watchlist plus its Telegram
+// direction. The web app's watchlist table renders an inline direction
+// select; the settings page also uses this shape for its direction table.
+type WatchlistResponseRow struct {
+	Symbol             string `json:"symbol"`
+	TelegramDirection  string `json:"telegramDirection"`
 }
 
 // SettingsResponse is the shape of the settings endpoints.
@@ -84,11 +101,20 @@ func (h *Handlers) GetWatchlist(c echo.Context) error {
 		return err
 	}
 
-	symbols, err := h.store.Watchlist(c.Request().Context(), owner)
+	rows, err := h.store.WatchlistWithDirection(c.Request().Context(), owner)
 	if err != nil {
 		return httpx.Internal(err)
 	}
-	return c.JSON(http.StatusOK, watchlistResponse(symbols))
+	symbols := make([]string, 0, len(rows))
+	respRows := make([]WatchlistResponseRow, 0, len(rows))
+	for _, r := range rows {
+		symbols = append(symbols, r.Symbol)
+		respRows = append(respRows, WatchlistResponseRow{
+			Symbol:            r.Symbol,
+			TelegramDirection: r.TelegramDirection,
+		})
+	}
+	return c.JSON(http.StatusOK, watchlistResponseFull(symbols, respRows))
 }
 
 type replaceWatchlistRequest struct {
@@ -234,6 +260,26 @@ func watchlistResponse(symbols []string) WatchlistResponse {
 	}
 	return WatchlistResponse{
 		Symbols: symbols,
+		Rows:    []WatchlistResponseRow{},
+		Count:   len(symbols),
+		Max:     account.WatchlistMaxSymbols,
+	}
+}
+
+// watchlistResponseFull is the GetWatchlist response shape: the legacy
+// Symbols slice for the list renderer plus the per-symbol Rows with
+// Telegram direction for the settings page. The two are kept in sync so
+// a UI that only reads Symbols keeps working.
+func watchlistResponseFull(symbols []string, rows []WatchlistResponseRow) WatchlistResponse {
+	if symbols == nil {
+		symbols = []string{}
+	}
+	if rows == nil {
+		rows = []WatchlistResponseRow{}
+	}
+	return WatchlistResponse{
+		Symbols: symbols,
+		Rows:    rows,
 		Count:   len(symbols),
 		Max:     account.WatchlistMaxSymbols,
 	}

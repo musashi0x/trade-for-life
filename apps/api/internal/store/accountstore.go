@@ -29,11 +29,22 @@ func NewAccountStore(db *DB) *AccountStore {
 
 // Watchlist returns the account's watched symbols, sorted.
 func (s *AccountStore) Watchlist(ctx context.Context, owner string) ([]string, error) {
-	symbols, err := s.queries.ListWatchlist(ctx, owner)
+	rows, err := s.queries.ListWatchlist(ctx, owner)
 	if err != nil {
 		return nil, fmt.Errorf("list watchlist: %w", err)
 	}
-	return symbols, nil
+	out := make([]string, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.Symbol)
+	}
+	return out, nil
+}
+
+// WatchlistWithDirection returns the account's watched symbols with the
+// per-symbol Telegram direction preference. Used by the handler that
+// serves GET /v1/watchlist to the web app's settings page.
+func (s *AccountStore) WatchlistWithDirection(ctx context.Context, owner string) ([]dbgen.ListWatchlistRow, error) {
+	return s.queries.ListWatchlist(ctx, owner)
 }
 
 // AddWatchlistSymbol adds a symbol, reporting whether the account is already at its cap.
@@ -62,7 +73,11 @@ func (s *AccountStore) AddWatchlistSymbol(
 		if err != nil {
 			return false, false, fmt.Errorf("list watchlist: %w", err)
 		}
-		if !contains(existing, symbol) {
+		existingSymbols := make([]string, 0, len(existing))
+		for _, r := range existing {
+			existingSymbols = append(existingSymbols, r.Symbol)
+		}
+		if !contains(existingSymbols, symbol) {
 			return false, true, nil
 		}
 	}
@@ -108,13 +123,17 @@ func (s *AccountStore) ReplaceWatchlist(ctx context.Context, owner string, symbo
 	if err != nil {
 		return fmt.Errorf("list watchlist: %w", err)
 	}
+	existingSymbols := make([]string, 0, len(existing))
+	for _, r := range existing {
+		existingSymbols = append(existingSymbols, r.Symbol)
+	}
 
 	desired := make(map[string]struct{}, len(symbols))
 	for _, symbol := range symbols {
 		desired[symbol] = struct{}{}
 	}
 
-	for _, symbol := range existing {
+	for _, symbol := range existingSymbols {
 		if _, keep := desired[symbol]; keep {
 			continue
 		}
@@ -152,6 +171,56 @@ func (s *AccountStore) Settings(ctx context.Context, owner string) (account.Sett
 		return account.Settings{}, false, fmt.Errorf("get user settings: %w", err)
 	}
 	return settingsFromRow(row), true, nil
+}
+
+// EnsureUserSettings makes sure a user_settings row exists for the owner.
+//
+// The user_settings table is the FK target for telegram_link,
+// telegram_opt_out, and telegram_watchlist_direction, so any write to
+// those tables needs a settings row to exist first. A signed-in user
+// who has never visited the settings page would otherwise be unable to
+// link a Telegram account, which is the entry point to the Telegram
+// delivery channel.
+//
+// The function is idempotent: it checks for an existing row first, and
+// only inserts when none is found. The default values mirror the test
+// seed in apps/api/internal/store/telegramstore_integration_test.go
+// and the package's account.DefaultSettings().
+//
+// This is the lazy-seed path: the alternative is a Clerk webhook that
+// listens for user.created and inserts the row eagerly. The webhook
+// path is the right answer at scale (avoids a race between two
+// concurrent first-time writes) but adds a public endpoint plus
+// signature verification; for the MVP the lazy seed is the right
+// trade-off.
+func (s *AccountStore) EnsureUserSettings(ctx context.Context, owner string) error {
+	exists, err := s.queries.HasUserSettings(ctx, owner)
+	if err != nil {
+		return fmt.Errorf("check user settings: %w", err)
+	}
+	if exists {
+		return nil
+	}
+	defaults := account.DefaultSettings()
+	_, err = s.queries.UpsertUserSettings(ctx, dbgen.UpsertUserSettingsParams{
+		ClerkUserID:          owner,
+		EmaPeriods:           int32Slice(defaults.EmaPeriods),
+		FormationWindow:      int32(defaults.FormationWindow),
+		TouchThreshold:       defaults.TouchThreshold,
+		EnabledTimeframes:    timeframeStrings(defaults.EnabledTimeframes),
+		MinAlignedTimeframes: int32(defaults.MinAlignedTimeframes),
+		AnchorTimeframe:      string(defaults.AnchorTimeframe),
+		CrossAlertTimeframes: timeframeStrings(defaults.CrossAlertTimeframes),
+		MinQuoteVolume24h:    defaults.MinQuoteVolume24h,
+		AlertsWatchlistOnly:  defaults.AlertsWatchlistOnly,
+		AlertCooldownMs:      int32(defaults.AlertCooldownMs),
+		Muted:                defaults.Muted,
+		NotificationsEnabled: defaults.NotificationsEnabled,
+	})
+	if err != nil {
+		return fmt.Errorf("seed user settings: %w", err)
+	}
+	return nil
 }
 
 // SaveSettings writes the account's settings and returns what was stored.

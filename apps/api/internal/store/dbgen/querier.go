@@ -11,8 +11,23 @@ import (
 )
 
 type Querier interface {
+	// Single-symbol add, used by the diff in the API's PUT /v1/telegram/opt-out handler.
+	AddOptOut(ctx context.Context, arg AddOptOutParams) error
 	AddWatchlistSymbol(ctx context.Context, arg AddWatchlistSymbolParams) error
+	// Atomic claim-and-update: the bot's /start handler runs this to swap the token for
+	// the chat_id in a single statement. WHERE link_token = $2 keeps a stale or stolen
+	// token from completing the link.
+	//
+	// This statement is also the one place that re-activates a revoked link: clearing
+	// revoked_at here keeps the claim atomic, so a crash can never leave a row that is
+	// linked (chat_id set) but still filtered out by the dispatcher (revoked_at set).
+	// There is deliberately no `chat_id IS NULL` guard: a revoke leaves chat_id in
+	// place, and guarding on it would make every re-link fail. Freshness is carried by
+	// link_token, which is one-time and expires from Redis after ten minutes.
+	ConsumeTelegramLinkToken(ctx context.Context, arg ConsumeTelegramLinkTokenParams) (ConsumeTelegramLinkTokenRow, error)
 	CountEligibleSymbols(ctx context.Context) (int64, error)
+	// Used to enforce the 500-symbol cap before the diff is applied.
+	CountOptOut(ctx context.Context, clerkUserID string) (int64, error)
 	CountScanResults(ctx context.Context) (int64, error)
 	// Suppressed rows are excluded: a suppressed alert is by definition one the user was never
 	// shown, and counting it as unread would put a badge on something muting was meant to
@@ -35,12 +50,30 @@ type Querier interface {
 	// introduce their endpoints. These exist so the generated package is real from the start
 	// rather than an empty placeholder.
 	GetSymbol(ctx context.Context, symbol string) (Symbol, error)
+	// Returns the 24h price-change percent for a single symbol, used by the
+	// Telegram dispatcher to populate the "%" line of the alert message. The
+	// universe snapshot the worker refreshes is the source of truth; an
+	// extra Binance call would defeat the point of having a shared cache.
+	GetSymbolPriceChange24h(ctx context.Context, symbol string) (float64, error)
+	// Queries backing the Telegram delivery channel.
+	//
+	// The three tables — telegram_link, telegram_opt_out, telegram_watchlist_direction —
+	// are all read by the dispatcher (per-event join) and written by the API (link flow,
+	// opt-out editor, watchlist direction selector). The detector does not call any of
+	// these; it only emits the cross+confirm event onto Redis.
+	// Returns the link row for a single user. chat_id is NULL while the user has never
+	// started the bot, and revoked_at is non-NULL after a revoke (the row is kept so a
+	// re-link re-uses it).
+	GetTelegramLink(ctx context.Context, clerkUserID string) (GetTelegramLinkRow, error)
 	// Queries backing per-account scanner settings.
 	//
 	// Every one of these is scoped by clerk_user_id in the statement itself rather than by the
 	// caller remembering to filter. A query that could return another account's row is one
 	// forgotten WHERE clause away from being a data leak, so the constraint lives here.
 	GetUserSettings(ctx context.Context, clerkUserID string) (UserSetting, error)
+	// Returns one row per watchlist symbol. Rows that exist carry the user's choice; rows
+	// that don't exist default to BOTH, which the dispatcher implements with COALESCE.
+	GetWatchlistDirection(ctx context.Context, arg GetWatchlistDirectionParams) (GetWatchlistDirectionRow, error)
 	// Used by the first-sign-in migration to tell "never saved anything" from "saved and then
 	// cleared", which the prompt must not conflate.
 	HasUserSettings(ctx context.Context, clerkUserID string) (bool, error)
@@ -54,6 +87,11 @@ type Querier interface {
 	// is what history is ordered and expired by, and a writer with a skewed clock supplying its
 	// own would reorder a user's feed and hide rows behind the retention cutoff early.
 	InsertAlert(ctx context.Context, arg InsertAlertParams) (Alert, error)
+	// Returns the watchlist row, or no rows if the symbol is not on the user's
+	// watchlist. The handler uses this to validate PUT
+	// /v1/watchlist/:symbol/telegram-direction: a direction set on a non-watchlist
+	// symbol would silently never fire, so the API refuses the request.
+	IsWatchlistSymbol(ctx context.Context, arg IsWatchlistSymbolParams) (string, error)
 	// One page of history, newest first.
 	//
 	// The keyset is (fired_at, id) — the sort key itself, compared as a row. Paginating on a
@@ -68,11 +106,38 @@ type Querier interface {
 	// sharded.
 	ListAlerts(ctx context.Context, arg ListAlertsParams) ([]Alert, error)
 	ListEligibleSymbols(ctx context.Context, arg ListEligibleSymbolsParams) ([]Symbol, error)
+	// Returns every symbol the user has muted for GENERAL_CROSSOVER, sorted for stable
+	// UI rendering.
+	ListOptOut(ctx context.Context, clerkUserID string) ([]ListOptOutRow, error)
 	// Reads the whole screener. The set is a few hundred rows, so it is returned in one query
 	// and filtered per account in the API rather than paginated — pagination over a list the
 	// client re-sorts locally would just move the sort server-side without saving anything.
 	ListScanResults(ctx context.Context) ([]ScanResult, error)
-	ListWatchlist(ctx context.Context, clerkUserID string) ([]string, error)
+	// The dispatcher's per-event join. For a CROSSOVER_CONFIRMED event with the given
+	// (symbol, direction), returns one row per user that should receive a Telegram
+	// message, with the chat_id and the alert kind (GENERAL or WATCHLIST).
+	//
+	// A user gets a GENERAL row when:
+	//   - their link is active (chat_id NOT NULL, revoked_at IS NULL), and
+	//   - the symbol is not on their opt-out list.
+	//
+	// A user gets a WATCHLIST row when:
+	//   - their link is active, and
+	//   - the symbol is on their watchlist, and
+	//   - the per-symbol direction matches the event's direction (or is BOTH).
+	// The opt-out table is intentionally NOT consulted for the watchlist path; the user
+	// flagged the symbol and the opt-out would be contradictory.
+	//
+	// UNION dedupes the (user, kind) pair: a user with the symbol on both their watchlist
+	// and the universe gets exactly two rows, one per kind. Distinct is the safety net.
+	ListTelegramDeliveryTargets(ctx context.Context, arg ListTelegramDeliveryTargetsParams) ([]ListTelegramDeliveryTargetsRow, error)
+	// Returns one row per watchlist symbol, joined with the per-symbol Telegram
+	// direction preference. The COALESCE keeps the BOTH default visible to the
+	// web app: a row with no entry in telegram_watchlist_direction reads as
+	// BOTH, which the contract type expects for a freshly added symbol.
+	ListWatchlist(ctx context.Context, clerkUserID string) ([]ListWatchlistRow, error)
+	// All of a user's per-symbol direction rows, used by the web app's settings page.
+	ListWatchlistDirections(ctx context.Context, clerkUserID string) ([]ListWatchlistDirectionsRow, error)
 	// Queries backing live stream subscriptions.
 	// Returns one row per watched symbol per account, carrying that account's enabled
 	// timeframes. Accounts that have never saved settings fall back to the default set rather
@@ -88,6 +153,13 @@ type Querier interface {
 	// reference them still resolve.
 	MarkSymbolsIneligible(ctx context.Context, dollar_1 []string) error
 	RemoveWatchlistSymbol(ctx context.Context, arg RemoveWatchlistSymbolParams) error
+	// Replaces the user's opt-out list wholesale. The API diffs the incoming list against
+	// the existing one and runs the right INSERT/DELETE pairs in a transaction; this query
+	// is the DELETE used inside that transaction.
+	ReplaceOptOut(ctx context.Context, clerkUserID string) error
+	// Sets revoked_at to the current time. The row is kept so a re-link re-uses it; the
+	// dispatcher's join filters out rows with a non-NULL revoked_at.
+	RevokeTelegramLink(ctx context.Context, clerkUserID string) error
 	// Taken by the sweep so that several API replicas running the same ticker do not delete the
 	// same rows at once. Transaction-scoped, so a replica that dies mid-sweep releases it.
 	TryAlertRetentionLock(ctx context.Context, lockKey int64) (bool, error)
@@ -98,10 +170,17 @@ type Querier interface {
 	// is per-account.
 	UpsertScanResult(ctx context.Context, arg UpsertScanResultParams) error
 	UpsertSymbol(ctx context.Context, arg UpsertSymbolParams) error
+	// Used by the link flow: the user calls POST /v1/telegram/link to mint a token, and
+	// this writes the token to the row. ON CONFLICT keeps the user to a single row even
+	// if a previous revoke left one behind.
+	UpsertTelegramLink(ctx context.Context, arg UpsertTelegramLinkParams) error
 	// Insert-or-replace: settings are a single document per account, so a partial update is
 	// expressed by the caller reading, merging, and writing the whole row. That keeps the
 	// database from having to encode which subsets are valid together.
 	UpsertUserSettings(ctx context.Context, arg UpsertUserSettingsParams) (UserSetting, error)
+	// Single-symbol upsert. Validated at the API layer (must be one of UP_ONLY, DOWN_ONLY,
+	// BOTH); the database CHECK constraint is the second line of defence.
+	UpsertWatchlistDirection(ctx context.Context, arg UpsertWatchlistDirectionParams) error
 }
 
 var _ Querier = (*Queries)(nil)

@@ -105,6 +105,25 @@ type Config struct {
 	// working default: an unset retention would mean unbounded growth, which is not a
 	// sensible thing to fall back to.
 	AlertRetention time.Duration
+
+	// Telegram delivery channel. TelegramEnabled is the feature flag — when false the
+	// dispatcher binary is a no-op and the API returns 503 on link endpoints, which lets us
+	// ship the schema and the migration before the bot is approved by BotFather.
+	//
+	// TelegramBotToken is the bot's secret. It is optional everywhere; an empty token with
+	// TelegramEnabled=true is the misconfiguration that logging.RedactURL's neighbour in
+	// the logging package redacts before any value can reach a log line.
+	//
+	// TelegramBotUsername is the @handle without the leading @, used to build deep links of
+	// the form https://t.me/<username>?start=<token>.
+	//
+	// TelegramDispatchRatePerSecond is the process-local global rate-limit ceiling for
+	// outbound messages, kept below Telegram's 30/s global limit so a second dispatcher
+	// instance could be added without a coordinated cluster counter.
+	TelegramEnabled              bool
+	TelegramBotToken             string
+	TelegramBotUsername          string
+	TelegramDispatchRatePerSecond int
 }
 
 // AuthEnabled reports whether the authenticated endpoints can be served.
@@ -143,6 +162,14 @@ func (c *Config) LogValue() slog.Value {
 		slog.Int("clerk_authorized_parties", len(c.ClerkAuthorizedParties)),
 		slog.Int("account_rate_limit_per_minute", c.AccountRateLimitPerMinute),
 		slog.Int64("alert_retention_hours", int64(c.AlertRetention/time.Hour)),
+		slog.Bool("telegram_enabled", c.TelegramEnabled),
+		// The token is intentionally not logged: the slog handler in package logging
+		// would also redact it under the `telegram_bot_token` key, but emitting the key at
+		// all is the leak we are guarding against. A boolean "configured" is enough to
+		// diagnose the deployment.
+		slog.Bool("telegram_bot_configured", c.TelegramBotToken != ""),
+		slog.String("telegram_bot_username", c.TelegramBotUsername),
+		slog.Int("telegram_dispatch_rate_per_sec", c.TelegramDispatchRatePerSecond),
 	)
 }
 
@@ -228,6 +255,31 @@ func Load(service string) (*Config, error) {
 		problems = append(problems, err.Error())
 	} else {
 		cfg.AlertRetention = time.Duration(retentionDays) * 24 * time.Hour
+	}
+
+	// Telegram delivery. All four settings are optional: an unset bot token is a
+	// valid configuration for a deployment that has not yet registered a bot, and the
+	// dispatcher binary reacts to an empty token by logging `telegram.disabled` and
+	// exiting 0. TELEGRAM_ENABLED=false is the explicit feature-flag off switch used
+	// during staged rollouts.
+	cfg.TelegramEnabled = strings.EqualFold(os.Getenv("TELEGRAM_ENABLED"), "true")
+	cfg.TelegramBotToken = os.Getenv("TELEGRAM_BOT_TOKEN")
+	cfg.TelegramBotUsername = strings.TrimPrefix(os.Getenv("TELEGRAM_BOT_USERNAME"), "@")
+
+	telegramRate, err := positiveInt("TELEGRAM_DISPATCH_RATE_PER_SEC", 25)
+	if err != nil {
+		problems = append(problems, err.Error())
+	} else {
+		cfg.TelegramDispatchRatePerSecond = telegramRate
+	}
+
+	// A non-empty token with TELEGRAM_ENABLED=false is the misconfiguration we want to
+	// catch: a token was provisioned but the feature flag is still off, which usually
+	// means the deploy order is wrong. We warn rather than refuse so a developer can
+	// iterate without restarting the API.
+	if cfg.TelegramBotToken != "" && !cfg.TelegramEnabled {
+		fmt.Fprintf(os.Stderr,
+			"WARN: TELEGRAM_BOT_TOKEN is set but TELEGRAM_ENABLED=false; dispatcher will not send\n")
 	}
 
 	cfg.ClerkSecretKey = os.Getenv("CLERK_SECRET_KEY")

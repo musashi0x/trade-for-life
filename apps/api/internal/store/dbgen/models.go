@@ -53,6 +53,29 @@ type Symbol struct {
 	UpdatedAt             pgtype.Timestamptz
 }
 
+type TelegramLink struct {
+	ClerkUserID string
+	ChatID      *int64
+	LinkToken   *string
+	LinkedAt    pgtype.Timestamptz
+	RevokedAt   pgtype.Timestamptz
+	CreatedAt   pgtype.Timestamptz
+	UpdatedAt   pgtype.Timestamptz
+}
+
+type TelegramOptOut struct {
+	ClerkUserID string
+	Symbol      string
+	CreatedAt   pgtype.Timestamptz
+}
+
+type TelegramWatchlistDirection struct {
+	ClerkUserID string
+	Symbol      string
+	Direction   string
+	UpdatedAt   pgtype.Timestamptz
+}
+
 type UserSetting struct {
 	ClerkUserID          string
 	EmaPeriods           []int32
