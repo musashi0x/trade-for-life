@@ -1,6 +1,7 @@
 'use client';
 
 // `Show` replaced the v6 `SignedIn`/`SignedOut` components in @clerk/nextjs v7.
+import Link from 'next/link';
 import { Show, SignInButton, SignUpButton, UserButton } from '@clerk/nextjs';
 
 /**
@@ -37,6 +38,12 @@ export function AccountBar() {
 
       <Show when="signed-in">
         <span className="text-[var(--color-text-muted)]">Watchlist synced</span>
+        <Link
+          href="/settings/telegram"
+          className="rounded border border-[var(--color-border-subtle)] px-2 py-1 hover:bg-[var(--color-surface-hover)]"
+        >
+          Cài đặt Telegram
+        </Link>
         <UserButton />
       </Show>
     </div>
