@@ -33,10 +33,10 @@ UPDATE telegram_link
 SET chat_id    = $3,
     link_token = NULL,
     linked_at  = NOW(),
+    revoked_at = NULL,
     updated_at = NOW()
 WHERE clerk_user_id = $1
   AND link_token    = $2
-  AND chat_id       IS NULL
 RETURNING clerk_user_id, chat_id, linked_at
 `
 
@@ -55,6 +55,13 @@ type ConsumeTelegramLinkTokenRow struct {
 // Atomic claim-and-update: the bot's /start handler runs this to swap the token for
 // the chat_id in a single statement. WHERE link_token = $2 keeps a stale or stolen
 // token from completing the link.
+//
+// This statement is also the one place that re-activates a revoked link: clearing
+// revoked_at here keeps the claim atomic, so a crash can never leave a row that is
+// linked (chat_id set) but still filtered out by the dispatcher (revoked_at set).
+// There is deliberately no `chat_id IS NULL` guard: a revoke leaves chat_id in
+// place, and guarding on it would make every re-link fail. Freshness is carried by
+// link_token, which is one-time and expires from Redis after ten minutes.
 func (q *Queries) ConsumeTelegramLinkToken(ctx context.Context, arg ConsumeTelegramLinkTokenParams) (ConsumeTelegramLinkTokenRow, error) {
 	row := q.db.QueryRow(ctx, consumeTelegramLinkToken, arg.ClerkUserID, arg.LinkToken, arg.ChatID)
 	var i ConsumeTelegramLinkTokenRow

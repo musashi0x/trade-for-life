@@ -11,6 +11,13 @@ import { useTelegramClient } from '@/hooks/useTelegramClient';
 import { useAccountClient } from '@/hooks/useAccountClient';
 import { ApiError, MarketDataClient } from '@/lib/api/marketData';
 import type { WatchlistRow } from '@trade-for-life/contracts';
+import { Select, type SelectOption } from '@/components/ui/Select';
+
+const DIRECTION_OPTIONS: readonly SelectOption<WatchlistDirection>[] = [
+  { value: 'BOTH', label: 'Cả hai' },
+  { value: 'UP_ONLY', label: 'Chỉ TĂNG' },
+  { value: 'DOWN_ONLY', label: 'Chỉ GIẢM' },
+];
 
 /**
  * The Telegram settings page is three sections:
@@ -228,7 +235,7 @@ export default function TelegramSettingsPage() {
       </Section>
 
       <Section title="2. Cặp tắt thông báo chung">
-        <p className="text-sm opacity-70 mb-2">
+        <p className="text-sm text-[var(--color-text-muted)] mb-2">
           Bạn sẽ không nhận cảnh báo cho các cặp này trên khung 1H, 4H, 1D. Watchlist vẫn
           nhận bình thường nếu bạn đã đánh dấu cặp đó.
         </p>
@@ -243,7 +250,7 @@ export default function TelegramSettingsPage() {
       </Section>
 
       <Section title="3. Hướng cho watchlist">
-        <p className="text-sm opacity-70 mb-2">
+        <p className="text-sm text-[var(--color-text-muted)] mb-2">
           Mỗi cặp trong watchlist có thể chỉ nhận cảnh báo TĂNG, GIẢM, hoặc CẢ HAI.
         </p>
         <WatchlistDirections
@@ -288,7 +295,7 @@ function LinkStatus({
   onRevokeLink: () => void;
 }) {
   if (!status) {
-    return <p className="text-sm opacity-70">Đang tải trạng thái…</p>;
+    return <p className="text-sm text-[var(--color-text-muted)]">Đang tải trạng thái…</p>;
   }
   if (!status.linked) {
     return (
@@ -296,28 +303,30 @@ function LinkStatus({
         <button
           onClick={onCreateLink}
           disabled={linking}
-          className="rounded-md bg-blue-600 px-4 py-2 text-white text-sm font-medium disabled:opacity-50"
+          className="rounded-md bg-[var(--color-accent)] px-4 py-2 text-white text-sm font-medium hover:bg-[var(--color-accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
         >
           {linking ? 'Đang chờ bạn bấm Start trong Telegram…' : 'Liên kết ngay'}
         </button>
-        <p className="text-xs opacity-60 mt-2">
+        <p className="text-xs text-[var(--color-text-dim)] mt-2">
           Mở Telegram, bấm Start, rồi quay lại đây. Trang sẽ tự cập nhật.
         </p>
-        {error && <p className="text-sm text-red-600 mt-2">{error}</p>}
+        {error && <p className="text-sm text-[var(--color-down)] mt-2">{error}</p>}
       </div>
     );
   }
   return (
     <div>
-      <p className="text-sm">
-        Đã liên kết: <span className="font-mono">{status.chatIdMasked}</span>
+      <p className="text-sm text-[var(--color-text-secondary)]">
+        Đã liên kết: <span className="font-mono text-[var(--color-text-primary)]">{status.chatIdMasked}</span>
         {status.linkedAt && (
-          <span className="opacity-60 ml-2">(từ {new Date(status.linkedAt).toLocaleString('vi-VN')})</span>
+          <span className="text-[var(--color-text-dim)] ml-2">
+            (từ {new Date(status.linkedAt).toLocaleString('vi-VN')})
+          </span>
         )}
       </p>
       <button
         onClick={onRevokeLink}
-        className="mt-2 rounded-md border border-red-300 px-3 py-1.5 text-sm text-red-600 hover:bg-red-50"
+        className="mt-2 rounded-md border border-[var(--color-down)] px-3 py-1.5 text-sm text-[var(--color-down)] hover:bg-[var(--color-surface-hover)]"
       >
         Huỷ liên kết
       </button>
@@ -356,39 +365,39 @@ function OptOutEditor({
 
   return (
     <div>
-      <div className="max-h-64 overflow-y-auto rounded border border-gray-200 dark:border-gray-700 divide-y divide-gray-100 dark:divide-gray-800">
+      <div className="max-h-64 overflow-y-auto rounded border border-[var(--color-border-subtle)] divide-y divide-[var(--color-hairline)]">
         {sortedUniverse.length === 0 ? (
-          <p className="p-3 text-sm opacity-60">Đang tải danh sách cặp…</p>
+          <p className="p-3 text-sm text-[var(--color-text-dim)]">Đang tải danh sách cặp…</p>
         ) : (
           sortedUniverse.map((s) => (
             <label
               key={s.symbol}
-              className="flex items-center gap-2 px-3 py-1.5 text-sm hover:bg-gray-50 dark:hover:bg-gray-800"
+              className="flex items-center gap-2 px-3 py-1.5 text-sm hover:bg-[var(--color-row-hover)]"
             >
               <input
                 type="checkbox"
                 checked={valueSet.has(s.symbol)}
                 onChange={() => toggle(s.symbol)}
               />
-              <span className="font-mono">{s.symbol}</span>
-              <span className="opacity-60 text-xs">
+              <span className="font-mono text-[var(--color-text-primary)]">{s.symbol}</span>
+              <span className="text-[var(--color-text-dim)] text-xs">
                 vol {formatVolume(s.quoteVolume24h)}
               </span>
             </label>
           ))
         )}
       </div>
-      <p className="text-xs opacity-60 mt-1">
+      <p className="text-xs text-[var(--color-text-dim)] mt-1">
         Đã chọn: {value.length} / 500
       </p>
       <button
         onClick={onSave}
         disabled={saving}
-        className="mt-2 rounded-md bg-blue-600 px-3 py-1.5 text-white text-sm font-medium disabled:opacity-50"
+        className="mt-2 rounded-md bg-[var(--color-accent)] px-3 py-1.5 text-white text-sm font-medium hover:bg-[var(--color-accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
       >
         {saving ? 'Đang lưu…' : 'Lưu'}
       </button>
-      {error && <p className="text-sm text-red-600 mt-2">{error}</p>}
+      {error && <p className="text-sm text-[var(--color-down)] mt-2">{error}</p>}
     </div>
   );
 }
@@ -404,7 +413,7 @@ function WatchlistDirections({
 }) {
   if (!watchlist || !watchlist.rows || watchlist.rows.length === 0) {
     return (
-      <p className="text-sm opacity-60">
+      <p className="text-sm text-[var(--color-text-dim)]">
         Watchlist của bạn đang trống. Đánh dấu cặp tiền từ bảng scanner trước.
       </p>
     );
@@ -412,27 +421,27 @@ function WatchlistDirections({
   return (
     <table className="w-full text-sm">
       <thead>
-        <tr className="text-left">
-          <th className="py-1">Cặp</th>
-          <th className="py-1">Hướng</th>
+        <tr className="text-left text-[var(--color-text-muted)]">
+          <th className="py-1 font-normal">Cặp</th>
+          <th className="py-1 font-normal">Hướng</th>
         </tr>
       </thead>
       <tbody>
         {watchlist.rows.map((row) => (
-          <tr key={row.symbol} className="border-t border-gray-100 dark:border-gray-800">
-            <td className="py-1 font-mono">{row.symbol}</td>
+          <tr key={row.symbol} className="border-t border-[var(--color-hairline)]">
+            <td className="py-1 font-mono text-[var(--color-text-primary)]">{row.symbol}</td>
             <td className="py-1">
-              <select
+              <Select
                 value={row.telegramDirection}
+                options={DIRECTION_OPTIONS}
+                onValueChange={(next) => onChange(row.symbol, next)}
+                label={`Hướng cho ${row.symbol}`}
                 disabled={saving === row.symbol}
-                onChange={(e) => onChange(row.symbol, e.target.value as WatchlistDirection)}
-                className="rounded border border-gray-300 dark:border-gray-700 px-2 py-1 text-sm"
-              >
-                <option value="BOTH">Cả hai</option>
-                <option value="UP_ONLY">Chỉ TĂNG</option>
-                <option value="DOWN_ONLY">Chỉ GIẢM</option>
-              </select>
-              {saving === row.symbol && <span className="ml-2 text-xs opacity-60">đang lưu…</span>}
+                size="md"
+              />
+              {saving === row.symbol && (
+                <span className="ml-2 text-xs text-[var(--color-text-dim)]">đang lưu…</span>
+              )}
             </td>
           </tr>
         ))}

@@ -21,6 +21,22 @@ The web app has a settings page at `/settings/telegram` with three sections:
    `Cả hai` (default), `Chỉ TĂNG`, or `Chỉ GIẢM`. The dispatcher uses this
    to filter the WATCHLIST_CROSSOVER stream per user.
 
+### Revoke and re-link
+
+"Huỷ liên kết" is not permanent. The `telegram_link` row survives a revoke —
+`revoked_at` is stamped and the dispatcher's target join skips the user, but
+`chat_id` and the link history stay. Pressing "Liên kết ngay" again mints a
+fresh token, and completing `/start` on that token re-activates the same row:
+the consume writes the new `chat_id`, stamps `linked_at`, and clears
+`revoked_at` in one statement. The user can re-link to a different Telegram
+account than before; the new `chat_id` replaces the old one.
+
+Revoking also deletes the outstanding link token from Redis, so a deep link
+opened moments before the revoke cannot complete afterwards. Minting a second
+token invalidates the first for the same reason — only one token per user is
+live at a time, and an abandoned link reports "Liên kết đã hết hạn" rather
+than silently linking later.
+
 A typical Vietnamese alert looks like:
 
 ```
@@ -119,6 +135,14 @@ GROUP BY symbol
 ORDER BY muted_by DESC
 LIMIT 10;
 
+-- Stuck links: a row that is both linked and revoked is normal after a
+-- revoke, and clears on the next successful /start. A row still in this
+-- state long after the user says they re-linked means the consume never
+-- matched — check that the token they used is the one on the row.
+SELECT clerk_user_id, chat_id, linked_at, revoked_at
+FROM telegram_link
+WHERE chat_id IS NOT NULL AND revoked_at IS NOT NULL;
+
 -- Which users have set a per-symbol direction other than BOTH?
 SELECT clerk_user_id, symbol, direction
 FROM telegram_watchlist_direction
@@ -132,3 +156,15 @@ redis-cli -u $REDIS_URL --scan --pattern 'tfl:tg:sent:*' | wc -l
 # Clear a stuck dedupe key so a re-run can send the alert again.
 redis-cli -u $REDIS_URL DEL tfl:tg:sent:user_abc:sha256:...
 ```
+
+## Testing against the local stack
+
+The integration tests (`go test -tags=integration ./internal/...` from
+`apps/api`) run against the docker-compose Postgres and Redis. They call the
+dispatcher's `handleEvent` directly rather than publishing to
+`tfl.alerts.cross`, and that is deliberate: Redis pub/sub is not scoped to a
+database, so a `telegram-dispatcher` process running on the same machine
+subscribes to the same channel, wins the per-user dedupe SETNX, and delivers a
+**real** Telegram message to every account linked in the local database. If
+you are writing a test that must exercise the pub/sub decode path, use
+miniredis (see `dispatcher_test.go`), not the shared local Redis.

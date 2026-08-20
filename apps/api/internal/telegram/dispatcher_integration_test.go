@@ -4,9 +4,12 @@ package telegram
 
 import (
 	"context"
-	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -49,14 +52,26 @@ func openTestStack(t *testing.T) (*pgxpool.Pool, *redis.Client, func()) {
 	if err := pool.Ping(context.Background()); err != nil {
 		t.Skipf("postgres ping failed: %v", err)
 	}
-	rdb := redis.NewClient(&redis.Options{Addr: testRedisURL})
+	// testRedisURL is a URL, and redis.Options.Addr is a host:port. Passing
+	// the URL straight through produced a client that could never connect,
+	// so every test in this file skipped instead of running. Parse it.
+	rOpts, err := redis.ParseURL(testRedisURL)
+	if err != nil {
+		t.Fatalf("parse redis url %q: %v", testRedisURL, err)
+	}
+	rdb := redis.NewClient(rOpts)
 	if err := rdb.Ping(context.Background()).Err(); err != nil {
 		t.Skipf("redis ping failed: %v", err)
 	}
-	return pool, rdb, func() {
+	// Close through t.Cleanup rather than the returned func: cleanups run
+	// LIFO and after the test's deferred calls, so a `defer cleanup()` that
+	// closed the pool here would run before seedUser's row deletion and
+	// leave test rows behind for the next run to trip over.
+	t.Cleanup(func() {
 		pool.Close()
 		_ = rdb.Close()
-	}
+	})
+	return pool, rdb, func() {}
 }
 
 // seedUser creates a user_settings row (the FK target of the
@@ -123,14 +138,22 @@ func TestDispatcher_DeliversToLinkedUser_Integration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list targets: %v", err)
 	}
-	if len(targets) != 1 {
-		t.Fatalf("expected 1 target, got %d", len(targets))
+	// Scope the assertion to this test's user: the join is global, so any
+	// other linked account in the local database is also a valid target.
+	var mine *store.DeliveryTarget
+	for i := range targets {
+		if targets[i].UserID == userID {
+			mine = &targets[i]
+		}
 	}
-	if targets[0].ChatID != chatID {
-		t.Errorf("chat id: got %d want %d", targets[0].ChatID, chatID)
+	if mine == nil {
+		t.Fatalf("expected %s to be a delivery target, got %d other targets", userID, len(targets))
 	}
-	if targets[0].Kind != "GENERAL" {
-		t.Errorf("kind: got %q want GENERAL", targets[0].Kind)
+	if mine.ChatID != chatID {
+		t.Errorf("chat id: got %d want %d", mine.ChatID, chatID)
+	}
+	if mine.Kind != "GENERAL" {
+		t.Errorf("kind: got %q want GENERAL", mine.Kind)
 	}
 
 	// Now run a real Dispatcher with a fake Client and a fake Prices
@@ -157,13 +180,16 @@ func TestDispatcher_DeliversToLinkedUser_Integration(t *testing.T) {
 		http:  &http.Client{Transport: captureTransport{c: fc}},
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { _ = d.Run(ctx); close(done) }()
-	defer func() { cancel(); <-done }()
+	ctx := context.Background()
 
-	// Publish an event. Use a fixed event_id so we can assert the
-	// dedupe key.
+	// Call handleEvent directly rather than publishing to the shared
+	// channel. tfl.alerts.cross is a real channel on the developer's local
+	// Redis: a telegram-dispatcher running on this machine subscribes to
+	// it, wins the per-user SETNX before this test's dispatcher sees the
+	// event, and delivers a real Telegram message to whatever accounts are
+	// linked in the local database. handleEvent is the whole delivery path
+	// minus the pub/sub decode, which dispatcher_test.go already covers
+	// against miniredis.
 	ev := &crossover.Event{
 		EventID:               "itest-" + userID,
 		Symbol:                "BTCUSDT",
@@ -176,25 +202,15 @@ func TestDispatcher_DeliversToLinkedUser_Integration(t *testing.T) {
 		Ema25AtConfirm:        66900,
 		DetectedAt:            time.Now().UTC().Format(time.RFC3339Nano),
 	}
-	b, _ := json.Marshal(ev)
-	if err := rdb.Publish(ctx, crossover.ChannelName, b).Err(); err != nil {
-		t.Fatalf("publish: %v", err)
-	}
 
-	// Wait for the dedupe key to land. 5s is generous.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		exists, _ := rdb.Exists(ctx, "tfl:tg:sent:"+userID+":"+ev.EventID).Result()
-		if exists > 0 {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
+	outcome := d.handleEvent(ctx, ev)
+	if outcome.Sent == 0 {
+		t.Fatalf("expected at least one send, got %+v", outcome)
 	}
-	exists, _ := rdb.Exists(ctx, "tfl:tg:sent:"+userID+":"+ev.EventID).Result()
-	if exists == 0 {
-		t.Fatal("dispatcher did not set dedupe key within deadline")
+	if exists, _ := rdb.Exists(ctx, "tfl:tg:sent:"+userID+":"+ev.EventID).Result(); exists == 0 {
+		t.Error("expected the per-user dedupe key to be set")
 	}
-	if fc.calls == 0 {
+	if fc.count() == 0 {
 		t.Error("expected SendMessage to be called at least once")
 	}
 
@@ -222,19 +238,53 @@ func (a *integrationStoreAdapter) ListDeliveryTargets(ctx context.Context, symbo
 	return out, nil
 }
 
-// captureClient counts SendMessage invocations. Defined here for the
-// captureTransport below.
+// captureClient records SendMessage invocations. Defined here for the
+// captureTransport below. The dispatcher sends from its own goroutines,
+// so the fields are mutex-guarded rather than read directly.
 type captureClient struct {
-	calls int
+	mu      sync.Mutex
+	calls   int
+	chatIDs []int64
 }
 
-// captureTransport is an http.RoundTripper that counts the call and
+func (c *captureClient) record(chatID int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls++
+	c.chatIDs = append(c.chatIDs, chatID)
+}
+
+func (c *captureClient) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls
+}
+
+func (c *captureClient) chats() []int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]int64, len(c.chatIDs))
+	copy(out, c.chatIDs)
+	return out
+}
+
+// captureTransport is an http.RoundTripper that records the call and
 // returns a fake 200 response. The dispatcher's Client uses this in
-// place of a real HTTP round trip.
+// place of a real HTTP round trip. The chat_id is pulled off the form
+// body so a test can assert which chat a message went to.
 type captureTransport struct{ c *captureClient }
 
 func (t captureTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	t.c.calls++
+	var chatID int64
+	if req.Body != nil {
+		if raw, err := io.ReadAll(req.Body); err == nil {
+			if form, err := url.ParseQuery(string(raw)); err == nil {
+				chatID, _ = strconv.ParseInt(form.Get("chat_id"), 10, 64)
+			}
+		}
+		_ = req.Body.Close()
+	}
+	t.c.record(chatID)
 	return &http.Response{
 		StatusCode: 200,
 		Body:       http.NoBody,
@@ -252,4 +302,138 @@ func (noopTransport) RoundTrip(*http.Request) (*http.Response, error) {
 		Body:       http.NoBody,
 		Header:     make(http.Header),
 	}, nil
+}
+
+// TestDispatcher_DeliversAfterRelink_Integration is the regression guard
+// for the revoke → re-link defect. Two things had to be true for a
+// re-linked user to hear from us again, and neither was: the consume had
+// to match a row whose chat_id was already populated by the first link,
+// and it had to clear revoked_at, which the dispatcher's target join
+// filters on. A unit test cannot cover this — the join and the UPDATE
+// predicate are both SQL.
+func TestDispatcher_DeliversAfterRelink_Integration(t *testing.T) {
+	pool, rdb, cleanup := openTestStack(t)
+	defer cleanup()
+	db := &store.DB{Pool: pool}
+	userID := seedUser(t, pool)
+
+	tgStore := store.NewTelegramStore(dbgen.New(pool))
+	marketStore := store.NewMarketStore(db)
+	ctxBG := context.Background()
+
+	if _, err := pool.Exec(ctxBG, `
+		INSERT INTO symbols (symbol, base_asset, quote_asset, quote_volume_24h,
+		                    last_price, price_change_percent_24h, eligible, updated_at)
+		VALUES ('BTCUSDT', 'BTC', 'USDT', 1000000, 67000, 2.5, true, NOW())
+		ON CONFLICT (symbol) DO NOTHING
+	`); err != nil {
+		t.Fatalf("seed symbol: %v", err)
+	}
+
+	// 1. First link.
+	firstChat := int64(111222333)
+	if err := tgStore.MintLinkToken(ctxBG, userID, "tok_first"); err != nil {
+		t.Fatalf("mint first: %v", err)
+	}
+	if ok, err := tgStore.ConsumeLinkToken(ctxBG, userID, "tok_first", firstChat); err != nil || !ok {
+		t.Fatalf("consume first: ok=%v err=%v", ok, err)
+	}
+
+	// 2. Revoke. The user must drop out of the delivery join.
+	if err := tgStore.RevokeLink(ctxBG, userID); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	targets, err := tgStore.ListDeliveryTargets(ctxBG, "BTCUSDT", "UP")
+	if err != nil {
+		t.Fatalf("list targets after revoke: %v", err)
+	}
+	for _, tg := range targets {
+		if tg.UserID == userID {
+			t.Fatal("a revoked user must not be a delivery target")
+		}
+	}
+
+	// 3. Re-link to a different chat.
+	secondChat := int64(444555666)
+	if err := tgStore.MintLinkToken(ctxBG, userID, "tok_second"); err != nil {
+		t.Fatalf("mint second: %v", err)
+	}
+	ok, err := tgStore.ConsumeLinkToken(ctxBG, userID, "tok_second", secondChat)
+	if err != nil {
+		t.Fatalf("consume second: %v", err)
+	}
+	if !ok {
+		t.Fatal("expected the re-link to succeed after a revoke")
+	}
+
+	targets, err = tgStore.ListDeliveryTargets(ctxBG, "BTCUSDT", "UP")
+	if err != nil {
+		t.Fatalf("list targets after re-link: %v", err)
+	}
+	var found bool
+	for _, tg := range targets {
+		if tg.UserID == userID {
+			found = true
+			if tg.ChatID != secondChat {
+				t.Errorf("chat id: got %d want %d", tg.ChatID, secondChat)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("expected the re-linked user to be a delivery target")
+	}
+
+	// 4. Run the dispatcher and confirm a real event reaches the new chat.
+	fc := &captureClient{}
+	d := NewDispatcher(DispatcherOptions{
+		Redis:            rdb,
+		Store:            &integrationStoreAdapter{store: tgStore},
+		Prices:           marketStore,
+		Logger:           slog.New(slog.NewTextHandler(testWriter{t}, nil)),
+		GlobalRatePerSec: 1000,
+	})
+	d.client = &Client{
+		token: "fake",
+		api:   "http://127.0.0.1:1",
+		http:  &http.Client{Transport: captureTransport{c: fc}},
+	}
+
+	// Direct handleEvent call: see the note in the test above — publishing
+	// to tfl.alerts.cross reaches any dispatcher running on this machine.
+	ev := &crossover.Event{
+		EventID:               "itest-relink-" + userID,
+		Symbol:                "BTCUSDT",
+		Timeframe:             "4h",
+		Direction:             "UP",
+		ConfirmClose:          67000,
+		ConfirmCandleOpenTime: time.Now().UTC().Format(time.RFC3339),
+		CrossCandleOpenTime:   time.Now().UTC().Format(time.RFC3339),
+		Ema7AtConfirm:         66990,
+		Ema25AtConfirm:        66900,
+		DetectedAt:            time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	dedupeKey := "tfl:tg:sent:" + userID + ":" + ev.EventID
+	t.Cleanup(func() { _ = rdb.Del(ctxBG, dedupeKey).Err() })
+
+	if outcome := d.handleEvent(ctxBG, ev); outcome.Sent == 0 {
+		t.Fatalf("expected the re-linked user to be delivered to, got %+v", outcome)
+	}
+	if exists, _ := rdb.Exists(ctxBG, dedupeKey).Result(); exists == 0 {
+		t.Error("expected the per-user dedupe key to be set")
+	}
+
+	var delivered bool
+	for _, c := range fc.chats() {
+		if c == secondChat {
+			delivered = true
+		}
+	}
+	if !delivered {
+		t.Fatalf("expected a message to the re-linked chat %d, got %v", secondChat, fc.chats())
+	}
+	for _, c := range fc.chats() {
+		if c == firstChat {
+			t.Errorf("message went to the pre-revoke chat %d", firstChat)
+		}
+	}
 }

@@ -103,8 +103,9 @@ func (s *TelegramStore) MintLinkToken(ctx context.Context, userID, token string)
 }
 
 // ConsumeLinkToken atomically swaps the token for a chat_id. Returns
-// (chatID, true, nil) on success, (0, false, nil) on a stale or wrong
-// token. The caller decides what to do with the second outcome; this method
+// (true, nil) on success, (false, nil) on a stale or wrong token.
+// A successful consume also clears revoked_at, so a user who revoked
+// and then linked again is delivered to by the dispatcher. The caller decides what to do with the second outcome; this method
 // does not log.
 func (s *TelegramStore) ConsumeLinkToken(ctx context.Context, userID, token string, chatID int64) (bool, error) {
 	tok := token
@@ -114,10 +115,12 @@ func (s *TelegramStore) ConsumeLinkToken(ctx context.Context, userID, token stri
 		ChatID:      &chatID,
 	})
 	if err != nil {
-		// sqlc returns sql.ErrNoRows when the WHERE did not match. That is a
+		// pgx returns pgx.ErrNoRows when the WHERE did not match. That is a
 		// legitimate "token stale or wrong" outcome, not a server error, so
-		// the caller wants (false, nil) rather than (false, err).
-		if err.Error() == "no rows in result set" {
+		// the caller wants (false, nil) rather than (false, err). Matching on
+		// the sentinel rather than the message string keeps this working if
+		// the driver ever rewords it; GetLink above does the same.
+		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil
 		}
 		return false, err
@@ -243,8 +246,8 @@ type DeliveryTarget struct {
 // the right set in a single round trip.
 func (s *TelegramStore) ListDeliveryTargets(ctx context.Context, symbol, direction string) ([]DeliveryTarget, error) {
 	rows, err := s.q.ListTelegramDeliveryTargets(ctx, dbgen.ListTelegramDeliveryTargetsParams{
-		Symbol:    symbol,
-		Column2:   direction,
+		Symbol:  symbol,
+		Column2: direction,
 	})
 	if err != nil {
 		return nil, err

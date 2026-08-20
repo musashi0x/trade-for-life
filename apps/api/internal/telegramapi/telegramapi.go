@@ -47,9 +47,15 @@ type Store interface {
 	EnsureUserSettings(ctx context.Context, userID string) error
 }
 
-// TokenMinter is the slice of the Telegram TokenStore the handlers need.
-type TokenMinter interface {
+// LinkTokens is the slice of the Telegram TokenStore the handlers need:
+// mint a one-time token to start a link, and drop any outstanding token
+// when the user revokes. Both halves belong to the same concrete object
+// (*telegram.TokenStore), so they are one interface rather than two —
+// splitting them would put two fields on Options pointing at the same
+// value.
+type LinkTokens interface {
 	Mint(ctx context.Context, userID string) (string, error)
+	Revoke(ctx context.Context, userID string) error
 }
 
 // BotNamer is the slice of the Telegram Bot the handlers need. It is
@@ -64,7 +70,7 @@ type BotNamer interface {
 // flag: when false, every link/status endpoint returns 503.
 type Options struct {
 	Store   Store
-	Tokens  TokenMinter
+	Tokens  LinkTokens
 	Bot     BotNamer
 	Enabled bool
 	Logger  *slog.Logger
@@ -73,7 +79,7 @@ type Options struct {
 // Handlers serves the /v1/telegram/* endpoints.
 type Handlers struct {
 	store   Store
-	tokens  TokenMinter
+	tokens  LinkTokens
 	bot     BotNamer
 	enabled bool
 	logger  *slog.Logger
@@ -160,6 +166,19 @@ func (h *Handlers) RevokeLink(c echo.Context) error {
 	owner, err := auth.Owner(c)
 	if err != nil {
 		return err
+	}
+
+	// Drop the Redis token before the database write, not after. A
+	// consume now clears revoked_at, so an outstanding token is a live
+	// re-link path: if this ran second and failed, the row would read as
+	// revoked while a token that could undo the revoke was still valid.
+	// In this order every failure is safe — a failed token delete leaves
+	// the link active and the caller retries, and a failed row update
+	// leaves only a dead token behind.
+	if h.tokens != nil {
+		if err := h.tokens.Revoke(c.Request().Context(), owner); err != nil {
+			return httpx.Internal(err)
+		}
 	}
 	if err := h.store.RevokeLink(c.Request().Context(), owner); err != nil {
 		return httpx.Internal(err)

@@ -3,6 +3,7 @@ package telegramapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -118,12 +119,26 @@ type limitError struct{}
 
 func (e *limitError) Error() string { return "opt_out_limit_exceeded" }
 
-// fakeMinter is a TokenMinter that returns a fixed token. The token's
+// fakeMinter is a LinkTokens that returns a fixed token. The token's
 // value does not need to be cryptographically random in the test.
-type fakeMinter struct{ token string }
+// revoked records the users whose tokens were dropped, so the revoke
+// test can assert the handler cleared Redis as well as the row.
+type fakeMinter struct {
+	token     string
+	revoked   []string
+	revokeErr error
+}
 
 func (f *fakeMinter) Mint(ctx context.Context, userID string) (string, error) {
 	return f.token, nil
+}
+
+func (f *fakeMinter) Revoke(ctx context.Context, userID string) error {
+	if f.revokeErr != nil {
+		return f.revokeErr
+	}
+	f.revoked = append(f.revoked, userID)
+	return nil
 }
 
 // withUser is a small helper to set the Clerk user_id on the request
@@ -248,6 +263,12 @@ func TestRevokeLink(t *testing.T) {
 	}
 	if f.links["user_1"].RevokedAt == nil {
 		t.Error("expected revoked_at to be set")
+	}
+	// The handler must also drop any outstanding Redis token: a consume
+	// clears revoked_at, so a live token would be a path back to a
+	// linked state the user just asked us to end.
+	if len(m.revoked) != 1 || m.revoked[0] != "user_1" {
+		t.Errorf("expected the user's link token to be revoked, got %v", m.revoked)
 	}
 }
 
@@ -445,5 +466,31 @@ func TestUpdateDirection_PerUserIsolation(t *testing.T) {
 	}
 	if got := f.direction["user_2|BTCUSDT"]; got != "DOWN_ONLY" {
 		t.Errorf("user_2 direction: got %q want DOWN_ONLY", got)
+	}
+}
+
+func TestRevokeLink_TokenCleanupFailureLeavesLinkActive(t *testing.T) {
+	f := newFakeStore()
+	chatID := int64(987654321)
+	f.links["user_1"] = &store.TelegramLink{ClerkUserID: "user_1", ChatID: &chatID}
+	m := &fakeMinter{revokeErr: errors.New("redis down")}
+	srv := newTestServer(t, f, m, true, "TradeForLifeBot")
+
+	req, _ := http.NewRequest(http.MethodDelete, srv.URL+"/v1/telegram/link", nil)
+	req.Header.Set("X-Test-User", "user_1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("status: got %d want 500", resp.StatusCode)
+	}
+	// The row must still be active. Reporting a revoke the user did not
+	// get is worse than asking them to retry: the token is still live,
+	// so a "revoked" row could be re-linked out from under them.
+	if f.links["user_1"].RevokedAt != nil {
+		t.Error("expected the link to stay active when token cleanup fails")
 	}
 }

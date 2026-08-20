@@ -36,6 +36,14 @@ func NewTokenStore(rdb *redis.Client) *TokenStore {
 	return &TokenStore{rdb: rdb, ttl: 10 * time.Minute}
 }
 
+// linkKey is the user -> token direction, used to find and invalidate a
+// user's outstanding token.
+func linkKey(userID string) string { return "tfl:tg:link:" + userID }
+
+// linkRevKey is the token -> user direction, used by the bot's /start
+// handler to resolve the user in one GET rather than a scan.
+func linkRevKey(token string) string { return "tfl:tg:linkrev:" + token }
+
 // Mint generates a random 32-byte hex token and stores it under
 // tfl:tg:link:<user_id> with the configured TTL. The token is returned
 // to the caller; the user_id is the value the bot will use to look it
@@ -50,9 +58,23 @@ func (t *TokenStore) Mint(ctx context.Context, userID string) (string, error) {
 		return "", err
 	}
 	token := hex.EncodeToString(buf)
+
+	// Invalidate the user's previous token, if one is still within its
+	// TTL. Overwriting tfl:tg:link:<user> alone would leave the old
+	// reverse key alive, so an abandoned link would still resolve a user
+	// and then fail the link_token check in Postgres — a correct refusal
+	// reported to the user with the wrong cause.
+	prev, err := t.Lookup(ctx, userID)
+	if err != nil {
+		return "", err
+	}
+
 	pipe := t.rdb.Pipeline()
-	pipe.Set(ctx, "tfl:tg:link:"+userID, token, t.ttl)
-	pipe.Set(ctx, "tfl:tg:linkrev:"+token, userID, t.ttl)
+	if prev != "" && prev != token {
+		pipe.Del(ctx, linkRevKey(prev))
+	}
+	pipe.Set(ctx, linkKey(userID), token, t.ttl)
+	pipe.Set(ctx, linkRevKey(token), userID, t.ttl)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return "", err
 	}
@@ -63,7 +85,7 @@ func (t *TokenStore) Mint(ctx context.Context, userID string) (string, error) {
 // no token is active. The bot calls this when /start arrives; a missing
 // token means the user clicked an old link and needs to regenerate.
 func (t *TokenStore) Lookup(ctx context.Context, userID string) (string, error) {
-	v, err := t.rdb.Get(ctx, "tfl:tg:link:"+userID).Result()
+	v, err := t.rdb.Get(ctx, linkKey(userID)).Result()
 	if errors.Is(err, redis.Nil) {
 		return "", nil
 	}
@@ -75,9 +97,27 @@ func (t *TokenStore) Lookup(ctx context.Context, userID string) (string, error) 
 // after a successful link.
 func (t *TokenStore) Consume(ctx context.Context, userID, token string) error {
 	pipe := t.rdb.Pipeline()
-	pipe.Del(ctx, "tfl:tg:link:"+userID)
-	pipe.Del(ctx, "tfl:tg:linkrev:"+token)
+	pipe.Del(ctx, linkKey(userID))
+	pipe.Del(ctx, linkRevKey(token))
 	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// Revoke drops the user's outstanding token, if any. The API calls this
+// when the user revokes their link, so a token minted moments before the
+// revoke cannot be used to complete a link afterwards. Revoking with no
+// token outstanding is a no-op.
+func (t *TokenStore) Revoke(ctx context.Context, userID string) error {
+	prev, err := t.Lookup(ctx, userID)
+	if err != nil {
+		return err
+	}
+	pipe := t.rdb.Pipeline()
+	pipe.Del(ctx, linkKey(userID))
+	if prev != "" {
+		pipe.Del(ctx, linkRevKey(prev))
+	}
+	_, err = pipe.Exec(ctx)
 	return err
 }
 
@@ -85,11 +125,11 @@ func (t *TokenStore) Consume(ctx context.Context, userID, token string) error {
 // process holds a single Bot and runs HandleUpdate on every Update
 // returned by GetUpdates.
 type Bot struct {
-	client   *Client
-	tokens   *TokenStore
-	store    LinkStore
-	logger   *slog.Logger
-	botName  string
+	client  *Client
+	tokens  *TokenStore
+	store   LinkStore
+	logger  *slog.Logger
+	botName string
 }
 
 // BotOptions configures a Bot. BotName is the @handle without the leading
@@ -206,7 +246,7 @@ func (b *Bot) lookupUserByToken(ctx context.Context, token string) (string, erro
 	if b.tokens == nil || b.tokens.rdb == nil {
 		return "", fmt.Errorf("token store not configured")
 	}
-	v, err := b.tokens.rdb.Get(ctx, "tfl:tg:linkrev:"+token).Result()
+	v, err := b.tokens.rdb.Get(ctx, linkRevKey(token)).Result()
 	if errors.Is(err, redis.Nil) {
 		return "", nil
 	}

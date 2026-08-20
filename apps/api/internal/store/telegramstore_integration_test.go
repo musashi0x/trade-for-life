@@ -145,10 +145,53 @@ func TestTelegramStore_Roundtrip_Integration(t *testing.T) {
 		t.Errorf("expected revoked_at set, got %+v", link)
 	}
 
-	// 7. OptOutCap enforces the 500-symbol ceiling.
+	// 7. Re-link after the revoke. This is the regression guard for the
+	// defect where a revoke left chat_id populated (so the consume's
+	// old `chat_id IS NULL` predicate matched nothing) and the consume
+	// never cleared revoked_at (so the dispatcher's join filtered the
+	// user out even once the row said linked). Both halves have to hold
+	// for a re-linked user to receive alerts again.
+	revokedAt := link.RevokedAt
+	if err := s.MintLinkToken(ctx, userID, "tok-relink"); err != nil {
+		t.Fatalf("mint after revoke: %v", err)
+	}
+	ok, err = s.ConsumeLinkToken(ctx, userID, "tok-relink", 654321)
+	if err != nil {
+		t.Fatalf("consume after revoke: %v", err)
+	}
+	if !ok {
+		t.Fatal("expected the re-link to succeed after a revoke")
+	}
+	link, err = s.GetLink(ctx, userID)
+	if err != nil {
+		t.Fatalf("get after re-link: %v", err)
+	}
+	if link == nil {
+		t.Fatal("expected a link row after re-link")
+	}
+	if link.ChatID == nil || *link.ChatID != 654321 {
+		t.Errorf("chat_id after re-link: got %+v want 654321", link.ChatID)
+	}
+	if link.RevokedAt != nil {
+		t.Errorf("expected revoked_at cleared by the re-link, got %v", link.RevokedAt)
+	}
+	if link.LinkedAt == nil || (revokedAt != nil && !link.LinkedAt.After(*revokedAt)) {
+		t.Errorf("expected linked_at to move past the revoke, got %v (revoked at %v)", link.LinkedAt, revokedAt)
+	}
+
+	// A consumed token cannot be replayed: the row's link_token is NULL.
+	ok, err = s.ConsumeLinkToken(ctx, userID, "tok-relink", 999999)
+	if err != nil {
+		t.Fatalf("replay consume: %v", err)
+	}
+	if ok {
+		t.Error("expected a consumed token to be unusable a second time")
+	}
+
+	// 8. OptOutCap enforces the 500-symbol ceiling.
 	big := make([]string, OptOutCap+1)
 	for i := range big {
-		big[i] = "SYM" + string(rune('A' + (i % 26)))
+		big[i] = "SYM" + string(rune('A'+(i%26)))
 	}
 	if err := s.ReplaceOptOut(ctx, userID, big); err == nil {
 		t.Error("expected error on opt-out overflow")
