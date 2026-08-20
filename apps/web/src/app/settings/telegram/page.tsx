@@ -265,7 +265,7 @@ export default function TelegramSettingsPage() {
 
 function PageShell({ title, children }: { title: string; children: React.ReactNode }) {
   return (
-    <main className="mx-auto max-w-3xl px-4 py-8">
+    <main className="mx-auto h-full min-h-0 max-w-3xl overflow-y-auto px-4 py-8">
       <h1 className="text-2xl font-semibold mb-6">{title}</h1>
       <div className="space-y-8">{children}</div>
     </main>

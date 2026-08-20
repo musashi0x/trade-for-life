@@ -44,7 +44,7 @@ func linkKey(userID string) string { return "tfl:tg:link:" + userID }
 // handler to resolve the user in one GET rather than a scan.
 func linkRevKey(token string) string { return "tfl:tg:linkrev:" + token }
 
-// Mint generates a random 32-byte hex token and stores it under
+// Mint generates a random 16-byte hex token and stores it under
 // tfl:tg:link:<user_id> with the configured TTL. The token is returned
 // to the caller; the user_id is the value the bot will use to look it
 // up on /start.
@@ -53,7 +53,7 @@ func linkRevKey(token string) string { return "tfl:tg:linkrev:" + token }
 // written with the same TTL, so the bot's /start handler can resolve
 // the user from a token in one GET rather than scanning keys.
 func (t *TokenStore) Mint(ctx context.Context, userID string) (string, error) {
-	buf := make([]byte, 32)
+	buf := make([]byte, 16)
 	if _, err := rand.Read(buf); err != nil {
 		return "", err
 	}

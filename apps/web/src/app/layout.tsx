@@ -94,7 +94,9 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             under the app; only triage / list / focus panes scroll internally.
           */}
           <ErrorBoundary>
-            <div className="flex h-full min-h-0 flex-col overflow-hidden">{children}</div>
+            <div id="app-shell" className="flex h-full min-h-0 flex-col overflow-hidden">
+              {children}
+            </div>
           </ErrorBoundary>
         </body>
       </html>

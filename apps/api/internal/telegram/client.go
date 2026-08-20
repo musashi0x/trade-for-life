@@ -73,7 +73,11 @@ func NewClient(opts ClientOptions) *Client {
 	}
 	httpClient := opts.HTTP
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 10 * time.Second}
+		// GetUpdates long-polls with a server-side hold of up to 25s
+		// (see cmd/telegram-dispatcher's runLongPoll); the client
+		// timeout must exceed that or every idle poll aborts with
+		// "context deadline exceeded" before Telegram can respond.
+		httpClient = &http.Client{Timeout: 35 * time.Second}
 	}
 	logger := opts.Logger
 	if logger == nil {
