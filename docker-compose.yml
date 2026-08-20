@@ -5,6 +5,21 @@
 #
 #   docker compose up -d
 #   cd apps/api && go run ./cmd/migrate && go run ./cmd/api
+#
+# Default environment for the API and worker processes. These are not consumed by the
+# containers above; they are documented here so a developer can copy the block into
+# their shell or `.env` file when running the Go binaries against the containers.
+#
+#   export DATABASE_URL='postgres://tfl:tfl@localhost:55432/tfl?sslmode=disable'
+#   export REDIS_URL='redis://localhost:56379'
+#   export TELEGRAM_ENABLED=false
+#   export TELEGRAM_DISPATCH_RATE_PER_SEC=25
+#
+# TELEGRAM_ENABLED=false keeps the dispatcher a no-op on a developer machine that has
+# not been registered with BotFather. Flip to true after setting TELEGRAM_BOT_TOKEN.
+# TELEGRAM_BOT_TOKEN and TELEGRAM_BOT_USERNAME are intentionally absent: never commit
+# a real token, and the empty defaults are exactly what the dispatcher treats as
+# "telegram disabled".
 
 services:
   postgres:
