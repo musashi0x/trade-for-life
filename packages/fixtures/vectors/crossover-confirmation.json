@@ -1,0 +1,34 @@
+{
+  "description": "Cross+confirm detector: a sign change on candle C-1 held in state, confirmed on the next closed candle C, with the close of C on the correct side of EMA7. The single-candle-fakeout filter rejects a sign change that first appears on the most recent candle.",
+  "stepMs": 3600000,
+  "vectors": [
+    {
+      "name": "up_cross_confirmed",
+      "description": "Downtrend for 30 candles, then a sharp up move. Cross on candle 30, confirmed on candle 31 with close above EMA7.",
+      "closes": [100,99.9,99.8,99.7,99.6,99.5,99.4,99.3,99.2,99.1,99.0,98.9,98.8,98.7,98.6,98.5,98.4,98.3,98.2,98.1,98.0,97.9,97.8,97.7,97.6,97.5,97.4,97.3,97.2,97.1,110,120],
+      "expected": {
+        "direction": "UP",
+        "confirmClose": 120,
+        "confirmCandleOpenTime": "2023-11-16T05:00:00Z",
+        "crossCandleOpenTime": "2023-11-16T04:00:00Z"
+      }
+    },
+    {
+      "name": "down_cross_confirmed",
+      "description": "Uptrend for 30 candles, then a sharp drop. Cross on candle 30, confirmed on candle 31 with close below EMA7.",
+      "closes": [100,100.1,100.2,100.3,100.4,100.5,100.6,100.7,100.8,100.9,101.0,101.1,101.2,101.3,101.4,101.5,101.6,101.7,101.8,101.9,102.0,102.1,102.2,102.3,102.4,102.5,102.6,102.7,102.8,102.9,90,80],
+      "expected": {
+        "direction": "DOWN",
+        "confirmClose": 80,
+        "confirmCandleOpenTime": "2023-11-16T05:00:00Z",
+        "crossCandleOpenTime": "2023-11-16T04:00:00Z"
+      }
+    },
+    {
+      "name": "weak_continuation_rejected",
+      "description": "Strong downtrend (so EMA7 sits well below the close on the cross candle), then a tiny up move that produces a cross but the close on the next candle is below EMA7. The price-confirmation filter rejects this case.",
+      "closes": [200,197,194,191,188,185,182,179,176,173,170,167,164,161,158,155,152,149,146,143,140,137,134,131,128,125,122,119,116,113,120,110],
+      "expected": null
+    }
+  ]
+}
