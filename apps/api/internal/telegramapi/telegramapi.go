@@ -1,0 +1,286 @@
+// Package telegramapi serves the authenticated Telegram endpoints.
+//
+// The endpoints are:
+//
+//	POST   /v1/telegram/link          mint a one-time token; return the deep link
+//	DELETE /v1/telegram/link          revoke the user's current link
+//	GET    /v1/telegram/status        report link state, opt-out count, direction count
+//	PUT    /v1/telegram/opt-out       replace the user's opt-out list (cap 500)
+//
+// Every handler re-derives the owner from the verified token. The link
+// flow is split: the API mints the token and writes it to Redis with a
+// 10-minute TTL, then the long-poll goroutine in cmd/telegram-dispatcher
+// receives /start <token> and writes the chat_id to the link row. The
+// API never calls Telegram directly.
+package telegramapi
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+
+	"github.com/labstack/echo/v4"
+
+	"github.com/musashi0x/trade-for-life/apps/api/internal/auth"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
+)
+
+// Store is the slice of the TelegramStore the handlers need. Defined as
+// an interface so the handler test can swap a fake; the production
+// binding is *store.TelegramStore.
+type Store interface {
+	GetLink(ctx context.Context, userID string) (*store.TelegramLink, error)
+	MintLinkToken(ctx context.Context, userID, token string) error
+	RevokeLink(ctx context.Context, userID string) error
+	ListOptOut(ctx context.Context, userID string) ([]string, error)
+	ReplaceOptOut(ctx context.Context, userID string, symbols []string) error
+}
+
+// TokenMinter is the slice of the Telegram TokenStore the handlers need.
+type TokenMinter interface {
+	Mint(ctx context.Context, userID string) (string, error)
+}
+
+// BotNamer is the slice of the Telegram Bot the handlers need. It is
+// the one method the API actually calls; the long-poll loop and the
+// /start handler are exercised by a separate process and do not need
+// to be in the handler's dependency graph.
+type BotNamer interface {
+	BotName() string
+}
+
+// Options configures Handlers. Enabled is the TELEGRAM_ENABLED feature
+// flag: when false, every link/status endpoint returns 503.
+type Options struct {
+	Store   Store
+	Tokens  TokenMinter
+	Bot     BotNamer
+	Enabled bool
+	Logger  *slog.Logger
+}
+
+// Handlers serves the /v1/telegram/* endpoints.
+type Handlers struct {
+	store   Store
+	tokens  TokenMinter
+	bot     BotNamer
+	enabled bool
+	logger  *slog.Logger
+}
+
+// New builds Handlers.
+func New(opts Options) *Handlers {
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Handlers{
+		store:   opts.Store,
+		tokens:  opts.Tokens,
+		bot:     opts.Bot,
+		enabled: opts.Enabled,
+		logger:  logger,
+	}
+}
+
+// Register mounts the endpoints on the group. The group is expected to
+// already carry the auth middleware; every handler re-derives the owner.
+func (h *Handlers) Register(g *echo.Group) {
+	g.POST("/telegram/link", h.MintLink)
+	g.DELETE("/telegram/link", h.RevokeLink)
+	g.GET("/telegram/status", h.Status)
+	g.PUT("/telegram/opt-out", h.ReplaceOptOut)
+}
+
+// guardEnabled returns a 503 APIError when TELEGRAM_ENABLED is false.
+// Keeping the response uniform across endpoints makes the web app's
+// loading state straightforward.
+func (h *Handlers) guardEnabled() error {
+	if !h.enabled {
+		return httpx.NewError(http.StatusServiceUnavailable, httpx.CodeUnavailable,
+			"Telegram delivery is not enabled on this deployment")
+	}
+	return nil
+}
+
+// MintLink issues a one-time token and returns the deep link the web
+// app opens in a new tab. The token lives in Redis with a 10-minute TTL
+// and is also written to the link row so the bot can resolve the user
+// on /start.
+func (h *Handlers) MintLink(c echo.Context) error {
+	if err := h.guardEnabled(); err != nil {
+		return err
+	}
+	owner, err := auth.Owner(c)
+	if err != nil {
+		return err
+	}
+	if h.bot == nil || h.bot.BotName() == "" {
+		return httpx.NewError(http.StatusServiceUnavailable, httpx.CodeUnavailable,
+			"telegram bot is not configured")
+	}
+
+	token, err := h.tokens.Mint(c.Request().Context(), owner)
+	if err != nil {
+		return httpx.Internal(err)
+	}
+	if err := h.store.MintLinkToken(c.Request().Context(), owner, token); err != nil {
+		return httpx.Internal(err)
+	}
+
+	return c.JSON(http.StatusOK, newLinkResponse(h.bot.BotName(), token))
+}
+
+// RevokeLink marks the user's link as revoked. The dispatcher filters
+// out rows with revoked_at non-null, so future events for this user
+// are skipped.
+func (h *Handlers) RevokeLink(c echo.Context) error {
+	if err := h.guardEnabled(); err != nil {
+		return err
+	}
+	owner, err := auth.Owner(c)
+	if err != nil {
+		return err
+	}
+	if err := h.store.RevokeLink(c.Request().Context(), owner); err != nil {
+		return httpx.Internal(err)
+	}
+	return c.NoContent(http.StatusNoContent)
+}
+
+// Status reports the link state, opt-out count, and watchlist direction
+// count. The masked chat_id is the last 4 digits with a "..." prefix
+// when a link is active.
+func (h *Handlers) Status(c echo.Context) error {
+	owner, err := auth.Owner(c)
+	if err != nil {
+		return err
+	}
+	link, err := h.store.GetLink(c.Request().Context(), owner)
+	if err != nil {
+		return httpx.Internal(err)
+	}
+	optOut, err := h.store.ListOptOut(c.Request().Context(), owner)
+	if err != nil {
+		return httpx.Internal(err)
+	}
+	status := &statusResponse{
+		Linked:      false,
+		OptOut:      optOut,
+		OptOutCount: len(optOut),
+	}
+	if link != nil {
+		status.Linked = link.ChatID != nil && link.RevokedAt == nil
+		if link.ChatID != nil {
+			status.ChatIDMasked = maskChatID(*link.ChatID)
+		}
+		if link.LinkedAt != nil {
+			status.LinkedAt = link.LinkedAt.Format("2006-01-02T15:04:05Z07:00")
+		}
+		if link.RevokedAt != nil {
+			status.RevokedAt = link.RevokedAt.Format("2006-01-02T15:04:05Z07:00")
+		}
+	}
+	return c.JSON(http.StatusOK, status)
+}
+
+type replaceOptOutRequest struct {
+	Symbols []string `json:"symbols"`
+}
+
+// ReplaceOptOut replaces the user's opt-out list with the given symbols.
+// The handler enforces the 500-symbol cap at the API layer; a failure
+// here returns 400 with code opt_out_limit_exceeded.
+func (h *Handlers) ReplaceOptOut(c echo.Context) error {
+	if err := h.guardEnabled(); err != nil {
+		return err
+	}
+	owner, err := auth.Owner(c)
+	if err != nil {
+		return err
+	}
+	var body replaceOptOutRequest
+	if err := c.Bind(&body); err != nil {
+		return httpx.BadRequest("request body is not valid JSON").WithCause(err)
+	}
+	if len(body.Symbols) > store.OptOutCap {
+		return httpx.NewError(http.StatusBadRequest, "opt_out_limit_exceeded",
+			"opt-out list exceeds the cap").
+			WithDetail("max", store.OptOutCap).
+			WithDetail("received", len(body.Symbols))
+	}
+	if err := h.store.ReplaceOptOut(c.Request().Context(), owner, body.Symbols); err != nil {
+		return httpx.Internal(err)
+	}
+	return c.JSON(http.StatusOK, &statusResponse{
+		Linked:      false,
+		OptOut:      body.Symbols,
+		OptOutCount: len(body.Symbols),
+	})
+}
+
+// linkResponse is the shape returned by POST /v1/telegram/link.
+type linkResponse struct {
+	LinkToken    string `json:"linkToken"`
+	BotUsername  string `json:"botUsername"`
+	DeepLink     string `json:"deepLink"`
+	ExpiresInSec int    `json:"expiresInSec"`
+}
+
+func newLinkResponse(botName, token string) *linkResponse {
+	return &linkResponse{
+		LinkToken:    token,
+		BotUsername:  botName,
+		DeepLink:     "https://t.me/" + botName + "?start=" + token,
+		ExpiresInSec: 600,
+	}
+}
+
+// statusResponse is the shape returned by GET /v1/telegram/status and
+// PUT /v1/telegram/opt-out.
+type statusResponse struct {
+	Linked            bool     `json:"linked"`
+	ChatIDMasked      string   `json:"chatIdMasked"`
+	LinkedAt          string   `json:"linkedAt"`
+	RevokedAt         string   `json:"revokedAt"`
+	OptOut            []string `json:"optOut"`
+	OptOutCount       int      `json:"optOutCount"`
+	WatchlistDirected int      `json:"watchlistDirectedCount"`
+}
+
+// maskChatID returns the last 4 digits of the chat_id with a "..." prefix.
+// Full chat_ids are an authentication surface — a user who pastes one into
+// a public group is exposing who they talked to — so the API never returns
+// more than the suffix.
+func maskChatID(id int64) string {
+	const suffix = 4
+	// Last four decimal digits. fmt is heavier than this needs to be but
+	// strconv.FormatInt keeps the formatting obvious.
+	neg := id < 0
+	if neg {
+		id = -id
+	}
+	s := formatInt(id)
+	if len(s) > suffix {
+		s = s[len(s)-suffix:]
+	}
+	if neg {
+		return "-..." + s
+	}
+	return "..." + s
+}
+
+func formatInt(n int64) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}

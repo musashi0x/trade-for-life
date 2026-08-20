@@ -1,0 +1,200 @@
+// Package telegram owns the bot client and the long-poll update handler.
+//
+// The client is a thin HTTP wrapper around the Telegram Bot API. It is
+// used by:
+//
+//   - the dispatcher, which sends outbound alert messages and respects
+//     the 429 Retry-After response, and
+//   - the bot's /start handler, which calls GetUpdates via long-poll to
+//     receive the user's link initiation.
+//
+// The package does not know about users, watchlists, or alerts; it only
+// models the Telegram-side surface.
+package telegram
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strconv"
+	"time"
+)
+
+// BotAPI is the base URL of the Telegram Bot API. Overridable in tests.
+const BotAPI = "https://api.telegram.org"
+
+// ErrRateLimited is returned by SendMessage when Telegram responds 429.
+// RetryAfter carries the server's requested delay; zero means "no
+// Retry-After header was set, treat as default".
+type ErrRateLimited struct {
+	RetryAfter time.Duration
+}
+
+func (e *ErrRateLimited) Error() string {
+	return fmt.Sprintf("telegram rate limited, retry after %s", e.RetryAfter)
+}
+
+// IsRateLimited reports whether err is or wraps an ErrRateLimited.
+func IsRateLimited(err error) bool {
+	var rl *ErrRateLimited
+	return errors.As(err, &rl)
+}
+
+// Client is a Bot API client. Construct with New and a token; the client
+// is safe for concurrent use.
+type Client struct {
+	token  string
+	api    string // base URL, default BotAPI
+	http   *http.Client
+	logger *slog.Logger
+}
+
+// ClientOptions configures a Client. Logger is optional.
+type ClientOptions struct {
+	Token  string
+	API    string
+	HTTP   *http.Client
+	Logger *slog.Logger
+}
+
+// NewClient builds a Client. An empty token is allowed: the dispatcher
+// uses this fact to log `telegram.disabled` and exit cleanly without
+// the client ever being used.
+func NewClient(opts ClientOptions) *Client {
+	api := opts.API
+	if api == "" {
+		api = BotAPI
+	}
+	httpClient := opts.HTTP
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 10 * time.Second}
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Client{token: opts.Token, api: api, http: httpClient, logger: logger}
+}
+
+// Enabled reports whether the client has a token and can call the API.
+func (c *Client) Enabled() bool { return c.token != "" }
+
+// Update is the small subset of a Telegram Update the bot cares about.
+// The full Telegram schema is much larger; this struct only covers the
+// fields the /start handler reads.
+type Update struct {
+	UpdateID int64 `json:"update_id"`
+	Message  *struct {
+		Chat struct {
+			ID   int64  `json:"id"`
+			Type string `json:"type"`
+		} `json:"chat"`
+		Text string `json:"text"`
+		From *struct {
+			ID        int64  `json:"id"`
+			Username  string `json:"username"`
+			FirstName string `json:"first_name"`
+		} `json:"from"`
+	} `json:"message,omitempty"`
+}
+
+// GetUpdates calls getUpdates with the given long-poll timeout. The
+// offset lets the caller ack previously processed updates; pass 0 to
+// receive all pending updates.
+func (c *Client) GetUpdates(ctx context.Context, offset int64, timeoutSec int) ([]Update, error) {
+	q := url.Values{}
+	q.Set("timeout", strconv.Itoa(timeoutSec))
+	if offset > 0 {
+		q.Set("offset", strconv.FormatInt(offset, 10))
+	}
+	q.Set("allowed_updates", `["message"]`)
+
+	var resp struct {
+		OK     bool     `json:"ok"`
+		Result []Update `json:"result"`
+	}
+	if err := c.call(ctx, "getUpdates", q, nil, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Result, nil
+}
+
+// SendMessage posts a plain-text message to a chat. Markdown and HTML
+// are intentionally not supported: the message format is simple enough
+// that plain text is the most reliable cross-client rendering, and it
+// avoids the escaping pitfalls of MarkdownV2 (every "." "!" "-" "(" in
+// a price would need to be escaped).
+func (c *Client) SendMessage(ctx context.Context, chatID int64, text string) error {
+	form := url.Values{}
+	form.Set("chat_id", strconv.FormatInt(chatID, 10))
+	form.Set("text", text)
+	return c.call(ctx, "sendMessage", nil, form, nil)
+}
+
+// apiError is the shape Telegram returns on a non-2xx response.
+type apiError struct {
+	OK          bool   `json:"ok"`
+	ErrorCode   int    `json:"error_code"`
+	Description string `json:"description"`
+	Parameters  *struct {
+		RetryAfter int `json:"retry_after"`
+	} `json:"parameters,omitempty"`
+}
+
+// call is the single chokepoint for HTTP. It marshals the body, honours
+// 429, and decodes the response into out.
+func (c *Client) call(ctx context.Context, method string, query url.Values, form url.Values, out any) error {
+	u := c.api + "/bot" + c.token + "/" + method
+	if query != nil {
+		u += "?" + query.Encode()
+	}
+
+	var body io.Reader
+	if form != nil {
+		body = bytes.NewReader([]byte(form.Encode()))
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, body)
+	if err != nil {
+		return err
+	}
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		var ae apiError
+		if jsonErr := json.Unmarshal(raw, &ae); jsonErr == nil && ae.Parameters != nil {
+			return &ErrRateLimited{RetryAfter: time.Duration(ae.Parameters.RetryAfter) * time.Second}
+		}
+		return &ErrRateLimited{RetryAfter: time.Second}
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var ae apiError
+		_ = json.Unmarshal(raw, &ae)
+		return fmt.Errorf("telegram %s: %d %s", method, resp.StatusCode, ae.Description)
+	}
+
+	if out == nil {
+		return nil
+	}
+	return json.Unmarshal(raw, out)
+}
