@@ -173,6 +173,56 @@ func (s *AccountStore) Settings(ctx context.Context, owner string) (account.Sett
 	return settingsFromRow(row), true, nil
 }
 
+// EnsureUserSettings makes sure a user_settings row exists for the owner.
+//
+// The user_settings table is the FK target for telegram_link,
+// telegram_opt_out, and telegram_watchlist_direction, so any write to
+// those tables needs a settings row to exist first. A signed-in user
+// who has never visited the settings page would otherwise be unable to
+// link a Telegram account, which is the entry point to the Telegram
+// delivery channel.
+//
+// The function is idempotent: it checks for an existing row first, and
+// only inserts when none is found. The default values mirror the test
+// seed in apps/api/internal/store/telegramstore_integration_test.go
+// and the package's account.DefaultSettings().
+//
+// This is the lazy-seed path: the alternative is a Clerk webhook that
+// listens for user.created and inserts the row eagerly. The webhook
+// path is the right answer at scale (avoids a race between two
+// concurrent first-time writes) but adds a public endpoint plus
+// signature verification; for the MVP the lazy seed is the right
+// trade-off.
+func (s *AccountStore) EnsureUserSettings(ctx context.Context, owner string) error {
+	exists, err := s.queries.HasUserSettings(ctx, owner)
+	if err != nil {
+		return fmt.Errorf("check user settings: %w", err)
+	}
+	if exists {
+		return nil
+	}
+	defaults := account.DefaultSettings()
+	_, err = s.queries.UpsertUserSettings(ctx, dbgen.UpsertUserSettingsParams{
+		ClerkUserID:          owner,
+		EmaPeriods:           int32Slice(defaults.EmaPeriods),
+		FormationWindow:      int32(defaults.FormationWindow),
+		TouchThreshold:       defaults.TouchThreshold,
+		EnabledTimeframes:    timeframeStrings(defaults.EnabledTimeframes),
+		MinAlignedTimeframes: int32(defaults.MinAlignedTimeframes),
+		AnchorTimeframe:      string(defaults.AnchorTimeframe),
+		CrossAlertTimeframes: timeframeStrings(defaults.CrossAlertTimeframes),
+		MinQuoteVolume24h:    defaults.MinQuoteVolume24h,
+		AlertsWatchlistOnly:  defaults.AlertsWatchlistOnly,
+		AlertCooldownMs:      int32(defaults.AlertCooldownMs),
+		Muted:                defaults.Muted,
+		NotificationsEnabled: defaults.NotificationsEnabled,
+	})
+	if err != nil {
+		return fmt.Errorf("seed user settings: %w", err)
+	}
+	return nil
+}
+
 // SaveSettings writes the account's settings and returns what was stored.
 func (s *AccountStore) SaveSettings(
 	ctx context.Context, owner string, settings account.Settings,

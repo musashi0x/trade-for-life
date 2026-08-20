@@ -98,6 +98,13 @@ func (f *fakeStore) IsWatchlistSymbol(ctx context.Context, userID, symbol string
 	return found, nil
 }
 
+func (f *fakeStore) EnsureUserSettings(ctx context.Context, userID string) error {
+	// The fake has no settings state to maintain; the handler's call
+	// is a no-op for the test path. The production binding asserts
+	// the real table state.
+	return nil
+}
+
 // nowStub returns a fixed timestamp so the test does not depend on the
 // wall clock. The revoke handler only sets RevokedAt; the value is
 // checked for non-nil, not for the actual time.

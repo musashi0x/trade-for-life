@@ -39,6 +39,12 @@ type Store interface {
 	GetWatchlistDirection(ctx context.Context, userID, symbol string) (string, error)
 	SetWatchlistDirection(ctx context.Context, userID, symbol, direction string) error
 	IsWatchlistSymbol(ctx context.Context, userID, symbol string) (bool, error)
+	// EnsureUserSettings makes sure a user_settings row exists for the
+	// user. The Telegram tables FK to user_settings, so a fresh Clerk
+	// user who has never visited the settings page would otherwise
+	// be unable to link a Telegram account. The handler calls this
+	// before the first write to any Telegram table.
+	EnsureUserSettings(ctx context.Context, userID string) error
 }
 
 // TokenMinter is the slice of the Telegram TokenStore the handlers need.
@@ -126,6 +132,13 @@ func (h *Handlers) MintLink(c echo.Context) error {
 			"telegram bot is not configured")
 	}
 
+	// Lazy-seed the user_settings row. The Telegram tables FK to it,
+	// and a fresh Clerk user who has never saved settings would
+	// otherwise hit a foreign-key violation here.
+	if err := h.store.EnsureUserSettings(c.Request().Context(), owner); err != nil {
+		return httpx.Internal(err)
+	}
+
 	token, err := h.tokens.Mint(c.Request().Context(), owner)
 	if err != nil {
 		return httpx.Internal(err)
@@ -205,6 +218,12 @@ func (h *Handlers) ReplaceOptOut(c echo.Context) error {
 	if err != nil {
 		return err
 	}
+
+	// Lazy-seed the user_settings row. The opt-out table FKs to it.
+	if err := h.store.EnsureUserSettings(c.Request().Context(), owner); err != nil {
+		return httpx.Internal(err)
+	}
+
 	var body replaceOptOutRequest
 	if err := c.Bind(&body); err != nil {
 		return httpx.BadRequest("request body is not valid JSON").WithCause(err)
@@ -247,6 +266,14 @@ func (h *Handlers) UpdateWatchlistDirection(c echo.Context) error {
 	symbol := strings.ToUpper(c.Param("symbol"))
 	if symbol == "" {
 		return httpx.BadRequest("symbol is required")
+	}
+
+	// Lazy-seed the user_settings row. The watchlist and the
+	// telegram_watchlist_direction table both FK to it; the symbol
+	// being on the user's watchlist does not by itself prove the
+	// settings row exists (a user could be mid-migration).
+	if err := h.store.EnsureUserSettings(c.Request().Context(), owner); err != nil {
+		return httpx.Internal(err)
 	}
 
 	var body updateDirectionRequest
