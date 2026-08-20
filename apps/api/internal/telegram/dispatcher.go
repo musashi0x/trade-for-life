@@ -63,21 +63,21 @@ type Dispatcher struct {
 	// dispatcher process would not see them, which is why the global
 	// bucket is sized for "well under Telegram's 30/s limit" — one extra
 	// process can be added without a coordinated cluster counter.
-	mu              sync.Mutex
-	globalBucket    float64
-	globalLastFill  time.Time
-	chatBuckets     map[int64]float64
-	chatLastFills   map[int64]time.Time
+	mu             sync.Mutex
+	globalBucket   float64
+	globalLastFill time.Time
+	chatBuckets    map[int64]float64
+	chatLastFills  map[int64]time.Time
 }
 
 // DispatcherOptions configures a Dispatcher.
 type DispatcherOptions struct {
-	Redis           *redis.Client
-	Store           DispatcherStore
-	Prices          PriceSource
-	Client          *Client
-	Now             func() time.Time
-	Logger          *slog.Logger
+	Redis            *redis.Client
+	Store            DispatcherStore
+	Prices           PriceSource
+	Client           *Client
+	Now              func() time.Time
+	Logger           *slog.Logger
 	GlobalRatePerSec int
 }
 
@@ -98,29 +98,29 @@ func NewDispatcher(opts DispatcherOptions) *Dispatcher {
 		rate = 25
 	}
 	return &Dispatcher{
-		rdb:             opts.Redis,
-		store:           opts.Store,
-		prices:          opts.Prices,
-		client:          opts.Client,
-		now:             now,
-		logger:          logger,
-		globalRate:      rate,
-		globalBucket:    float64(rate),
-		globalLastFill:  now(),
-		chatBuckets:     map[int64]float64{},
-		chatLastFills:   map[int64]time.Time{},
+		rdb:            opts.Redis,
+		store:          opts.Store,
+		prices:         opts.Prices,
+		client:         opts.Client,
+		now:            now,
+		logger:         logger,
+		globalRate:     rate,
+		globalBucket:   float64(rate),
+		globalLastFill: now(),
+		chatBuckets:    map[int64]float64{},
+		chatLastFills:  map[int64]time.Time{},
 	}
 }
 
 // DispatchOutcome is the structured result of one event-to-message
 // delivery. It is logged once per event with the count of each outcome.
 type DispatchOutcome struct {
-	Sent           int
-	SkippedOptOut  int
+	Sent             int
+	SkippedOptOut    int
 	SkippedDirection int
-	SkippedDedup   int
-	SkippedRevoked int
-	Failed         int
+	SkippedDedup     int
+	SkippedRevoked   int
+	Failed           int
 }
 
 // Run subscribes to the CROSSOVER_CONFIRMED channel and blocks until
