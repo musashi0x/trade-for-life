@@ -17,9 +17,11 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store/dbgen"
 )
@@ -58,6 +60,15 @@ func NewTelegramStore(q dbgen.Querier) *TelegramStore {
 func (s *TelegramStore) GetLink(ctx context.Context, userID string) (*TelegramLink, error) {
 	row, err := s.q.GetTelegramLink(ctx, userID)
 	if err != nil {
+		// sqlc returns pgx.ErrNoRows when the link row is missing
+		// (the user has never called POST /v1/telegram/link). That
+		// is a legitimate "not linked yet" outcome, not a server
+		// error, so the caller wants (nil, nil) rather than
+		// (nil, err) — the status handler treats nil link as
+		// "linked: false".
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	return &TelegramLink{
@@ -176,7 +187,14 @@ func (s *TelegramStore) GetWatchlistDirection(ctx context.Context, userID, symbo
 		Symbol:      symbol,
 	})
 	if err != nil {
-		return "BOTH", nil
+		// A symbol with no row in telegram_watchlist_direction means
+		// the user has not picked a preference for it yet; the
+		// default is BOTH, and the dispatcher implements the same
+		// default with COALESCE in ListTelegramDeliveryTargets.
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "BOTH", nil
+		}
+		return "BOTH", err
 	}
 	return row.Direction, nil
 }
@@ -200,7 +218,7 @@ func (s *TelegramStore) IsWatchlistSymbol(ctx context.Context, userID, symbol st
 		Symbol:      symbol,
 	})
 	if err != nil {
-		if err.Error() == "no rows in result set" {
+		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil
 		}
 		return false, err
