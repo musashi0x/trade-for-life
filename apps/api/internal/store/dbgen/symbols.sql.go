@@ -46,6 +46,21 @@ func (q *Queries) GetSymbol(ctx context.Context, symbol string) (Symbol, error) 
 	return i, err
 }
 
+const getSymbolPriceChange24h = `-- name: GetSymbolPriceChange24h :one
+SELECT price_change_percent_24h FROM symbols WHERE symbol = $1
+`
+
+// Returns the 24h price-change percent for a single symbol, used by the
+// Telegram dispatcher to populate the "%" line of the alert message. The
+// universe snapshot the worker refreshes is the source of truth; an
+// extra Binance call would defeat the point of having a shared cache.
+func (q *Queries) GetSymbolPriceChange24h(ctx context.Context, symbol string) (float64, error) {
+	row := q.db.QueryRow(ctx, getSymbolPriceChange24h, symbol)
+	var price_change_percent_24h float64
+	err := row.Scan(&price_change_percent_24h)
+	return price_change_percent_24h, err
+}
+
 const listEligibleSymbols = `-- name: ListEligibleSymbols :many
 SELECT symbol, base_asset, quote_asset, quote_volume_24h, last_price, price_change_percent_24h, eligible, updated_at
 FROM symbols

@@ -43,6 +43,11 @@ type Querier interface {
 	// introduce their endpoints. These exist so the generated package is real from the start
 	// rather than an empty placeholder.
 	GetSymbol(ctx context.Context, symbol string) (Symbol, error)
+	// Returns the 24h price-change percent for a single symbol, used by the
+	// Telegram dispatcher to populate the "%" line of the alert message. The
+	// universe snapshot the worker refreshes is the source of truth; an
+	// extra Binance call would defeat the point of having a shared cache.
+	GetSymbolPriceChange24h(ctx context.Context, symbol string) (float64, error)
 	// Queries backing the Telegram delivery channel.
 	//
 	// The three tables — telegram_link, telegram_opt_out, telegram_watchlist_direction —
