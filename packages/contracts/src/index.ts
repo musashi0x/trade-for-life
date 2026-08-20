@@ -299,3 +299,114 @@ export interface ScanProgress {
   excludedInsufficientHistory: number;
   lastCompletedAt: number | null;
 }
+
+/**
+ * Telegram delivery channel.
+ *
+ * Defined in the contracts package because the same shapes are produced by the Go API
+ * (server-side event payload, bot link responses) and consumed by the Next.js web app
+ * (settings page, watchlist direction selector). A field added here must be added on the
+ * Go side in the same change.
+ */
+
+/** Per-symbol direction preference for watchlist Telegram alerts. */
+export type WatchlistDirection = 'UP_ONLY' | 'DOWN_ONLY' | 'BOTH';
+
+/** Source of a Telegram alert. The user-facing message does not distinguish the two. */
+export type TelegramAlertKind = 'GENERAL_CROSSOVER' | 'WATCHLIST_CROSSOVER';
+
+/**
+ * The cross+confirm event published by the worker onto `tfl.alerts.cross`. The Go API
+ * constructs this; the dispatcher consumes it. The event_id is the idempotency key
+ * the dispatcher's per-user SETNX uses to dedupe across retries.
+ */
+export interface CrossoverConfirmedEvent {
+  /** sha256(symbol + ":" + timeframe + ":" + confirm_candle_open_time). */
+  eventId: string;
+  symbol: string;
+  /** Telegram alerts are only emitted for these three timeframes. */
+  timeframe: '1h' | '4h' | '1d';
+  direction: TrendDirection;
+  /** Close of the confirmation candle; this is the price in the Telegram message. */
+  confirmClose: number;
+  /** Open time of the confirmation candle (RFC 3339). */
+  confirmCandleOpenTime: string;
+  /** Open time of the candle where the cross first appeared (RFC 3339). */
+  crossCandleOpenTime: string;
+  ema7AtConfirm: number;
+  ema25AtConfirm: number;
+  detectedAt: string;
+}
+
+/** `GET /v1/telegram/status` — the user's link state and preferences. */
+export interface TelegramLinkStatus {
+  linked: boolean;
+  /** Last 4 digits of the chat_id, e.g. `...4521`, or null when unlinked. */
+  chatIdMasked: string | null;
+  linkedAt: string | null;
+  revokedAt: string | null;
+  optOutCount: number;
+  watchlistDirectedCount: number;
+}
+
+/** `POST /v1/telegram/link` — the response containing the deep link to open in Telegram. */
+export interface TelegramLinkResponse {
+  linkToken: string;
+  botUsername: string;
+  deepLink: string;
+  /** Seconds until the link token expires (always 600 in this change). */
+  expiresInSec: number;
+}
+
+/** A symbol the user has silenced for general Telegram crossovers. */
+export interface OptOutEntry {
+  symbol: string;
+  createdAt: string;
+}
+
+/** `PUT /v1/telegram/opt-out` — replaces the user's opt-out list. */
+export interface UpdateOptOutRequest {
+  symbols: string[];
+}
+
+/** `PUT /v1/telegram/watchlist-directions` — sets one symbol's direction. */
+export interface UpdateWatchlistDirectionRequest {
+  symbol: string;
+  direction: WatchlistDirection;
+}
+
+/** A single row of the watchlist, including the Telegram direction switch. */
+export interface WatchlistRow {
+  symbol: string;
+  /** Timeframes the user has enabled for this symbol. */
+  enabledTimeframes: Timeframe[];
+  /** Telegram direction preference; `BOTH` is the default for a newly added row. */
+  telegramDirection: WatchlistDirection;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** `GET /v1/watchlist` — the user's current watchlist. */
+export interface WatchlistResponse {
+  rows: WatchlistRow[];
+  count: number;
+}
+
+/**
+ * The rendered message the dispatcher sends to Telegram. Held as a type so the formatter
+ * and the test suite share one definition; the dispatcher writes this through the Telegram
+ * Bot API as plain text (no Markdown, no HTML) per the message format requirement.
+ */
+export interface TelegramAlertMessage {
+  kind: TelegramAlertKind;
+  symbol: string;
+  price: number;
+  /** Symbol's 24h change at the time the alert was raised, as a signed percent. */
+  priceChangePercent24h: number;
+  direction: TrendDirection;
+  timeframe: '1h' | '4h' | '1d';
+  /** Close of the confirmation candle. */
+  confirmClose: number;
+  /** The fully rendered Vietnamese text. */
+  text: string;
+}
