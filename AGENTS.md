@@ -195,6 +195,38 @@ Also useful for this repo: `golang-code-style`, `golang-structs-interfaces`, `go
 - Client modules that call the API should stay free of React/Clerk where possible (inject `getToken`).
 - Anonymous mode may use localStorage; signed-in state is server-owned (migration path on first sign-in).
 
+### Telegram delivery (`apps/api/internal/telegram`)
+
+Telegram is a first-class delivery channel for cross+confirm alerts. The architecture is split across four packages:
+
+- **`apps/api/internal/crossover`** — pure-function detector that watches the (EMA7, EMA25) pair for a cross held across two consecutive closed candles (the "confirmation candle"). Emits a `CROSSOVER_CONFIRMED` event on the Redis pub/sub channel `tfl.alerts.cross` only for timeframes `1h`, `4h`, `1d`. State persists in Redis under `tfl:cross:state:<symbol>:<timeframe>` with a 30-day TTL.
+- **`apps/api/internal/telegram`** — `Client` (Bot API HTTP wrapper, honours 429 Retry-After as `*ErrRateLimited`), `Bot` (the /start &lt;token&gt; link flow), `MessageFormatter` (renders the Vietnamese text per the spec), `Dispatcher` (consumes the event stream, joins to delivery targets via Postgres, applies per-user SETNX dedupe at `tfl:tg:sent:<user>:<event_id>`, rate-limits at 25 msg/s global + 1 msg/s per chat).
+- **`apps/api/cmd/telegram-dispatcher`** — single-instance binary. Runs the long-poll goroutine and the dispatcher consumer in parallel. Empty `TELEGRAM_BOT_TOKEN` → log `telegram.disabled` and exit 0.
+- **`apps/web/src/app/settings/telegram`** — Clerk-gated settings page with three sections: link status, opt-out list editor, per-watchlist direction table.
+
+New env vars (see `apps/api/internal/config/config.go`):
+
+- `TELEGRAM_ENABLED` (default `false`) — feature flag. When false, the dispatcher is a no-op and the link endpoints return 503.
+- `TELEGRAM_BOT_TOKEN` — Bot API token. Empty means "telegram disabled".
+- `TELEGRAM_BOT_USERNAME` — the @handle without the leading `@`, used to build the deep link.
+- `TELEGRAM_DISPATCH_RATE_PER_SEC` (default `25`) — process-local global rate-limit ceiling.
+
+New tables (migration `00003_telegram.sql`):
+
+- `telegram_link` — one row per user, FK'd to `user_settings` with `ON DELETE CASCADE`.
+- `telegram_opt_out` — per-user symbol mute for general crossovers (cap 500, enforced at the API layer).
+- `telegram_watchlist_direction` — per-(user, symbol) direction preference with a CHECK constraint keeping the three valid values.
+
+New endpoints (all under `/v1`, Clerk-gated):
+
+- `POST /v1/telegram/link` — mint a one-time token; return the deep link.
+- `DELETE /v1/telegram/link` — set `revoked_at` on the user's row.
+- `GET /v1/telegram/status` — masked `chat_id` + opt-out count + direction count.
+- `PUT /v1/telegram/opt-out` — replace the opt-out list.
+- `PUT /v1/watchlist/:symbol/telegram-direction` — set one watchlist row's direction.
+
+Integration tests: `go test -tags=integration ./apps/api/internal/...` against the local docker-compose stack. The non-integration suite is unaffected.
+
 ### Indicator / scan parity (critical)
 
 1. **Fixtures are the cross-language spec.** Generate once, then freeze (`packages/fixtures/README.md`).
@@ -281,8 +313,11 @@ Before finishing a non-trivial change:
 | Web indicators (TS) | `apps/web/src/lib/indicators` |
 | Account HTTP client | `apps/web/src/lib/api/accountClient.ts` |
 | Market data client | `apps/web/src/lib/api/marketData.ts` |
+| Telegram client | `apps/web/src/lib/api/telegramClient.ts` |
+| Telegram settings page | `apps/web/src/app/settings/telegram` |
 | Clerk middleware / pages | `apps/web/src/middleware.ts`, `app/sign-in`, `app/sign-up` |
 | Shared types | `packages/contracts` |
 | Golden vectors | `packages/fixtures/vectors` |
+| Telegram delivery docs | `docs/telegram.md` |
 
 When unsure, read `apps/api/README.md` and the active OpenSpec design before inventing new patterns.
