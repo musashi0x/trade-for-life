@@ -18,6 +18,7 @@ import (
 
 	"github.com/clerk/clerk-sdk-go/v2"
 	"github.com/labstack/echo/v4"
+	redisclient "github.com/redis/go-redis/v9"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/accountapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/alertapi"
@@ -32,6 +33,9 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/marketdata"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/scanapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/store/dbgen"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/telegram"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/telegramapi"
 )
 
 const serviceName = "api"
@@ -222,6 +226,36 @@ func run() error {
 			Store:  alertStore,
 			Logger: logger,
 		}).Register(authenticated)
+
+		// Telegram settings. Mounted under the same authenticated
+		// group as the rest of the per-account endpoints. The
+		// dispatcher's BotName is just a string the handler reads
+		// when building the deep link response; the bot's
+		// long-poll goroutine lives in cmd/telegram-dispatcher, not
+		// here, so this API process never calls Telegram itself
+		// except for the BotName() lookup.
+		//
+		// When TELEGRAM_ENABLED is false the handlers return 503 on
+		// every endpoint, which is the documented rollout posture
+		// for environments that have not yet been registered with
+		// BotFather.
+		tgRdb := redisclient.NewClient(&redisclient.Options{
+			Addr: redisAddrFromURL(cfg.RedisURL),
+		})
+		defer func() { _ = tgRdb.Close() }()
+		tgTokens := telegram.NewTokenStore(tgRdb)
+		tgAccountStore := store.NewAccountStore(db)
+		// apiBot is a stub that only serves BotName(); the real Bot
+		// lives in cmd/telegram-dispatcher. The handler's BotNamer
+		// interface does not require the long-poll machinery.
+		apiBot := &apiBotNameOnly{name: cfg.TelegramBotUsername}
+		telegramapi.New(telegramapi.Options{
+			Store:   &telegramStoreAdapter{tg: store.NewTelegramStore(dbgen.New(db.Pool)), account: tgAccountStore},
+			Tokens:  tgTokens,
+			Bot:     apiBot,
+			Enabled: cfg.TelegramEnabled,
+			Logger:  logger,
+		}).Register(authenticated)
 	} else {
 		logger.Warn("clerk is not configured; account endpoints are not mounted",
 			slog.String("variable", "CLERK_SECRET_KEY"))
@@ -281,4 +315,89 @@ func run() error {
 
 	logger.Info("stopped")
 	return nil
+}
+
+// apiBotNameOnly satisfies the telegramapi.BotNamer interface with
+// just the @handle. The real Telegram Bot — which holds the long-poll
+// loop, the link-flow handler, and the SendMessage calls — lives in
+// cmd/telegram-dispatcher. The API process only needs the name to
+// build the deep link response.
+type apiBotNameOnly struct{ name string }
+
+func (b *apiBotNameOnly) BotName() string { return b.name }
+
+// redisAddrFromURL extracts host:port from a redis:// URL. The
+// telegram TokenStore and the dispatcher's go-redis client both need
+// the raw address; the URL form is parsed once at startup.
+func redisAddrFromURL(raw string) string {
+	for _, prefix := range []string{"redis://", "rediss://"} {
+		if len(raw) > len(prefix) && raw[:len(prefix)] == prefix {
+			raw = raw[len(prefix):]
+			break
+		}
+	}
+	if i := indexByte(raw, '@'); i >= 0 {
+		raw = raw[i+1:]
+	}
+	if i := indexByte(raw, '/'); i >= 0 {
+		raw = raw[:i]
+	}
+	if i := indexByte(raw, '?'); i >= 0 {
+		raw = raw[:i]
+	}
+	return raw
+}
+
+func indexByte(s string, c byte) int {
+	for i := 0; i < len(s); i++ {
+		if s[i] == c {
+			return i
+		}
+	}
+	return -1
+}
+
+// telegramStoreAdapter wraps *store.TelegramStore with the
+// telegramapi.Store interface. EnsureUserSettings is on the account
+// store, not the Telegram store, so the adapter holds both and the
+// call lands on the account store.
+type telegramStoreAdapter struct {
+	tg      *store.TelegramStore
+	account *store.AccountStore
+}
+
+func (a *telegramStoreAdapter) GetLink(ctx context.Context, userID string) (*store.TelegramLink, error) {
+	return a.tg.GetLink(ctx, userID)
+}
+
+func (a *telegramStoreAdapter) MintLinkToken(ctx context.Context, userID, token string) error {
+	return a.tg.MintLinkToken(ctx, userID, token)
+}
+
+func (a *telegramStoreAdapter) RevokeLink(ctx context.Context, userID string) error {
+	return a.tg.RevokeLink(ctx, userID)
+}
+
+func (a *telegramStoreAdapter) ListOptOut(ctx context.Context, userID string) ([]string, error) {
+	return a.tg.ListOptOut(ctx, userID)
+}
+
+func (a *telegramStoreAdapter) ReplaceOptOut(ctx context.Context, userID string, symbols []string) error {
+	return a.tg.ReplaceOptOut(ctx, userID, symbols)
+}
+
+func (a *telegramStoreAdapter) GetWatchlistDirection(ctx context.Context, userID, symbol string) (string, error) {
+	return a.tg.GetWatchlistDirection(ctx, userID, symbol)
+}
+
+func (a *telegramStoreAdapter) SetWatchlistDirection(ctx context.Context, userID, symbol, direction string) error {
+	return a.tg.SetWatchlistDirection(ctx, userID, symbol, direction)
+}
+
+func (a *telegramStoreAdapter) IsWatchlistSymbol(ctx context.Context, userID, symbol string) (bool, error) {
+	return a.tg.IsWatchlistSymbol(ctx, userID, symbol)
+}
+
+func (a *telegramStoreAdapter) EnsureUserSettings(ctx context.Context, userID string) error {
+	return a.account.EnsureUserSettings(ctx, userID)
 }
