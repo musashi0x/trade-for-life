@@ -357,10 +357,16 @@ function OptOutEditor({
   saving: boolean;
   error: string | null;
 }) {
+  const [query, setQuery] = useState('');
   const sortedUniverse = useMemo(
     () => [...universe].sort((a, b) => a.symbol.localeCompare(b.symbol)),
     [universe],
   );
+  const filteredUniverse = useMemo(() => {
+    const q = query.trim().toUpperCase();
+    if (!q) return sortedUniverse;
+    return sortedUniverse.filter((s) => s.symbol.includes(q));
+  }, [sortedUniverse, query]);
   const valueSet = useMemo(() => new Set(value), [value]);
 
   const toggle = (symbol: string) => {
@@ -373,11 +379,20 @@ function OptOutEditor({
 
   return (
     <div>
+      <input
+        type="text"
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+        placeholder="Tìm cặp…"
+        className="mb-2 w-full rounded border border-[var(--color-border-subtle)] bg-transparent px-3 py-1.5 text-sm text-[var(--color-text-primary)] placeholder:text-[var(--color-text-dim)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
+      />
       <div className="max-h-64 overflow-y-auto rounded border border-[var(--color-border-subtle)] divide-y divide-[var(--color-hairline)]">
         {sortedUniverse.length === 0 ? (
           <p className="p-3 text-sm text-[var(--color-text-dim)]">Đang tải danh sách cặp…</p>
+        ) : filteredUniverse.length === 0 ? (
+          <p className="p-3 text-sm text-[var(--color-text-dim)]">Không tìm thấy cặp nào.</p>
         ) : (
-          sortedUniverse.map((s) => (
+          filteredUniverse.map((s) => (
             <label
               key={s.symbol}
               className="flex items-center gap-2 px-3 py-1.5 text-sm hover:bg-[var(--color-row-hover)]"
