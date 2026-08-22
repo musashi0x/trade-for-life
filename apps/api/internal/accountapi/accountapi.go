@@ -73,18 +73,18 @@ func (h *Handlers) Register(g *echo.Group) {
 // direction preference, ready for the settings page's per-row direction
 // control without a second request.
 type WatchlistResponse struct {
-	Symbols []string                `json:"symbols"`
-	Rows    []WatchlistResponseRow  `json:"rows"`
-	Count   int                     `json:"count"`
-	Max     int                     `json:"max"`
+	Symbols []string               `json:"symbols"`
+	Rows    []WatchlistResponseRow `json:"rows"`
+	Count   int                    `json:"count"`
+	Max     int                    `json:"max"`
 }
 
 // WatchlistResponseRow is one symbol on the watchlist plus its Telegram
 // direction. The web app's watchlist table renders an inline direction
 // select; the settings page also uses this shape for its direction table.
 type WatchlistResponseRow struct {
-	Symbol             string `json:"symbol"`
-	TelegramDirection  string `json:"telegramDirection"`
+	Symbol            string `json:"symbol"`
+	TelegramDirection string `json:"telegramDirection"`
 }
 
 // SettingsResponse is the shape of the settings endpoints.

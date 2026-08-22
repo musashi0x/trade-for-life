@@ -59,6 +59,35 @@ type Candles interface {
 	Series(ctx context.Context, symbol string, timeframe indicators.Timeframe) ([]indicators.Candle, error)
 }
 
+// CrossSink receives one closed-candle series per (symbol, timeframe) the loop evaluates, for
+// the EMA7×EMA25 cross+confirm detector that feeds Telegram alerts.
+//
+// It mirrors AlertSink for the same reason: the delivery path is not this package's to own,
+// and one that blocked the sweep would slow every account's scan. So it returns nothing —
+// the implementation logs and counts its own failures, and a broken producer costs alerts
+// rather than the screener.
+//
+// The loop calls it once per timeframe it loaded a series for, on the goroutine that
+// analysed the symbol. The same closed candle is handed over repeatedly — the loop sweeps on
+// a timer and recomputes on every candle close — so an implementation must be idempotent per
+// candle rather than assuming one call per close.
+type CrossSink interface {
+	Cross(ctx context.Context, symbol string, timeframe indicators.Timeframe, candles []indicators.Candle)
+}
+
+// CrossCycleReporter is the optional half of CrossSink: a producer that keeps per-cycle
+// counters implements it, and the loop calls it once at the end of every cycle so those
+// numbers are logged beside the cycle that produced them. A sink that does not implement it
+// is simply never called.
+type CrossCycleReporter interface {
+	ReportCycle(ctx context.Context)
+}
+
+// nopCrossSink is the default, so a worker with the crossover producer disabled still scans.
+type nopCrossSink struct{}
+
+func (nopCrossSink) Cross(context.Context, string, indicators.Timeframe, []indicators.Candle) {}
+
 // Result is one symbol's persisted scan output.
 type Result struct {
 	Row scanner.ScanResult
@@ -82,6 +111,9 @@ type Options struct {
 	Deduper  Deduper
 	// Sink defaults to discarding decisions, so a worker without persistence still scans.
 	Sink AlertSink
+	// CrossSink defaults to discarding series, so a worker without the crossover producer
+	// still scans.
+	CrossSink CrossSink
 
 	// Settings are the system-wide scan settings. Deliberately not per-account: results are
 	// computed once and each account's enabled timeframes filter them, so two users with
@@ -105,9 +137,10 @@ type Loop struct {
 	now      func() time.Time
 	settings scanner.Settings
 
-	accounts Accounts
-	deduper  Deduper
-	sink     AlertSink
+	accounts  Accounts
+	deduper   Deduper
+	sink      AlertSink
+	crossSink CrossSink
 	// accountSnapshot is the per-account configuration the sweep evaluates against. An atomic
 	// pointer rather than a locked field: every symbol of every cycle reads it, and it is
 	// replaced once per cycle.
@@ -163,6 +196,9 @@ func New(opts Options) *Loop {
 	if opts.Sink == nil {
 		opts.Sink = nopAlertSink{}
 	}
+	if opts.CrossSink == nil {
+		opts.CrossSink = nopCrossSink{}
+	}
 
 	return &Loop{
 		store:          opts.Store,
@@ -174,6 +210,7 @@ func New(opts Options) *Loop {
 		accounts:       opts.Accounts,
 		deduper:        opts.Deduper,
 		sink:           opts.Sink,
+		crossSink:      opts.CrossSink,
 		states:         map[string]symbolState{},
 		minQuoteVolume: opts.MinQuoteVolume24h,
 		maxSymbols:     opts.MaxScanSymbols,

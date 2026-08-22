@@ -210,6 +210,7 @@ New env vars (see `apps/api/internal/config/config.go`):
 - `TELEGRAM_BOT_TOKEN` — Bot API token. Empty means "telegram disabled".
 - `TELEGRAM_BOT_USERNAME` — the @handle without the leading `@`, used to build the deep link.
 - `TELEGRAM_DISPATCH_RATE_PER_SEC` (default `25`) — process-local global rate-limit ceiling.
+- `CROSSOVER_ENABLED` (default `false`) — producer-side flag read by `cmd/worker` only. Gates the cross+confirm detector that feeds `tfl.alerts.cross`. Deliberately separate from `TELEGRAM_ENABLED`: producer on with dispatcher off runs the detector against the live market without messaging anyone.
 
 New tables (migration `00003_telegram.sql`):
 

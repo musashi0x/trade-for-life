@@ -25,8 +25,8 @@ type Vector struct {
 	Expected    *struct {
 		Direction             string  `json:"direction"`
 		ConfirmClose          float64 `json:"confirmClose"`
-		ConfirmCandleOpenTime  string  `json:"confirmCandleOpenTime"`
-		CrossCandleOpenTime    string  `json:"crossCandleOpenTime"`
+		ConfirmCandleOpenTime string  `json:"confirmCandleOpenTime"`
+		CrossCandleOpenTime   string  `json:"crossCandleOpenTime"`
 	} `json:"expected"`
 }
 

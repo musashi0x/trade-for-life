@@ -120,10 +120,18 @@ type Config struct {
 	// TelegramDispatchRatePerSecond is the process-local global rate-limit ceiling for
 	// outbound messages, kept below Telegram's 30/s global limit so a second dispatcher
 	// instance could be added without a coordinated cluster counter.
-	TelegramEnabled              bool
-	TelegramBotToken             string
-	TelegramBotUsername          string
+	TelegramEnabled               bool
+	TelegramBotToken              string
+	TelegramBotUsername           string
 	TelegramDispatchRatePerSecond int
+
+	// CrossoverEnabled is the producer-side flag for the EMA7×EMA25 cross+confirm
+	// detector in the worker. It is deliberately separate from TelegramEnabled, which
+	// gates the consumer: with the producer on and the dispatcher off, the detector
+	// accumulates state and reports its cycle counts while nobody is messaged, which is
+	// how a rollout verifies the detection rate against the live market before any user
+	// receives a notification.
+	CrossoverEnabled bool
 }
 
 // AuthEnabled reports whether the authenticated endpoints can be served.
@@ -170,6 +178,7 @@ func (c *Config) LogValue() slog.Value {
 		slog.Bool("telegram_bot_configured", c.TelegramBotToken != ""),
 		slog.String("telegram_bot_username", c.TelegramBotUsername),
 		slog.Int("telegram_dispatch_rate_per_sec", c.TelegramDispatchRatePerSecond),
+		slog.Bool("crossover_enabled", c.CrossoverEnabled),
 	)
 }
 
@@ -281,6 +290,11 @@ func Load(service string) (*Config, error) {
 		fmt.Fprintf(os.Stderr,
 			"WARN: TELEGRAM_BOT_TOKEN is set but TELEGRAM_ENABLED=false; dispatcher will not send\n")
 	}
+
+	// The crossover producer defaults off, so the worker's behaviour is unchanged until a
+	// deployment opts in. It is read by cmd/worker only; the API and the dispatcher ignore
+	// it.
+	cfg.CrossoverEnabled = strings.EqualFold(os.Getenv("CROSSOVER_ENABLED"), "true")
 
 	cfg.ClerkSecretKey = os.Getenv("CLERK_SECRET_KEY")
 	cfg.ClerkAuthorizedParties = csvList("CLERK_AUTHORIZED_PARTIES")

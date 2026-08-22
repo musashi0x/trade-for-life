@@ -152,7 +152,11 @@ func run() error {
 	// development, so a developer runs the API with no Clerk credentials while a deployment
 	// serves nothing to a caller it cannot identify.
 	publicMiddleware := []echo.MiddlewareFunc{
-		httpx.RateLimitByAddress(
+		// Verified accounts are skipped, not keyed under an empty string: an empty key
+		// would put every signed-in user in one bucket, so one legitimate scan sweep would
+		// throttle every other signed-in browser. The address limit still covers
+		// unauthenticated callers, which is the case the limit exists to bound.
+		rateLimitByAddressExceptAccount(
 			httpx.NewRateLimiter(cfg.PublicRateLimitPerMinute, cfg.PublicRateLimitBurst)),
 	}
 	if cfg.RequireAuth {
@@ -371,4 +375,30 @@ func (a *telegramStoreAdapter) IsWatchlistSymbol(ctx context.Context, userID, sy
 
 func (a *telegramStoreAdapter) EnsureUserSettings(ctx context.Context, userID string) error {
 	return a.account.EnsureUserSettings(ctx, userID)
+}
+
+// rateLimitByAddressExceptAccount applies the per-address limit only to a caller that has
+// no verified account.
+//
+// The limiter exists to bound the shared Binance weight budget one caller can spend. A
+// signed-in user is identified, so the per-account limit on the authenticated group is what
+// bounds their share; layering an address limit on top means a user opening several tabs
+// shares one bucket and a user behind a residential NAT is throttled by their neighbour.
+// Skipping rather than keying under the account here also avoids the trap that bit the
+// per-account limiter on the report endpoint — an empty key would put every signed-in
+// caller in one bucket.
+//
+// Requires `sessionRequired` to have already populated the request context when
+// `cfg.RequireAuth` is true, which is the order `publicMiddleware` wires.
+func rateLimitByAddressExceptAccount(limiter *httpx.RateLimiter) echo.MiddlewareFunc {
+	limited := httpx.RateLimitByAddress(limiter)
+
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c echo.Context) error {
+			if _, ok := auth.OwnerFromContext(c.Request().Context()); ok {
+				return next(c)
+			}
+			return limited(next)(c)
+		}
+	}
 }

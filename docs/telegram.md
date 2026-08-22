@@ -75,11 +75,28 @@ candle does not fire — the single-candle-fakeout filter rejects it.
                                               +-------------------+
 ```
 
-The detector runs in `cmd/worker` and emits one event per confirmed cross
-into Redis pub/sub. The dispatcher subscribes to that channel, joins the
-event to the user's link + opt-out + direction state in Postgres, applies
-a per-user `SETNX` dedupe (`tfl:tg:sent:<user>:<event_id>` with 24h TTL),
-formats the message, and POSTs to the Bot API.
+The detector runs inside the worker's scan loop, riding on the candle series
+the classifier already loaded: `scanloop` hands every `(symbol, timeframe)`
+series to a `CrossSink`, and `crossover.Publisher` is the implementation that
+runs the detector and publishes confirmed crosses. Only `1h`, `4h`, and `1d`
+are handed over. The dispatcher subscribes to that channel, joins the event to
+the user's link + opt-out + direction state in Postgres, applies a per-user
+`SETNX` dedupe (`tfl:tg:sent:<user>:<event_id>` with 24h TTL), formats the
+message, and POSTs to the Bot API.
+
+The loop evaluates a symbol on its cycle timer *and* again whenever a candle
+closes on it, so the same closed candle reaches the detector many times. The
+detector is idempotent per candle: it records the open time of the candle it
+last evaluated in its Redis state and returns early on a repeat. Without that
+guard, the second evaluation of a candle holding a pending cross would confirm
+the cross on the cross candle itself, which is exactly what the confirmation
+rule exists to prevent.
+
+Producer failures are never fatal to the scan. A detector error or a failed
+publish is logged and counted in the per-cycle summary; the symbol's screener
+row is persisted either way. Redis pub/sub has no persistence, so a confirmed
+cross published while the dispatcher is down is lost rather than queued — the
+detector's state has already advanced past that confirm candle.
 
 The dispatcher is single-instance by design. A second instance would
 double-send until a cluster-wide token bucket is added; that's a follow-up.
@@ -101,6 +118,20 @@ so a retry never re-calls SETNX.
 The binary is shipped with `TELEGRAM_ENABLED=false` by default. The rollout
 sequence is:
 
+0. **Producer.** The worker's detector is gated by `CROSSOVER_ENABLED`
+   (default `false`), separate from `TELEGRAM_ENABLED`. Turn the producer on
+   first and leave the dispatcher off: the detector accumulates state and
+   reports its cycle counts while nobody is messaged, which is how you verify
+   the detection rate against the live market before any user gets a
+   notification. The worker logs `crossover producer enabled` (or `disabled`)
+   at startup, so the wire is confirmable from the logs alone.
+
+   **Expect silence at first.** With empty state, the first evaluation of a
+   `(symbol, timeframe)` pair can at best record a *pending* cross — no event
+   can fire on the first cycle after enablement, and the first `1d` alert is up
+   to 24h out. Watch `crosses_detected` in the `telegram.cross.cycle` line to
+   confirm the rule is alive while `crosses_confirmed` is still zero.
+
 1. **Bot registration (out of band).** Create the bot via BotFather, capture
    the token and the @handle. Do not commit either to source control.
 
@@ -113,13 +144,20 @@ sequence is:
    personal chat.
 
 4. **Production.** Same env vars in the prod Railway service. Monitor the
+   producer's `telegram.cross.cycle` line, one per evaluated timeframe per
+   scan cycle, for `symbols_scanned`, `crosses_detected`, `crosses_confirmed`,
+   and `publish_failures` — a non-zero `publish_failures` means alerts were
+   lost. Then monitor the consumer's
    `telegram.dispatch.cycle` line for the per-event outcome counts:
    `sent`, `skipped_opt_out`, `skipped_direction`, `skipped_dedup`,
    `skipped_revoked`, `failed`.
 
 5. **Roll back if needed.** Set `TELEGRAM_ENABLED=false` and redeploy. The
    dispatcher exits 0; the link endpoints return 503; the in-app feed and
-   the scan cycle are unaffected.
+   the scan cycle are unaffected. To stop the producer too, set
+   `CROSSOVER_ENABLED=false` and redeploy the worker: the scan loop falls back
+   to its no-op sink. Detector state stays in Redis under its 30-day TTL, so a
+   re-enable inside that window rehydrates any pending crosses.
 
 ## Operational queries
 
