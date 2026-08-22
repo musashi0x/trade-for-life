@@ -19,9 +19,9 @@ type CycleSummary struct {
 	// of the scan cycle's own symbols_scanned: the loop also evaluates a symbol whenever a
 	// candle closes on it, and those repeats reach the detector's idempotency guard and
 	// return without doing anything. A number a little above the sweep's is healthy.
-	SymbolsScanned int `json:"symbols_scanned"`
-	CrossesDetected  int    `json:"crosses_detected"`
-	CrossesConfirmed int    `json:"crosses_confirmed"`
+	SymbolsScanned   int `json:"symbols_scanned"`
+	CrossesDetected  int `json:"crosses_detected"`
+	CrossesConfirmed int `json:"crosses_confirmed"`
 	// PublishFailures counts crosses that were confirmed but never reached the channel,
 	// plus detector faults. A non-zero value means alerts were lost: pub/sub has no
 	// persistence, and the detector's state has already advanced past the confirm candle.

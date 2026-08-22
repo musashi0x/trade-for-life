@@ -1,6 +1,17 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+// React 19's `react-hooks/set-state-in-effect` rule flags any setState
+// reachable from a useEffect callback. This page loads three independent
+// API surfaces on sign-in and polls the link-status endpoint while a
+// link is in flight — classic on-mount fetch + interval patterns. The
+// recommended React 19 refactor is Suspense + `use()`, but that's a
+// larger change that touches the data layer. For now the underlying
+// cascading-renders bug is fixed by stabilizing the client hooks (so
+// the loading effect deps don't churn), and we accept the lint rule's
+// advisory by silencing it locally.
+/* eslint-disable react-hooks/set-state-in-effect */
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAuth } from '@clerk/nextjs';
 import type {
   SymbolInfo,
@@ -34,10 +45,26 @@ export default function TelegramSettingsPage() {
   const { isLoaded, isSignedIn, getToken } = useAuth();
   const telegram = useTelegramClient();
   const account = useAccountClient();
-  const market = useMemo(() => {
-    if (!isSignedIn) return null;
-    return new MarketDataClient({ getToken: () => getToken() });
-  }, [isSignedIn, getToken]);
+
+  // Clerk's getToken is a fresh function on every render, so it can't
+  // be a useMemo dep. Mirror the same effect+ref dance as the client
+  // hooks above: keep the latest token in a ref, build the client once
+  // when sign-in flips, store in state.
+  const getTokenRef = useRef(getToken);
+  const [market, setMarket] = useState<MarketDataClient | null>(null);
+  const lastMarketSignedIn = useRef<boolean | undefined>(undefined);
+  useEffect(() => {
+    getTokenRef.current = getToken;
+  });
+  useEffect(() => {
+    if (lastMarketSignedIn.current === isSignedIn) return;
+    lastMarketSignedIn.current = isSignedIn;
+    if (!isSignedIn) {
+      setMarket(null);
+      return;
+    }
+    setMarket(new MarketDataClient({ getToken: () => getTokenRef.current() }));
+  }, [isSignedIn]);
 
   // Link status. undefined = not yet loaded; otherwise the API response.
   const [status, setStatus] = useState<{

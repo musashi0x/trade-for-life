@@ -120,9 +120,9 @@ type Config struct {
 	// TelegramDispatchRatePerSecond is the process-local global rate-limit ceiling for
 	// outbound messages, kept below Telegram's 30/s global limit so a second dispatcher
 	// instance could be added without a coordinated cluster counter.
-	TelegramEnabled              bool
-	TelegramBotToken             string
-	TelegramBotUsername          string
+	TelegramEnabled               bool
+	TelegramBotToken              string
+	TelegramBotUsername           string
 	TelegramDispatchRatePerSecond int
 
 	// CrossoverEnabled is the producer-side flag for the EMA7×EMA25 cross+confirm
