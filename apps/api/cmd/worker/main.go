@@ -22,6 +22,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/binance"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/cache"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/config"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/crossover"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/ingest"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
@@ -110,14 +111,36 @@ func run() error {
 
 	deduper := alerts.NewDeduper(alerts.DeduperOptions{Redis: redis.Client, Logger: logger})
 
+	// The crossover producer is the source of the Telegram alert stream. It is flagged
+	// separately from TELEGRAM_ENABLED so a rollout can run the detector against the live
+	// market — accumulating state, reporting cycle counts — while the dispatcher is still
+	// off and nobody is messaged. Off means no detector at all rather than compute and
+	// discard, so the cost of the default is zero.
+	var crossSink scanloop.CrossSink
+	if cfg.CrossoverEnabled {
+		crossSink = crossover.NewPublisher(crossover.PublisherOptions{
+			Redis:  redis.Client,
+			Logger: logger,
+		})
+		logger.Info("crossover producer enabled",
+			slog.String("channel", crossover.ChannelName),
+			slog.Any("timeframes", crossover.SupportedTimeframes),
+		)
+	} else {
+		logger.Info("crossover producer disabled",
+			slog.String("enable_with", "CROSSOVER_ENABLED=true"),
+		)
+	}
+
 	scanStore := store.NewScanStore(db)
 	scan := scanloop.New(scanloop.Options{
-		Store:    scanStore,
-		Candles:  scanloop.NewCachedCandles(klineCache, client),
-		Budget:   budget,
-		Logger:   logger,
-		Accounts: store.NewAlertEvalStore(db),
-		Deduper:  deduper,
+		Store:     scanStore,
+		Candles:   scanloop.NewCachedCandles(klineCache, client),
+		Budget:    budget,
+		Logger:    logger,
+		Accounts:  store.NewAlertEvalStore(db),
+		Deduper:   deduper,
+		CrossSink: crossSink,
 		// No sink yet: alerts are decided, deduped, and counted in the cycle summary, and
 		// discarded after that. The alert store and the SSE fan-out implement AlertSink.
 		Settings: scanner.Settings{

@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/musashi0x/trade-for-life/apps/api/internal/crossover"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/scanner"
@@ -139,6 +140,13 @@ func (l *Loop) cycle(ctx context.Context) {
 	// One line per cycle. A per-symbol line across a few hundred symbols would bury
 	// everything else and outrun retention within hours.
 	logger.Info("scan cycle complete", attrs...)
+
+	// The crossover producer keeps its own counters, so it reports here rather than on a
+	// timer of its own: its numbers only mean something next to the cycle that produced
+	// them.
+	if reporter, ok := l.crossSink.(CrossCycleReporter); ok {
+		reporter.ReportCycle(ctx)
+	}
 }
 
 // sweep analyses every symbol in the set, bounded by the configured concurrency.
@@ -245,6 +253,15 @@ func (l *Loop) analyzeAndStore(
 		}
 		series[timeframe] = candles
 		newest[timeframe] = candles[len(candles)-1].OpenTime
+
+		// The cross+confirm detector reads the same series the classifier does, so it
+		// rides along here rather than loading candles a second time. Only the three
+		// timeframes that produce crossover alerts are handed over: the detector
+		// ignores the rest anyway, and skipping them here saves a Redis round trip per
+		// symbol per cycle for series that can never emit.
+		if crossover.IsSupportedTimeframe(string(timeframe)) {
+			l.crossSink.Cross(ctx, symbol, timeframe, candles)
+		}
 	}
 
 	if len(series) == 0 {

@@ -416,3 +416,176 @@ func TestIsSupportedTimeframe(t *testing.T) {
 		}
 	}
 }
+
+// crossSeries returns a 32-candle series whose EMA7 crosses above EMA25 on
+// index 30 and stays above on index 31, so candles[:31] ends on the cross
+// candle and candles[:32] ends on the candle that can confirm it. It is the
+// shape the idempotency tests below drive through the detector.
+func crossSeries() []indicators.Candle {
+	closes := make([]float64, 0, 32)
+	for i := 0; i < 30; i++ {
+		closes = append(closes, 100-float64(i)*0.1)
+	}
+	closes = append(closes, 110)
+	closes = append(closes, 120)
+	return makeCandles(closes)
+}
+
+// TestCrossAndConfirm_DoesNotConfirmOnCrossCandleWhenReEvaluated is the
+// regression test for the scan loop's calling pattern. The loop evaluates a
+// symbol on its cycle timer and again on every candle close, so the same
+// closed candle reaches the detector repeatedly. Before the idempotency
+// guard, the second evaluation of a candle holding a pending cross fell into
+// the confirm branch and confirmed the cross on the cross candle itself,
+// which is precisely what the single-candle-fakeout filter exists to reject.
+func TestCrossAndConfirm_DoesNotConfirmOnCrossCandleWhenReEvaluated(t *testing.T) {
+	d, _, cleanup := newTestDetector(t)
+	defer cleanup()
+
+	candles := crossSeries()
+	ctx := context.Background()
+
+	ev, err := d.OnClosedCandle(ctx, "BTCUSDT", "4h", candles[:31])
+	if err != nil {
+		t.Fatalf("first evaluation: %v", err)
+	}
+	if ev != nil {
+		t.Fatalf("first evaluation should hold the cross, not emit: %+v", ev)
+	}
+
+	ev, err = d.OnClosedCandle(ctx, "BTCUSDT", "4h", candles[:31])
+	if err != nil {
+		t.Fatalf("second evaluation: %v", err)
+	}
+	if ev != nil {
+		t.Fatalf("re-evaluating the cross candle must not confirm, got %+v", ev)
+	}
+
+	st, err := d.loadState(ctx, "BTCUSDT", "4h")
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if st.LastCrossDirection != string(DirUp) {
+		t.Fatalf("pending cross lost: direction = %q, want UP", st.LastCrossDirection)
+	}
+	if st.LastConfirmCandleOpen != 0 {
+		t.Fatalf("confirm candle recorded on the cross candle: %d", st.LastConfirmCandleOpen)
+	}
+
+	// The cross is still eligible: the next closed candle confirms it.
+	ev, err = d.OnClosedCandle(ctx, "BTCUSDT", "4h", candles[:32])
+	if err != nil || ev == nil {
+		t.Fatalf("next candle should confirm: ev=%+v err=%v", ev, err)
+	}
+	if ev.ConfirmCandleOpenTime == ev.CrossCandleOpenTime {
+		t.Fatalf("confirm and cross candles must differ: %+v", ev)
+	}
+}
+
+// TestDetector_IgnoresStaleSeries covers a shorter window arriving after a
+// longer one, which a cache read can produce. The newer evaluation already
+// happened, so the older one must not move the state machine.
+func TestDetector_IgnoresStaleSeries(t *testing.T) {
+	d, _, cleanup := newTestDetector(t)
+	defer cleanup()
+
+	candles := crossSeries()
+	ctx := context.Background()
+
+	if _, err := d.OnClosedCandle(ctx, "ETHUSDT", "1d", candles[:31]); err != nil {
+		t.Fatalf("seed evaluation: %v", err)
+	}
+	before, err := d.loadState(ctx, "ETHUSDT", "1d")
+	if err != nil {
+		t.Fatalf("load state before: %v", err)
+	}
+
+	ev, err := d.OnClosedCandle(ctx, "ETHUSDT", "1d", candles[:30])
+	if err != nil {
+		t.Fatalf("stale evaluation: %v", err)
+	}
+	if ev != nil {
+		t.Fatalf("stale series must not emit: %+v", ev)
+	}
+
+	after, err := d.loadState(ctx, "ETHUSDT", "1d")
+	if err != nil {
+		t.Fatalf("load state after: %v", err)
+	}
+	if *after != *before {
+		t.Fatalf("stale series altered state: before=%+v after=%+v", *before, *after)
+	}
+}
+
+// TestDetector_AdvancesOnNewerCandle guards against an over-broad guard: a
+// genuinely newer candle must still be evaluated, and the marker must move
+// with it.
+func TestDetector_AdvancesOnNewerCandle(t *testing.T) {
+	d, _, cleanup := newTestDetector(t)
+	defer cleanup()
+
+	candles := crossSeries()
+	ctx := context.Background()
+
+	if _, err := d.OnClosedCandle(ctx, "SOLUSDT", "1h", candles[:31]); err != nil {
+		t.Fatalf("seed evaluation: %v", err)
+	}
+	st, err := d.loadState(ctx, "SOLUSDT", "1h")
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if st.LastEvaluatedCandleOpen != candles[30].OpenTime {
+		t.Fatalf("marker = %d, want %d", st.LastEvaluatedCandleOpen, candles[30].OpenTime)
+	}
+
+	ev, err := d.OnClosedCandle(ctx, "SOLUSDT", "1h", candles[:32])
+	if err != nil || ev == nil {
+		t.Fatalf("newer candle should evaluate and confirm: ev=%+v err=%v", ev, err)
+	}
+	st, err = d.loadState(ctx, "SOLUSDT", "1h")
+	if err != nil {
+		t.Fatalf("load state after: %v", err)
+	}
+	if st.LastEvaluatedCandleOpen != candles[31].OpenTime {
+		t.Fatalf("marker did not advance: %d, want %d", st.LastEvaluatedCandleOpen, candles[31].OpenTime)
+	}
+}
+
+// TestDetector_LegacyStateWithoutMarker covers state persisted before
+// LastEvaluatedCandleOpen existed. It unmarshals with a zero marker, so the
+// guard waves it through; the cross-candle open-time check in the confirm
+// branch is what keeps it from confirming against its own candle.
+func TestDetector_LegacyStateWithoutMarker(t *testing.T) {
+	d, mr, cleanup := newTestDetector(t)
+	defer cleanup()
+
+	candles := crossSeries()
+	ctx := context.Background()
+
+	legacy := map[string]any{
+		"lastSign":              1,
+		"lastCrossDirection":    string(DirUp),
+		"lastCrossCandleOpen":   candles[30].OpenTime,
+		"lastConfirmCandleOpen": 0,
+	}
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatalf("marshal legacy state: %v", err)
+	}
+	if err := mr.Set(stateKey("XRPUSDT", "4h"), string(raw)); err != nil {
+		t.Fatalf("seed legacy state: %v", err)
+	}
+
+	ev, err := d.OnClosedCandle(ctx, "XRPUSDT", "4h", candles[:31])
+	if err != nil {
+		t.Fatalf("evaluate against legacy state: %v", err)
+	}
+	if ev != nil {
+		t.Fatalf("legacy pending cross must not confirm on its own candle: %+v", ev)
+	}
+
+	ev, err = d.OnClosedCandle(ctx, "XRPUSDT", "4h", candles[:32])
+	if err != nil || ev == nil {
+		t.Fatalf("legacy pending cross should confirm on the next candle: ev=%+v err=%v", ev, err)
+	}
+}

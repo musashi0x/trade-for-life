@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"time"
 
@@ -74,6 +75,15 @@ type state struct {
 	LastCrossDirection    string `json:"lastCrossDirection"`
 	LastCrossCandleOpen   int64  `json:"lastCrossCandleOpen"`
 	LastConfirmCandleOpen int64  `json:"lastConfirmCandleOpen"`
+	// LastEvaluatedCandleOpen is the open time of the most recent candle
+	// this pair was evaluated against. It makes evaluation idempotent per
+	// candle, which the scan loop needs: it evaluates a symbol on a timer
+	// and again whenever any candle closes on it, so the same closed candle
+	// reaches the detector many times.
+	//
+	// State written before this field existed unmarshals with zero, which
+	// reads as "never evaluated" and lets the next evaluation proceed.
+	LastEvaluatedCandleOpen int64 `json:"lastEvaluatedCandleOpen"`
 }
 
 // Detector is the per-timeframe cross+confirm detector. It is stateless
@@ -83,13 +93,18 @@ type Detector struct {
 	redis *redis.Client
 	now   func() time.Time
 	logf  func(msg string, args ...any)
+	slog  *slog.Logger
 }
 
-// Options configures a Detector. Logger and Now are optional.
+// Options configures a Detector. Logger, Slog and Now are optional.
+//
+// Logger is the lightweight callback the publisher hooks to tally detections. Slog, when
+// set, additionally receives the state-transition lines at debug level.
 type Options struct {
 	Redis  *redis.Client
 	Now    func() time.Time
 	Logger func(msg string, args ...any)
+	Slog   *slog.Logger
 }
 
 // New builds a detector.
@@ -102,7 +117,7 @@ func New(opts Options) *Detector {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	return &Detector{redis: opts.Redis, now: now, logf: logf}
+	return &Detector{redis: opts.Redis, now: now, logf: logf, slog: opts.Slog}
 }
 
 // IsSupportedTimeframe reports whether the detector will emit events for the
@@ -134,25 +149,49 @@ func (d *Detector) OnClosedCandle(ctx context.Context, symbol, timeframe string,
 		return nil, nil
 	}
 
-	series, err := computeEMASeries(candles)
-	if err != nil {
-		return nil, err
-	}
 	n := len(candles)
 	last := candles[n-1]
 	prev := candles[n-2]
-	curSign := sign(series.ema7[n-1] - series.ema25[n-1])
-	prevSign := sign(series.ema7[n-2] - series.ema25[n-2])
 
 	st, err := d.loadState(ctx, symbol, timeframe)
 	if err != nil {
 		return nil, err
 	}
 
+	// Idempotency guard. The caller is free to hand the same closed candle
+	// over as often as it likes; only the first evaluation of a candle
+	// moves the state machine. Without it, the second evaluation of a
+	// candle holding a pending cross would fall into the confirm branch
+	// below and confirm the cross on the cross candle itself — exactly
+	// what the confirmation rule exists to prevent.
+	//
+	// The comparison is <= rather than == so an older series (a cache read
+	// that returns a shorter window than the previous call) is dropped too:
+	// the newer evaluation already happened.
+	if st != nil && last.OpenTime <= st.LastEvaluatedCandleOpen {
+		return nil, nil
+	}
+
+	// The EMA pass is deliberately after the guard: the repeat path is the
+	// common one and it should cost a Redis read and nothing else.
+	series, err := computeEMASeries(candles)
+	if err != nil {
+		return nil, err
+	}
+	curSign := sign(series.ema7[n-1] - series.ema25[n-1])
+	prevSign := sign(series.ema7[n-2] - series.ema25[n-2])
+
 	// Case 1: a cross exists from the previous step and we are on the next
 	// closed candle. Confirm if the close of the latest candle is on the
 	// correct side of EMA7.
-	if st != nil && st.LastCrossDirection != "" && st.LastConfirmCandleOpen == 0 {
+	//
+	// The open-time comparison is the second half of the fakeout filter and
+	// is deliberately independent of the guard above: state persisted before
+	// LastEvaluatedCandleOpen existed carries a zero marker, so the guard
+	// waves it through, and only this check keeps a pending cross from
+	// confirming against its own candle.
+	if st != nil && st.LastCrossDirection != "" && st.LastConfirmCandleOpen == 0 &&
+		last.OpenTime > st.LastCrossCandleOpen {
 		confirmDir := Direction(st.LastCrossDirection)
 		ema7Now := series.ema7[n-1]
 		ema25Now := series.ema25[n-1]
@@ -166,7 +205,7 @@ func (d *Detector) OnClosedCandle(ctx context.Context, symbol, timeframe string,
 		if confirmed {
 			ev := buildEvent(symbol, timeframe, confirmDir, last, prev, ema7Now, ema25Now, d.now())
 			st.LastConfirmCandleOpen = last.OpenTime
-			if err := d.saveState(ctx, symbol, timeframe, st); err != nil {
+			if err := d.saveEvaluated(ctx, symbol, timeframe, st, last.OpenTime); err != nil {
 				return nil, err
 			}
 			d.logf("crossover.confirmed", "symbol", symbol, "timeframe", timeframe, "direction", string(confirmDir), "event_id", ev.EventID)
@@ -176,7 +215,7 @@ func (d *Detector) OnClosedCandle(ctx context.Context, symbol, timeframe string,
 		st.LastCrossDirection = ""
 		st.LastCrossCandleOpen = 0
 		st.LastSign = curSign
-		if err := d.saveState(ctx, symbol, timeframe, st); err != nil {
+		if err := d.saveEvaluated(ctx, symbol, timeframe, st, last.OpenTime); err != nil {
 			return nil, err
 		}
 		return nil, nil
@@ -194,7 +233,7 @@ func (d *Detector) OnClosedCandle(ctx context.Context, symbol, timeframe string,
 			LastCrossCandleOpen:   last.OpenTime,
 			LastConfirmCandleOpen: 0,
 		}
-		if err := d.saveState(ctx, symbol, timeframe, newState); err != nil {
+		if err := d.saveEvaluated(ctx, symbol, timeframe, newState, last.OpenTime); err != nil {
 			return nil, err
 		}
 		d.logf("crossover.detected", "symbol", symbol, "timeframe", timeframe, "direction", newState.LastCrossDirection)
@@ -206,7 +245,7 @@ func (d *Detector) OnClosedCandle(ctx context.Context, symbol, timeframe string,
 		st = &state{}
 	}
 	st.LastSign = curSign
-	if err := d.saveState(ctx, symbol, timeframe, st); err != nil {
+	if err := d.saveEvaluated(ctx, symbol, timeframe, st, last.OpenTime); err != nil {
 		return nil, err
 	}
 	return nil, nil
@@ -261,7 +300,21 @@ func (d *Detector) loadState(ctx context.Context, symbol, timeframe string) (*st
 	return &st, nil
 }
 
+// saveEvaluated stamps the evaluated-candle marker and persists the state.
+// Every path out of OnClosedCandle that writes state goes through it, so a
+// new branch cannot forget the marker and silently reopen the double-confirm
+// hole the guard closes.
+func (d *Detector) saveEvaluated(ctx context.Context, symbol, timeframe string, st *state, evaluatedOpen int64) error {
+	st.LastEvaluatedCandleOpen = evaluatedOpen
+	return d.saveState(ctx, symbol, timeframe, st)
+}
+
 func (d *Detector) saveState(ctx context.Context, symbol, timeframe string, st *state) error {
+	// Only writes are logged, not reads. A load happens for every symbol on every
+	// timeframe of every cycle and would be pure volume; a save marks an actual move of
+	// the state machine, which is the thing worth being able to replay.
+	EmitStateTransition(d.slog, "save", symbol, timeframe, st)
+
 	b, err := json.Marshal(st)
 	if err != nil {
 		return err

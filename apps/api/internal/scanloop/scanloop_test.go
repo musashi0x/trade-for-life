@@ -713,3 +713,181 @@ func TestAlertEvaluationEmitsNoExtraLinesAtInfo(t *testing.T) {
 		t.Errorf("a cycle raising ten alerts emitted %d non-debug lines, want at most 2", atInfoOrAbove)
 	}
 }
+
+// recordingCrossSink captures what the loop hands the crossover producer.
+type recordingCrossSink struct {
+	mu    sync.Mutex
+	calls []crossCall
+}
+
+type crossCall struct {
+	symbol    string
+	timeframe indicators.Timeframe
+	lastOpen  int64
+	length    int
+}
+
+func (s *recordingCrossSink) Cross(
+	_ context.Context, symbol string, timeframe indicators.Timeframe, candles []indicators.Candle,
+) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	call := crossCall{symbol: symbol, timeframe: timeframe, length: len(candles)}
+	if len(candles) > 0 {
+		call.lastOpen = candles[len(candles)-1].OpenTime
+	}
+	s.calls = append(s.calls, call)
+}
+
+func (s *recordingCrossSink) snapshot() []crossCall {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]crossCall(nil), s.calls...)
+}
+
+// TestCrossSinkReceivesOnlySupportedTimeframes pins the filter at the call site: 5m and 15m
+// are scanned for classification but can never produce a crossover alert, and handing them
+// over would cost a Redis round trip per symbol per cycle for nothing.
+func TestCrossSinkReceivesOnlySupportedTimeframes(t *testing.T) {
+	store := newFakeStore("BTCUSDT", "ETHUSDT")
+	sink := &recordingCrossSink{}
+	loop, _ := testLoop(t, store, &fakeCandles{}, Options{
+		CrossSink: sink,
+		Settings: scanner.Settings{
+			EmaPeriods:           []int{7, 25, 50},
+			FormationWindow:      5,
+			TouchThreshold:       0.0015,
+			EnabledTimeframes:    []indicators.Timeframe{indicators.TF15m, indicators.TF1h, indicators.TF4h},
+			MinAlignedTimeframes: 1,
+			AnchorTimeframe:      indicators.TF1h,
+		},
+	})
+
+	loop.cycle(context.Background())
+
+	got := map[string]map[indicators.Timeframe]int{}
+	for _, call := range sink.snapshot() {
+		if got[call.symbol] == nil {
+			got[call.symbol] = map[indicators.Timeframe]int{}
+		}
+		got[call.symbol][call.timeframe]++
+	}
+
+	for _, symbol := range []string{"BTCUSDT", "ETHUSDT"} {
+		per := got[symbol]
+		if per[indicators.TF15m] != 0 {
+			t.Errorf("%s: 15m was handed to the cross sink %d times, want 0", symbol, per[indicators.TF15m])
+		}
+		if per[indicators.TF1h] != 1 {
+			t.Errorf("%s: 1h reached the cross sink %d times, want 1", symbol, per[indicators.TF1h])
+		}
+		if per[indicators.TF4h] != 1 {
+			t.Errorf("%s: 4h reached the cross sink %d times, want 1", symbol, per[indicators.TF4h])
+		}
+	}
+}
+
+// TestCrossSinkReceivesTheAnalysedSeries asserts the producer sees the same candles the
+// classifier did, rather than a second, possibly divergent load.
+func TestCrossSinkReceivesTheAnalysedSeries(t *testing.T) {
+	store := newFakeStore("BTCUSDT")
+	sink := &recordingCrossSink{}
+	candles := &fakeCandles{}
+	loop, _ := testLoop(t, store, candles, Options{CrossSink: sink})
+
+	loop.cycle(context.Background())
+
+	calls := sink.snapshot()
+	if len(calls) != 1 {
+		t.Fatalf("cross sink called %d times, want 1", len(calls))
+	}
+	want, err := candles.Series(context.Background(), "BTCUSDT", indicators.TF1h)
+	if err != nil {
+		t.Fatalf("reference series: %v", err)
+	}
+	if calls[0].length != len(want) {
+		t.Errorf("series length = %d, want %d", calls[0].length, len(want))
+	}
+	if calls[0].lastOpen != want[len(want)-1].OpenTime {
+		t.Errorf("newest candle = %d, want %d", calls[0].lastOpen, want[len(want)-1].OpenTime)
+	}
+
+	result, ok := store.savedResult("BTCUSDT")
+	if !ok {
+		t.Fatal("the scan result was not persisted")
+	}
+	if result.NewestCandleOpenTime[indicators.TF1h] != calls[0].lastOpen {
+		t.Errorf(
+			"the producer and the persisted row disagree on the newest candle: %d vs %d",
+			calls[0].lastOpen, result.NewestCandleOpenTime[indicators.TF1h],
+		)
+	}
+}
+
+// TestLoopWithoutACrossSinkStillScans is the default-path guard: a worker with the producer
+// disabled passes no sink, and the loop must behave exactly as it did before the seam.
+func TestLoopWithoutACrossSinkStillScans(t *testing.T) {
+	store := newFakeStore("BTCUSDT", "ETHUSDT", "SOLUSDT")
+	loop, _ := testLoop(t, store, &fakeCandles{}, Options{})
+
+	loop.cycle(context.Background())
+
+	if store.savedCount() != 3 {
+		t.Fatalf("persisted %d results, want 3", store.savedCount())
+	}
+}
+
+// reportingCrossSink counts ReportCycle calls alongside the per-symbol ones.
+type reportingCrossSink struct {
+	recordingCrossSink
+	reports int
+}
+
+func (s *reportingCrossSink) ReportCycle(context.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reports++
+}
+
+func (s *reportingCrossSink) reportCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reports
+}
+
+// TestCrossCycleReporterFiresOncePerCycle pins the summary's cadence. A line per symbol
+// across a few hundred symbols would bury everything else, which is the same reason the scan
+// loop's own summary is one line per cycle.
+func TestCrossCycleReporterFiresOncePerCycle(t *testing.T) {
+	store := newFakeStore("AAAUSDT", "BBBUSDT", "CCCUSDT", "DDDUSDT")
+	sink := &reportingCrossSink{}
+	loop, _ := testLoop(t, store, &fakeCandles{}, Options{CrossSink: sink})
+
+	loop.cycle(context.Background())
+
+	if got := sink.reportCount(); got != 1 {
+		t.Fatalf("ReportCycle fired %d times for one cycle, want 1", got)
+	}
+	if got := len(sink.snapshot()); got != 4 {
+		t.Fatalf("cross sink saw %d symbols, want 4", got)
+	}
+
+	loop.cycle(context.Background())
+
+	if got := sink.reportCount(); got != 2 {
+		t.Fatalf("ReportCycle fired %d times for two cycles, want 2", got)
+	}
+}
+
+// TestCrossCycleReporterIsOptional keeps the plain-sink path working: a producer that keeps
+// no counters must not be required to implement the reporter.
+func TestCrossCycleReporterIsOptional(t *testing.T) {
+	store := newFakeStore("AAAUSDT")
+	loop, _ := testLoop(t, store, &fakeCandles{}, Options{CrossSink: &recordingCrossSink{}})
+
+	loop.cycle(context.Background())
+
+	if store.savedCount() != 1 {
+		t.Fatalf("persisted %d results, want 1", store.savedCount())
+	}
+}

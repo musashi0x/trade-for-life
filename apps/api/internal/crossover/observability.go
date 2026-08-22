@@ -14,10 +14,18 @@ import (
 // symbols were evaluated, how many crosses were detected, how many
 // were confirmed.
 type CycleSummary struct {
-	Timeframe       string `json:"timeframe"`
-	SymbolsScanned  int    `json:"symbols_scanned"`
-	CrossesDetected int    `json:"crosses_detected"`
-	CrossesConfirmed int   `json:"crosses_confirmed"`
+	Timeframe string `json:"timeframe"`
+	// SymbolsScanned counts evaluations, not distinct symbols, so it runs slightly ahead
+	// of the scan cycle's own symbols_scanned: the loop also evaluates a symbol whenever a
+	// candle closes on it, and those repeats reach the detector's idempotency guard and
+	// return without doing anything. A number a little above the sweep's is healthy.
+	SymbolsScanned int `json:"symbols_scanned"`
+	CrossesDetected  int    `json:"crosses_detected"`
+	CrossesConfirmed int    `json:"crosses_confirmed"`
+	// PublishFailures counts crosses that were confirmed but never reached the channel,
+	// plus detector faults. A non-zero value means alerts were lost: pub/sub has no
+	// persistence, and the detector's state has already advanced past the confirm candle.
+	PublishFailures int `json:"publish_failures"`
 }
 
 // EmitCycleSummary writes the per-cycle summary as a single JSON log
@@ -37,6 +45,7 @@ func EmitCycleSummary(logger *slog.Logger, summary CycleSummary) {
 		slog.Int("symbols_scanned", summary.SymbolsScanned),
 		slog.Int("crosses_detected", summary.CrossesDetected),
 		slog.Int("crosses_confirmed", summary.CrossesConfirmed),
+		slog.Int("publish_failures", summary.PublishFailures),
 	)
 }
 
@@ -45,7 +54,7 @@ func EmitCycleSummary(logger *slog.Logger, summary CycleSummary) {
 // line is at debug level so it does not pollute prod logs; the
 // LOG_LEVEL=debug flag is the switch.
 type StateTransitionLog struct {
-	Op        string `json:"op"`        // "load" or "save"
+	Op        string `json:"op"` // "load" or "save"
 	Symbol    string `json:"symbol"`
 	Timeframe string `json:"timeframe"`
 	State     *state `json:"state,omitempty"`
@@ -72,9 +81,9 @@ func EmitStateTransition(logger *slog.Logger, op, symbol, timeframe string, st *
 // package) so a future metrics middleware can register it once at
 // startup without the dispatcher importing observability directly.
 type PublishStats struct {
-	Channel        string `json:"channel"`
-	EventsPublished int   `json:"events_published"`
-	EventsFailed    int   `json:"events_failed"`
+	Channel         string `json:"channel"`
+	EventsPublished int    `json:"events_published"`
+	EventsFailed    int    `json:"events_failed"`
 }
 
 // Publish writes the event to the Redis pub/sub channel. The detector
