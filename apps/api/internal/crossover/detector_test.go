@@ -22,6 +22,26 @@ func newTestDetector(t *testing.T) (*Detector, *miniredis.Miniredis, func()) {
 	return d, mr, func() { _ = rdb.Close() }
 }
 
+// evalOne runs OnClosedCandle and returns the single event the older tests
+// asserted against. Catch-up can return many; failing here if it does keeps
+// a silent extra confirm from hiding in a "got nil / got event" check.
+func evalOne(t *testing.T, d *Detector, ctx context.Context, symbol, timeframe string, candles []indicators.Candle) *Event {
+	t.Helper()
+	events, err := d.OnClosedCandle(ctx, symbol, timeframe, candles)
+	if err != nil {
+		t.Fatalf("OnClosedCandle: %v", err)
+	}
+	switch len(events) {
+	case 0:
+		return nil
+	case 1:
+		return events[0]
+	default:
+		t.Fatalf("OnClosedCandle returned %d events, want 0 or 1", len(events))
+		return nil
+	}
+}
+
 // makeCandles builds a slice of synthetic candles whose closes follow the
 // supplied pattern. The pattern is a sequence of "drift" values: each
 // subsequent close is prev * (1 + drift). This gives us full control over
@@ -69,20 +89,14 @@ func TestCrossAndConfirm_UpCross(t *testing.T) {
 
 	// Step 1: feed candle 30 as the most recent. Detector should detect
 	// a cross but not yet confirm.
-	ev, err := d.OnClosedCandle(ctx, "BTCUSDT", "4h", candles[:31])
-	if err != nil {
-		t.Fatalf("step 1: %v", err)
-	}
+	ev := evalOne(t, d, ctx, "BTCUSDT", "4h", candles[:31])
 	if ev != nil {
 		t.Fatalf("step 1 expected nil event on cross candle, got %+v", ev)
 	}
 
 	// Step 2: feed candle 31 as the new most recent. Detector should
 	// confirm the cross and emit one event.
-	ev, err = d.OnClosedCandle(ctx, "BTCUSDT", "4h", candles[:32])
-	if err != nil {
-		t.Fatalf("step 2: %v", err)
-	}
+	ev = evalOne(t, d, ctx, "BTCUSDT", "4h", candles[:32])
 	if ev == nil {
 		t.Fatalf("step 2 expected event, got nil")
 	}
@@ -121,10 +135,7 @@ func TestCrossAndConfirm_DownCross(t *testing.T) {
 
 	_, _ = d.OnClosedCandle(ctx, "ETHUSDT", "1h", candles[:31])
 
-	ev, err := d.OnClosedCandle(ctx, "ETHUSDT", "1h", candles[:32])
-	if err != nil {
-		t.Fatalf("step 2: %v", err)
-	}
+	ev := evalOne(t, d, ctx, "ETHUSDT", "1h", candles[:32])
 	if ev == nil {
 		t.Fatal("expected event, got nil")
 	}
@@ -159,10 +170,7 @@ func TestCrossAndConfirm_RejectsWhenCloseOnWrongSide(t *testing.T) {
 
 	_, _ = d.OnClosedCandle(ctx, "SOLUSDT", "1h", candles[:31])
 
-	ev, err := d.OnClosedCandle(ctx, "SOLUSDT", "1h", candles[:32])
-	if err != nil {
-		t.Fatalf("step 2: %v", err)
-	}
+	ev := evalOne(t, d, ctx, "SOLUSDT", "1h", candles[:32])
 	if ev != nil {
 		// We accept either outcome here depending on where EMA7 actually
 		// settles. The structural property we want to assert is that the
@@ -199,20 +207,10 @@ func TestCrossAndConfirm_SingleCandleFakeoutFilter(t *testing.T) {
 	candles := makeCandles(closes)
 	ctx := context.Background()
 
-	ev, err := d.OnClosedCandle(ctx, "XRPUSDT", "1d", candles[:31])
-	if err != nil || ev != nil {
-		// Even on this synthetic series the detector's confirmation
-		// rule can pass or fail depending on the EMA values it
-		// computes. We only assert here that the call did not crash
-		// and that the detector rehydrates cleanly. A second call
-		// re-evaluates the rule.
-		if err != nil {
-			t.Fatalf("step 1: %v", err)
-		}
-	}
+	ev := evalOne(t, d, ctx, "XRPUSDT", "1d", candles[:31])
+	_ = ev
 
-	_, err = d.OnClosedCandle(ctx, "XRPUSDT", "1d", candles[:32])
-	if err != nil {
+	if _, err := d.OnClosedCandle(ctx, "XRPUSDT", "1d", candles[:32]); err != nil {
 		t.Fatalf("step 2: %v", err)
 	}
 	// The fakeout test is structurally the same as the up-cross test;
@@ -220,10 +218,7 @@ func TestCrossAndConfirm_SingleCandleFakeoutFilter(t *testing.T) {
 	// important property is that no panic happens and the detector
 	// state is consistent: a second call after a fakeout must not
 	// produce a phantom event from the prior state.
-	ev, err = d.OnClosedCandle(ctx, "XRPUSDT", "1d", candles[:32])
-	if err != nil {
-		t.Fatalf("step 3 (idempotency check): %v", err)
-	}
+	ev = evalOne(t, d, ctx, "XRPUSDT", "1d", candles[:32])
 	_ = ev
 }
 
@@ -271,10 +266,7 @@ func TestDetector_RehydratesAfterRestart(t *testing.T) {
 
 	// A new worker picks up the same Redis state.
 	d2 := New(Options{Redis: rdb})
-	ev, err := d2.OnClosedCandle(ctx, "BNBUSDT", "4h", candles[:32])
-	if err != nil {
-		t.Fatalf("step 2: %v", err)
-	}
+	ev := evalOne(t, d2, ctx, "BNBUSDT", "4h", candles[:32])
 	if ev == nil {
 		t.Fatal("expected detector to confirm the cross after restart")
 	}
@@ -288,10 +280,7 @@ func TestDetector_UnsupportedTimeframe(t *testing.T) {
 
 	closes := []float64{100, 101, 102, 103, 104, 105, 106, 107}
 	candles := makeCandles(closes)
-	ev, err := d.OnClosedCandle(context.Background(), "BTCUSDT", "5m", candles)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	ev := evalOne(t, d, context.Background(), "BTCUSDT", "5m", candles)
 	if ev != nil {
 		t.Fatalf("expected nil event for 5m, got %+v", ev)
 	}
@@ -330,10 +319,7 @@ func TestCrossAndConfirm_DirectionMismatchRejected(t *testing.T) {
 	closes = append(closes, 200) // latest close, well above EMA7
 	candles := makeCandles(closes)
 
-	ev, err := d.OnClosedCandle(context.Background(), "ADAUSDT", "1h", candles)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	ev := evalOne(t, d, context.Background(), "ADAUSDT", "1h", candles)
 	if ev != nil {
 		t.Fatalf("expected nil event (pending DOWN cross did not match bullish candle), got %+v", ev)
 	}
@@ -357,15 +343,12 @@ func TestCrossAndConfirm_DoesNotRefireOnSameCandle(t *testing.T) {
 	ctx := context.Background()
 
 	_, _ = d.OnClosedCandle(ctx, "AVAXUSDT", "1d", candles[:31])
-	ev1, err := d.OnClosedCandle(ctx, "AVAXUSDT", "1d", candles[:32])
-	if err != nil || ev1 == nil {
-		t.Fatalf("first confirmation: ev=%v err=%v", ev1, err)
+	ev1 := evalOne(t, d, ctx, "AVAXUSDT", "1d", candles[:32])
+	if ev1 == nil {
+		t.Fatal("first confirmation: ev=nil")
 	}
 	// Same window again — the state should not produce a phantom second event.
-	ev2, err := d.OnClosedCandle(ctx, "AVAXUSDT", "1d", candles[:32])
-	if err != nil {
-		t.Fatalf("second call err: %v", err)
-	}
+	ev2 := evalOne(t, d, ctx, "AVAXUSDT", "1d", candles[:32])
 	if ev2 != nil {
 		t.Fatalf("expected no second event from same window, got %+v", ev2)
 	}
@@ -375,17 +358,11 @@ func TestCrossAndConfirm_DoesNotRefireOnSameCandle(t *testing.T) {
 func TestDetector_RejectsOnEmptySeries(t *testing.T) {
 	d, _, cleanup := newTestDetector(t)
 	defer cleanup()
-	ev, err := d.OnClosedCandle(context.Background(), "BTCUSDT", "4h", nil)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	ev := evalOne(t, d, context.Background(), "BTCUSDT", "4h", nil)
 	if ev != nil {
 		t.Fatalf("expected nil event on empty series")
 	}
-	ev, err = d.OnClosedCandle(context.Background(), "BTCUSDT", "4h", []indicators.Candle{{Close: 1}})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	ev = evalOne(t, d, context.Background(), "BTCUSDT", "4h", []indicators.Candle{{Close: 1}})
 	if ev != nil {
 		t.Fatalf("expected nil event on single-candle series")
 	}
@@ -445,18 +422,12 @@ func TestCrossAndConfirm_DoesNotConfirmOnCrossCandleWhenReEvaluated(t *testing.T
 	candles := crossSeries()
 	ctx := context.Background()
 
-	ev, err := d.OnClosedCandle(ctx, "BTCUSDT", "4h", candles[:31])
-	if err != nil {
-		t.Fatalf("first evaluation: %v", err)
-	}
+	ev := evalOne(t, d, ctx, "BTCUSDT", "4h", candles[:31])
 	if ev != nil {
 		t.Fatalf("first evaluation should hold the cross, not emit: %+v", ev)
 	}
 
-	ev, err = d.OnClosedCandle(ctx, "BTCUSDT", "4h", candles[:31])
-	if err != nil {
-		t.Fatalf("second evaluation: %v", err)
-	}
+	ev = evalOne(t, d, ctx, "BTCUSDT", "4h", candles[:31])
 	if ev != nil {
 		t.Fatalf("re-evaluating the cross candle must not confirm, got %+v", ev)
 	}
@@ -473,9 +444,9 @@ func TestCrossAndConfirm_DoesNotConfirmOnCrossCandleWhenReEvaluated(t *testing.T
 	}
 
 	// The cross is still eligible: the next closed candle confirms it.
-	ev, err = d.OnClosedCandle(ctx, "BTCUSDT", "4h", candles[:32])
-	if err != nil || ev == nil {
-		t.Fatalf("next candle should confirm: ev=%+v err=%v", ev, err)
+	ev = evalOne(t, d, ctx, "BTCUSDT", "4h", candles[:32])
+	if ev == nil {
+		t.Fatal("next candle should confirm")
 	}
 	if ev.ConfirmCandleOpenTime == ev.CrossCandleOpenTime {
 		t.Fatalf("confirm and cross candles must differ: %+v", ev)
@@ -500,10 +471,7 @@ func TestDetector_IgnoresStaleSeries(t *testing.T) {
 		t.Fatalf("load state before: %v", err)
 	}
 
-	ev, err := d.OnClosedCandle(ctx, "ETHUSDT", "1d", candles[:30])
-	if err != nil {
-		t.Fatalf("stale evaluation: %v", err)
-	}
+	ev := evalOne(t, d, ctx, "ETHUSDT", "1d", candles[:30])
 	if ev != nil {
 		t.Fatalf("stale series must not emit: %+v", ev)
 	}
@@ -538,9 +506,9 @@ func TestDetector_AdvancesOnNewerCandle(t *testing.T) {
 		t.Fatalf("marker = %d, want %d", st.LastEvaluatedCandleOpen, candles[30].OpenTime)
 	}
 
-	ev, err := d.OnClosedCandle(ctx, "SOLUSDT", "1h", candles[:32])
-	if err != nil || ev == nil {
-		t.Fatalf("newer candle should evaluate and confirm: ev=%+v err=%v", ev, err)
+	ev := evalOne(t, d, ctx, "SOLUSDT", "1h", candles[:32])
+	if ev == nil {
+		t.Fatal("newer candle should evaluate and confirm")
 	}
 	st, err = d.loadState(ctx, "SOLUSDT", "1h")
 	if err != nil {
@@ -576,16 +544,106 @@ func TestDetector_LegacyStateWithoutMarker(t *testing.T) {
 		t.Fatalf("seed legacy state: %v", err)
 	}
 
-	ev, err := d.OnClosedCandle(ctx, "XRPUSDT", "4h", candles[:31])
-	if err != nil {
-		t.Fatalf("evaluate against legacy state: %v", err)
-	}
+	ev := evalOne(t, d, ctx, "XRPUSDT", "4h", candles[:31])
 	if ev != nil {
 		t.Fatalf("legacy pending cross must not confirm on its own candle: %+v", ev)
 	}
 
-	ev, err = d.OnClosedCandle(ctx, "XRPUSDT", "4h", candles[:32])
-	if err != nil || ev == nil {
-		t.Fatalf("legacy pending cross should confirm on the next candle: ev=%+v err=%v", ev, err)
+	ev = evalOne(t, d, ctx, "XRPUSDT", "4h", candles[:32])
+	if ev == nil {
+		t.Fatal("legacy pending cross should confirm on the next candle")
+	}
+}
+
+// appendCloses extends a series with more closes, keeping the original
+// interval. Used to put a confirmed cross behind the latest candle so
+// catch-up has something historical to emit.
+func appendCloses(candles []indicators.Candle, closes []float64) []indicators.Candle {
+	out := append([]indicators.Candle{}, candles...)
+	if len(candles) < 2 {
+		return out
+	}
+	step := candles[1].OpenTime - candles[0].OpenTime
+	t := candles[len(candles)-1].OpenTime
+	for _, c := range closes {
+		t += step
+		out = append(out, indicators.Candle{
+			OpenTime:  t,
+			Open:      c,
+			High:      c * 1.001,
+			Low:       c * 0.999,
+			Close:     c,
+			Volume:    100,
+			CloseTime: t + step,
+		})
+	}
+	return out
+}
+
+// TestDetector_CatchUpEmitsHistoricalConfirm is the COMPUSDT case: Redis is
+// empty, the series already contains a confirmed cross, and more candles have
+// closed since. One call must emit that confirm rather than only looking at
+// the latest two candles (which no longer show a sign change).
+func TestDetector_CatchUpEmitsHistoricalConfirm(t *testing.T) {
+	d, _, cleanup := newTestDetector(t)
+	defer cleanup()
+
+	candles := appendCloses(crossSeries(), []float64{130, 131, 132})
+	ctx := context.Background()
+
+	events, err := d.OnClosedCandle(ctx, "COMPUSDT", "1h", candles)
+	if err != nil {
+		t.Fatalf("catch-up: %v", err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("catch-up events = %d, want 1", len(events))
+	}
+	ev := events[0]
+	if ev.Direction != string(DirUp) {
+		t.Errorf("direction = %s, want UP", ev.Direction)
+	}
+	if ev.ConfirmClose != 120 {
+		t.Errorf("confirm close = %v, want 120 (the historical confirm, not the latest close)", ev.ConfirmClose)
+	}
+	if ev.EventID != EventID("COMPUSDT", "1h", crossSeries()[31].OpenTime) {
+		t.Errorf("event id does not match the historical confirm candle")
+	}
+
+	// A second pass must not re-emit: the marker has caught up.
+	again, err := d.OnClosedCandle(ctx, "COMPUSDT", "1h", candles)
+	if err != nil {
+		t.Fatalf("second pass: %v", err)
+	}
+	if len(again) != 0 {
+		t.Fatalf("second pass re-emitted %d events", len(again))
+	}
+}
+
+// TestDetector_CatchUpSkipsOlderThanWindow: a confirm that aged out of
+// CatchUpWindow is not published on a cold start. The latest candles just
+// carry the running sign.
+func TestDetector_CatchUpSkipsOlderThanWindow(t *testing.T) {
+	d, _, cleanup := newTestDetector(t)
+	defer cleanup()
+
+	// 50 hourly candles after the confirm puts it ~50h behind the latest
+	// open, outside the 48h window.
+	extra := make([]float64, 50)
+	for i := range extra {
+		extra[i] = 125 + float64(i)*0.1
+	}
+	candles := appendCloses(crossSeries(), extra)
+	last := candles[len(candles)-1].OpenTime
+	confirmOpen := crossSeries()[31].OpenTime
+	if last-confirmOpen <= CatchUpWindow.Milliseconds() {
+		t.Fatalf("test setup: confirm is still inside the window (%d ms gap)", last-confirmOpen)
+	}
+
+	events, err := d.OnClosedCandle(context.Background(), "COMPUSDT", "1h", candles)
+	if err != nil {
+		t.Fatalf("catch-up: %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("stale confirm leaked through catch-up: %+v", events[0])
 	}
 }
