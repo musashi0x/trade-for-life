@@ -47,6 +47,17 @@ Giá (nến xác nhận): 67,432.10
 24h: +2.3%
 Xu hướng: TĂNG
 Đã có nến xác nhận ở khung 4H
+
+Nến cross: 20/08/2026 12:00 ICT
+Nến xác nhận: 20/08/2026 16:00 ICT
+Chart Binance: https://www.binance.com/vi/trade/BTC_USDT?type=spot&interval=4h
+```
+
+A confirm the detector recovered from the last 48 hours (producer was off,
+worker gap) adds a banner so the user can tell it apart from a live close:
+
+```
+⚠️ DẤU HIỆU CŨ — bot bắt lại tín hiệu đã xác nhận trước đó
 ```
 
 The marker "Đã có nến xác nhận ở khung X" is the user-facing version of the

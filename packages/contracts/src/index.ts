@@ -336,6 +336,8 @@ export interface CrossoverConfirmedEvent {
   ema7AtConfirm: number;
   ema25AtConfirm: number;
   detectedAt: string;
+  /** True when the detector replayed a confirm that was not the latest closed candle. */
+  catchUp?: boolean;
 }
 
 /** `GET /v1/telegram/status` — the user's link state and preferences. */

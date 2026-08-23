@@ -3,17 +3,63 @@ package telegram
 import (
 	"fmt"
 	"strings"
+	"time"
+
+	"github.com/musashi0x/trade-for-life/apps/api/internal/crossover"
 )
 
+// ict is Vietnam time. Alert copy is Vietnamese; wall-clock in the message
+// is ICT so the user does not have to convert from UTC on a phone.
+var ict = time.FixedZone("ICT", 7*3600)
+
+// MessageInput is the data FormatMessage needs. Times may be zero: the
+// time lines are omitted rather than printing the zero date.
+type MessageInput struct {
+	Symbol      string
+	Price       float64
+	Change24h   float64
+	Direction   string
+	Timeframe   string
+	CrossOpen   time.Time
+	ConfirmOpen time.Time
+	CatchUp     bool
+}
+
+// MessageFromEvent builds MessageInput from a CROSSOVER_CONFIRMED payload.
+func MessageFromEvent(ev *crossover.Event, change24h float64) MessageInput {
+	in := MessageInput{
+		Symbol:    ev.Symbol,
+		Price:     ev.ConfirmClose,
+		Change24h: change24h,
+		Direction: ev.Direction,
+		Timeframe: ev.Timeframe,
+		CatchUp:   ev.CatchUp,
+	}
+	in.CrossOpen = parseEventTime(ev.CrossCandleOpenTime)
+	in.ConfirmOpen = parseEventTime(ev.ConfirmCandleOpenTime)
+	return in
+}
+
+func parseEventTime(s string) time.Time {
+	if s == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
 // FormatMessage renders the user-facing Vietnamese text of a crossover
-// alert. The contract is the one in
-// openspec/changes/telegram-alerts-ema-ribbon/specs/telegram-alerts/spec.md
-// (Requirement: Alert message format). Plain text only, no Markdown, no
-// HTML — both renderers introduce escaping pitfalls for prices and
-// percentages, and the text is short enough that the lack of styling is
-// not a loss.
+// alert. Plain text only, no Markdown, no HTML — Telegram auto-links the
+// https URL. Underscores in the Binance pair path are part of the URL,
+// not markdown emphasis.
 //
-// Example output (4H, up cross, BTCUSDT, 24h +2.34%):
+// Live example (4H, up cross, BTCUSDT):
 //
 //	🔔 CẢNH BÁO EMA 7×25 — KHUNG 4H
 //
@@ -22,23 +68,74 @@ import (
 //	24h: +2.34%
 //	Xu hướng: TĂNG
 //	Đã có nến xác nhận ở khung 4H
-func FormatMessage(symbol string, price, change24h float64, direction, timeframe string) string {
+//
+//	Nến cross: 20/08/2026 12:00 ICT
+//	Nến xác nhận: 20/08/2026 16:00 ICT
+//	Chart Binance: https://www.binance.com/vi/trade/BTC_USDT?type=spot&interval=4h
+//
+// A catch-up event (confirm already closed before this evaluation) adds a
+// banner so the user can tell a recovered older signal from a live one.
+func FormatMessage(in MessageInput) string {
 	var b strings.Builder
+	if in.CatchUp {
+		b.WriteString("⚠️ DẤU HIỆU CŨ — bot bắt lại tín hiệu đã xác nhận trước đó\n\n")
+	}
 	b.WriteString("🔔 CẢNH BÁO EMA 7×25 — KHUNG ")
-	b.WriteString(strings.ToUpper(timeframe))
+	b.WriteString(strings.ToUpper(in.Timeframe))
 	b.WriteString("\n\n")
 	b.WriteString("Cặp: ")
-	b.WriteString(strings.ToUpper(symbol))
+	b.WriteString(strings.ToUpper(in.Symbol))
 	b.WriteString("\n")
-	fmt.Fprintf(&b, "Giá (nến xác nhận): %s\n", formatPrice(price))
-	fmt.Fprintf(&b, "24h: %s\n", formatChange(change24h))
-	if direction == "UP" {
+	fmt.Fprintf(&b, "Giá (nến xác nhận): %s\n", formatPrice(in.Price))
+	fmt.Fprintf(&b, "24h: %s\n", formatChange(in.Change24h))
+	if in.Direction == "UP" {
 		b.WriteString("Xu hướng: TĂNG\n")
 	} else {
 		b.WriteString("Xu hướng: GIẢM\n")
 	}
-	fmt.Fprintf(&b, "Đã có nến xác nhận ở khung %s", strings.ToUpper(timeframe))
-	return b.String()
+	fmt.Fprintf(&b, "Đã có nến xác nhận ở khung %s\n", strings.ToUpper(in.Timeframe))
+	if !in.CrossOpen.IsZero() {
+		fmt.Fprintf(&b, "\nNến cross: %s\n", formatICT(in.CrossOpen))
+	}
+	if !in.ConfirmOpen.IsZero() {
+		if in.CrossOpen.IsZero() {
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "Nến xác nhận: %s\n", formatICT(in.ConfirmOpen))
+	}
+	if url := BinanceChartURL(in.Symbol, in.Timeframe); url != "" {
+		if in.CrossOpen.IsZero() && in.ConfirmOpen.IsZero() {
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "Chart Binance: %s", url)
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func formatICT(t time.Time) string {
+	return t.In(ict).Format("02/01/2006 15:04 ICT")
+}
+
+// BinanceChartURL is the spot trade page for a USDT pair, with the alert
+// timeframe as the interval query so the chart opens on the same frame.
+func BinanceChartURL(symbol, timeframe string) string {
+	pair := binanceSpotPath(symbol)
+	if pair == "" {
+		return ""
+	}
+	interval := strings.ToLower(strings.TrimSpace(timeframe))
+	if interval == "" {
+		return "https://www.binance.com/vi/trade/" + pair + "?type=spot"
+	}
+	return "https://www.binance.com/vi/trade/" + pair + "?type=spot&interval=" + interval
+}
+
+func binanceSpotPath(symbol string) string {
+	s := strings.ToUpper(strings.TrimSpace(symbol))
+	if !strings.HasSuffix(s, "USDT") || len(s) <= 4 {
+		return ""
+	}
+	return s[:len(s)-4] + "_USDT"
 }
 
 // formatPrice renders a number with thousand separators and 2–4 decimal

@@ -115,6 +115,9 @@ func TestCrossAndConfirm_UpCross(t *testing.T) {
 	if ev.EventID == "" {
 		t.Fatal("expected non-empty event id")
 	}
+	if ev.CatchUp {
+		t.Fatal("live confirm on the latest candle must not be marked CatchUp")
+	}
 }
 
 // TestCrossAndConfirm_DownCross mirrors the up test with a down cross.
@@ -607,6 +610,9 @@ func TestDetector_CatchUpEmitsHistoricalConfirm(t *testing.T) {
 	}
 	if ev.EventID != EventID("COMPUSDT", "1h", crossSeries()[31].OpenTime) {
 		t.Errorf("event id does not match the historical confirm candle")
+	}
+	if !ev.CatchUp {
+		t.Error("historical confirm must be marked CatchUp so Telegram can label it")
 	}
 
 	// A second pass must not re-emit: the marker has caught up.

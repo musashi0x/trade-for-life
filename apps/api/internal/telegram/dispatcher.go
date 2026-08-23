@@ -226,7 +226,7 @@ func (d *Dispatcher) handleEvent(ctx context.Context, ev *crossover.Event) Dispa
 			continue
 		}
 
-		text := FormatMessage(ev.Symbol, ev.ConfirmClose, change24h, ev.Direction, ev.Timeframe)
+		text := FormatMessage(MessageFromEvent(ev, change24h))
 		latencyStart := d.now()
 		err = d.client.SendMessage(ctx, target.ChatID, text)
 		latencyMs := time.Since(latencyStart).Milliseconds()

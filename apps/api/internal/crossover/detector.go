@@ -80,6 +80,10 @@ type Event struct {
 	Ema7AtConfirm         float64 `json:"ema7AtConfirm"`
 	Ema25AtConfirm        float64 `json:"ema25AtConfirm"`
 	DetectedAt            string  `json:"detectedAt"`
+	// CatchUp is true when this confirm is not the latest closed candle
+	// — the detector replayed it after a gap. The dispatcher labels the
+	// Telegram message as a recovered older signal.
+	CatchUp bool `json:"catchUp,omitempty"`
 }
 
 // state is the per-(symbol, timeframe) detector state persisted in Redis.
@@ -324,7 +328,7 @@ func (d *Detector) evaluateAt(
 			confirmed = curSign == -1 && last.Close < ema7Now
 		}
 		if confirmed {
-			ev := buildEvent(symbol, timeframe, confirmDir, last, prev, ema7Now, ema25Now, d.now())
+			ev := buildEvent(symbol, timeframe, confirmDir, last, prev, ema7Now, ema25Now, d.now(), i < len(candles)-1)
 			st.LastConfirmCandleOpen = last.OpenTime
 			st.LastSign = curSign
 			st.LastEvaluatedCandleOpen = last.OpenTime
@@ -360,7 +364,7 @@ func (d *Detector) evaluateAt(
 
 // buildEvent constructs the event payload from the cross+confirm context.
 // EventID is sha256(symbol + ":" + timeframe + ":" + confirmOpenTime).
-func buildEvent(symbol, timeframe string, dir Direction, last, prev indicators.Candle, ema7, ema25 float64, now time.Time) *Event {
+func buildEvent(symbol, timeframe string, dir Direction, last, prev indicators.Candle, ema7, ema25 float64, now time.Time, catchUp bool) *Event {
 	return &Event{
 		EventID:               EventID(symbol, timeframe, last.OpenTime),
 		Symbol:                symbol,
@@ -372,6 +376,7 @@ func buildEvent(symbol, timeframe string, dir Direction, last, prev indicators.C
 		Ema7AtConfirm:         ema7,
 		Ema25AtConfirm:        ema25,
 		DetectedAt:            now.UTC().Format(time.RFC3339Nano),
+		CatchUp:               catchUp,
 	}
 }
 

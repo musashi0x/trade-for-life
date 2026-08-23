@@ -3,13 +3,28 @@ package telegram
 import (
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/musashi0x/trade-for-life/apps/api/internal/crossover"
 )
+
+func liveBTC() MessageInput {
+	return MessageInput{
+		Symbol:      "BTCUSDT",
+		Price:       67432.10,
+		Change24h:   2.34,
+		Direction:   "UP",
+		Timeframe:   "4h",
+		CrossOpen:   time.Date(2026, 8, 20, 5, 0, 0, 0, time.UTC),
+		ConfirmOpen: time.Date(2026, 8, 20, 9, 0, 0, 0, time.UTC),
+	}
+}
 
 // TestFormatMessage_UpCross: the rendered text matches the spec's example
 // shape — every required line is present, direction is "TĂNG", and the
 // marker line is exact.
 func TestFormatMessage_UpCross(t *testing.T) {
-	got := FormatMessage("BTCUSDT", 67432.10, 2.34, "UP", "4h")
+	got := FormatMessage(liveBTC())
 	for _, want := range []string{
 		"🔔 CẢNH BÁO EMA 7×25 — KHUNG 4H",
 		"Cặp: BTCUSDT",
@@ -17,20 +32,33 @@ func TestFormatMessage_UpCross(t *testing.T) {
 		"24h: +2.3%", // rounded to one decimal by formatChange
 		"Xu hướng: TĂNG",
 		"Đã có nến xác nhận ở khung 4H",
+		"Nến cross: 20/08/2026 12:00 ICT",
+		"Nến xác nhận: 20/08/2026 16:00 ICT",
+		"Chart Binance: https://www.binance.com/vi/trade/BTC_USDT?type=spot&interval=4h",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing line %q in:\n%s", want, got)
 		}
 	}
+	if strings.Contains(got, "DẤU HIỆU CŨ") {
+		t.Errorf("live confirm must not carry the catch-up banner:\n%s", got)
+	}
 }
 
 func TestFormatMessage_DownCross(t *testing.T) {
-	got := FormatMessage("ETHUSDT", 3245.00, -1.20, "DOWN", "1h")
+	got := FormatMessage(MessageInput{
+		Symbol:    "ETHUSDT",
+		Price:     3245.00,
+		Change24h: -1.20,
+		Direction: "DOWN",
+		Timeframe: "1h",
+	})
 	for _, want := range []string{
 		"Cặp: ETHUSDT",
 		"24h: -1.2%",
 		"Xu hướng: GIẢM",
 		"Đã có nến xác nhận ở khung 1H",
+		"Chart Binance: https://www.binance.com/vi/trade/ETH_USDT?type=spot&interval=1h",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing line %q in:\n%s", want, got)
@@ -38,12 +66,51 @@ func TestFormatMessage_DownCross(t *testing.T) {
 	}
 }
 
+func TestFormatMessage_CatchUpBanner(t *testing.T) {
+	in := liveBTC()
+	in.CatchUp = true
+	got := FormatMessage(in)
+	want := "⚠️ DẤU HIỆU CŨ — bot bắt lại tín hiệu đã xác nhận trước đó"
+	if !strings.Contains(got, want) {
+		t.Errorf("missing catch-up banner %q in:\n%s", want, got)
+	}
+	if !strings.Contains(got, "🔔 CẢNH BÁO EMA 7×25") {
+		t.Errorf("catch-up message lost the live body:\n%s", got)
+	}
+}
+
+func TestFormatMessage_FromCatchUpEvent(t *testing.T) {
+	ev := &crossover.Event{
+		Symbol:                "COMPUSDT",
+		Timeframe:             "1h",
+		Direction:             "DOWN",
+		ConfirmClose:          19.65,
+		ConfirmCandleOpenTime: "2026-08-23T02:00:00Z",
+		CrossCandleOpenTime:   "2026-08-23T01:00:00Z",
+		CatchUp:               true,
+	}
+	got := FormatMessage(MessageFromEvent(ev, -1.2))
+	for _, want := range []string{
+		"⚠️ DẤU HIỆU CŨ",
+		"Cặp: COMPUSDT",
+		"Xu hướng: GIẢM",
+		"Nến cross: 23/08/2026 08:00 ICT",
+		"Nến xác nhận: 23/08/2026 09:00 ICT",
+		"Chart Binance: https://www.binance.com/vi/trade/COMP_USDT?type=spot&interval=1h",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+}
+
 // TestFormatMessage_NoMarkdown asserts the contract that the message is
-// plain text: no MarkdownV2 special characters are escaped and no HTML
-// is present.
+// plain text: no MarkdownV2 special characters are used as formatting
+// and no HTML is present. Underscores in the Binance pair path are part
+// of the URL, not emphasis.
 func TestFormatMessage_NoMarkdown(t *testing.T) {
-	got := FormatMessage("BTCUSDT", 67432.10, 2.34, "UP", "4h")
-	for _, banned := range []string{"*", "_", "[", "]", "`"} {
+	got := FormatMessage(liveBTC())
+	for _, banned := range []string{"*", "[", "]", "`"} {
 		if strings.Contains(got, banned) {
 			t.Errorf("message must not contain %q (Markdown special):\n%s", banned, got)
 		}
@@ -57,11 +124,22 @@ func TestFormatMessage_NoMarkdown(t *testing.T) {
 // message to not distinguish between GENERAL_CROSSOVER and
 // WATCHLIST_CROSSOVER.
 func TestFormatMessage_DoesNotLeakAlertKind(t *testing.T) {
-	got := FormatMessage("BTCUSDT", 67432.10, 2.34, "UP", "4h")
+	got := FormatMessage(liveBTC())
 	for _, leaked := range []string{"GENERAL", "WATCHLIST", "CROSSOVER"} {
 		if strings.Contains(got, leaked) {
 			t.Errorf("message must not contain %q (internal kind):\n%s", leaked, got)
 		}
+	}
+}
+
+func TestBinanceChartURL(t *testing.T) {
+	got := BinanceChartURL("compusdt", "1h")
+	want := "https://www.binance.com/vi/trade/COMP_USDT?type=spot&interval=1h"
+	if got != want {
+		t.Errorf("BinanceChartURL = %q, want %q", got, want)
+	}
+	if BinanceChartURL("BTC", "1h") != "" {
+		t.Error("non-USDT symbols must not produce a chart URL")
 	}
 }
 
