@@ -66,16 +66,13 @@ export function requiredCandles(periods: readonly number[]): number {
   return Math.max(MIN_CANDLES_FOR_ANALYSIS, longest + EMA_SETTLING_MARGIN);
 }
 
-/** Binance spot REST weight budget per rolling minute, and the ceiling we hold ourselves to. */
-export const BINANCE_WEIGHT_LIMIT_PER_MINUTE = 1200;
-export const WEIGHT_SAFETY_CEILING = 900;
+/**
+ * Client-side request shaping. Binance request weight is not accounted for here: the
+ * backend owns the one shared upstream budget, and a second budget per browser would
+ * only mislead whoever found it.
+ */
 export const MAX_CONCURRENT_REQUESTS = 8;
 export const REQUEST_MAX_RETRIES = 3;
-
-/** Weight cost of a klines call with limit <= 100 is 1; with limit 101-500 it is 2. */
-export const KLINE_REQUEST_WEIGHT = 2;
-export const EXCHANGE_INFO_WEIGHT = 20;
-export const TICKER_24H_ALL_WEIGHT = 80;
 
 export const SCAN_INTERVAL_MS = 60_000;
 /** On refocus, force a cycle if this much time has passed since the last completed one. */
@@ -87,8 +84,8 @@ export const WS_MAX_BACKOFF_MS = 30_000;
 /** Upper bound on retained dedup keys, so alert memory stays bounded. */
 export const ALERT_DEDUP_MAX_KEYS = 5_000;
 
-export const BINANCE_REST_BASE = 'https://api.binance.com';
+/**
+ * The kline WebSocket is the only Binance host the browser still contacts; every REST
+ * path goes through the backend API.
+ */
 export const BINANCE_WS_BASE = 'wss://stream.binance.com:9443';
-
-/** Base assets ending in one of these are leveraged tokens and are excluded. */
-export const LEVERAGED_TOKEN_SUFFIXES = ['UP', 'DOWN', 'BULL', 'BEAR'] as const;

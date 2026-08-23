@@ -1,8 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ScanEngine, type SymbolUpdate } from './scanEngine';
-import { BinanceClient } from '@/lib/binance/client';
+import { ScanEngine, type MarketDataSource, type SymbolUpdate } from './scanEngine';
 import { KlineCache } from '@/lib/binance/klineCache';
-import { WeightedRequestQueue } from '@/lib/binance/rateLimiter';
+import { RequestGate } from '@/lib/api/marketData';
 import { evaluateAlerts } from '@/lib/alerts/alertEngine';
 import { DEFAULT_SETTINGS } from '@/lib/constants';
 import {
@@ -49,8 +48,8 @@ function symbolInfo(symbol: string, volume = 1_000_000): SymbolInfo {
 function stubClient(series: Record<string, number[]>, universe: SymbolInfo[]) {
   const calls: string[] = [];
 
-  const client = {
-    queue: new WeightedRequestQueue(10_000, 8),
+  const client: MarketDataSource = {
+    queue: new RequestGate(),
     fetchUniverse: vi.fn(async () => universe),
     fetchKlines: vi.fn(async (symbol: string) => {
       calls.push(symbol);
@@ -58,7 +57,7 @@ function stubClient(series: Record<string, number[]>, universe: SymbolInfo[]) {
       if (!closes) throw new Error(`no series for ${symbol}`);
       return anchored(closes, Date.now() - 1);
     }),
-  } as unknown as BinanceClient;
+  };
 
   return { client, calls };
 }
