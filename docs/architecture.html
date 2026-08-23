@@ -1,0 +1,498 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trade-for-Life — Architecture</title>
+<style>
+  :root{
+    --bg:#fbfaf7; --panel:#ffffff; --ink:#161513; --muted:#6b6760;
+    --line:#ddd8ce; --rule:#c9c3b6;
+    --web:#2f6f8f; --web-bg:#e6f1f6;
+    --go:#3c7a5b; --go-bg:#e5f2ea;
+    --pg:#5a5aa8; --pg-bg:#ebebf8;
+    --redis:#b04a3a; --redis-bg:#faeae6;
+    --ext:#8a6a2f; --ext-bg:#f7f0e0;
+    --accent:#b04a3a;
+    --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Helvetica,Arial,sans-serif;
+  }
+  @media (prefers-color-scheme: dark){
+    :root:not([data-theme="light"]){
+      --bg:#141414; --panel:#1c1c1b; --ink:#eae7e1; --muted:#9d968b;
+      --line:#33322f; --rule:#4a4843;
+      --web:#7db8d4; --web-bg:#17262d;
+      --go:#7fc59f; --go-bg:#16261e;
+      --pg:#a6a6e8; --pg-bg:#1e1e2e;
+      --redis:#e08b78; --redis-bg:#2c1a16;
+      --ext:#d7b467; --ext-bg:#2a2317;
+      --accent:#e08b78;
+    }
+  }
+  :root[data-theme="dark"]{
+    --bg:#141414; --panel:#1c1c1b; --ink:#eae7e1; --muted:#9d968b;
+    --line:#33322f; --rule:#4a4843;
+    --web:#7db8d4; --web-bg:#17262d;
+    --go:#7fc59f; --go-bg:#16261e;
+    --pg:#a6a6e8; --pg-bg:#1e1e2e;
+    --redis:#e08b78; --redis-bg:#2c1a16;
+    --ext:#d7b467; --ext-bg:#2a2317;
+    --accent:#e08b78;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);line-height:1.55;-webkit-font-smoothing:antialiased}
+  .wrap{max-width:1240px;margin:0 auto;padding:48px 24px 96px}
+  header.masthead{border-bottom:2px solid var(--ink);padding-bottom:18px;margin-bottom:36px}
+  h1{font-size:clamp(28px,4vw,44px);margin:0 0 6px;letter-spacing:-.02em}
+  .sub{color:var(--muted);font-size:15px;max-width:70ch;margin:0}
+  h2{font-size:22px;margin:56px 0 6px;letter-spacing:-.01em}
+  h2 .num{font-family:var(--mono);font-size:13px;color:var(--accent);margin-right:10px;vertical-align:2px}
+  h3{font-size:15px;margin:0 0 10px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+  .lede{color:var(--muted);margin:0 0 20px;max-width:78ch;font-size:15px}
+  .figure{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px;overflow-x:auto}
+  .figure svg{display:block;min-width:900px;width:100%;height:auto}
+  code,.mono{font-family:var(--mono);font-size:12.5px}
+  .grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));margin-top:20px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px 18px}
+  .card ul{margin:0;padding-left:18px}
+  .card li{margin:4px 0;font-size:14px}
+  .card li code{background:transparent;color:var(--accent)}
+  .tag{display:inline-block;font-family:var(--mono);font-size:11px;padding:2px 7px;border-radius:999px;border:1px solid currentColor;margin-right:6px}
+  .t-web{color:var(--web)} .t-go{color:var(--go)} .t-pg{color:var(--pg)} .t-redis{color:var(--redis)} .t-ext{color:var(--ext)}
+  table{width:100%;border-collapse:collapse;font-size:13.5px;margin-top:8px}
+  th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);font-weight:600}
+  td:first-child{font-family:var(--mono);font-size:12.5px;white-space:nowrap}
+  .scroll{overflow-x:auto}
+  .rule{height:1px;background:var(--rule);margin:44px 0 0}
+  .note{border-left:3px solid var(--accent);padding:2px 0 2px 14px;margin:18px 0;color:var(--muted);font-size:14px}
+  .note strong{color:var(--ink)}
+  footer{margin-top:56px;padding-top:16px;border-top:1px solid var(--line);color:var(--muted);font-size:13px}
+  .legend{display:flex;flex-wrap:wrap;gap:14px;margin:14px 0 0;font-size:12.5px;color:var(--muted)}
+  .legend span{display:flex;align-items:center;gap:6px}
+  .swatch{width:12px;height:12px;border-radius:3px;border:1px solid currentColor}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="masthead">
+  <h1>Trade-for-Life — Architecture</h1>
+  <p class="sub">Binance USDT spot screener: multi-EMA ribbon trends across timeframes, with watchlists, settings, alerts, and Telegram delivery. Go API owns the market data and the truth; Next.js is the client.</p>
+</header>
+
+<div class="legend">
+  <span><i class="swatch" style="background:var(--web-bg);color:var(--web)"></i> Web / client</span>
+  <span><i class="swatch" style="background:var(--go-bg);color:var(--go)"></i> Go process</span>
+  <span><i class="swatch" style="background:var(--pg-bg);color:var(--pg)"></i> Postgres</span>
+  <span><i class="swatch" style="background:var(--redis-bg);color:var(--redis)"></i> Redis</span>
+  <span><i class="swatch" style="background:var(--ext-bg);color:var(--ext)"></i> External service</span>
+</div>
+
+<h2><span class="num">01</span>Request path</h2>
+<p class="lede">Every browser call lands on <code>cmd/api</code>, walks the <code>httpx</code> middleware chain, and splits into three route groups. Account routes mount only when Clerk is configured — a missing <code>CLERK_SECRET_KEY</code> takes the routes off the mux entirely, so misconfiguration cannot look like a client bug.</p>
+
+<div class="figure">
+<svg viewBox="0 0 1180 560" role="img" aria-label="Request path from browser through API middleware to route groups and data stores">
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="var(--rule)"/>
+    </marker>
+    <marker id="ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="var(--ext)"/>
+    </marker>
+    <style>
+      .box{stroke-width:1.5}
+      .t{font-family:var(--sans);fill:var(--ink)}
+      .ttl{font-size:14px;font-weight:650}
+      .sm{font-size:11.5px;font-family:var(--mono);fill:var(--muted)}
+      .lbl{font-size:11px;font-family:var(--mono);fill:var(--muted);
+           paint-order:stroke;stroke:var(--panel);stroke-width:5px;stroke-linejoin:round}
+      .edge{stroke:var(--rule);stroke-width:1.6;fill:none;marker-end:url(#ah)}
+      .edge-d{stroke:var(--ext);stroke-width:1.5;fill:none;stroke-dasharray:5 4;marker-end:url(#ah2)}
+    </style>
+  </defs>
+
+  <!-- Clerk -->
+  <rect class="box" rx="9" x="250" y="24" width="220" height="96" fill="var(--ext-bg)" stroke="var(--ext)"/>
+  <text class="t ttl" x="266" y="48">Clerk</text>
+  <text class="t sm" x="266" y="68">hosted identity</text>
+  <text class="t sm" x="266" y="85">JWKS · azp allowlist</text>
+  <text class="t sm" x="266" y="102">owner key = claims.Subject</text>
+
+  <!-- Browser -->
+  <rect class="box" rx="9" x="20" y="196" width="190" height="150" fill="var(--web-bg)" stroke="var(--web)"/>
+  <text class="t ttl" x="36" y="222">apps/web</text>
+  <text class="t sm" x="36" y="243">Next.js 16 · React 19</text>
+  <text class="t sm" x="36" y="262">app/page.tsx</text>
+  <text class="t sm" x="36" y="279">hooks/useScanner</text>
+  <text class="t sm" x="36" y="296">lib/api/*Client</text>
+  <text class="t sm" x="36" y="313">lib/indicators (TS)</text>
+  <text class="t sm" x="36" y="330">lib/binance/klineStream</text>
+
+  <!-- Middleware -->
+  <rect class="box" rx="9" x="250" y="186" width="220" height="170" fill="var(--go-bg)" stroke="var(--go)"/>
+  <text class="t ttl" x="266" y="212">internal/httpx</text>
+  <text class="t sm" x="266" y="233">request_id + slog JSON</text>
+  <text class="t sm" x="266" y="252">CORS(WEB_ORIGINS)</text>
+  <text class="t sm" x="266" y="271">rate limit by address</text>
+  <text class="t sm" x="266" y="290">error envelope</text>
+  <text class="t sm" x="266" y="309">internal/auth</text>
+  <text class="t sm" x="266" y="326">bearer verify → 401</text>
+  <text class="t sm" x="266" y="343">(account routes only)</text>
+
+  <!-- Route groups -->
+  <rect class="box" rx="9" x="540" y="86" width="270" height="106" fill="var(--go-bg)" stroke="var(--go)"/>
+  <text class="t ttl" x="556" y="110">public /v1</text>
+  <text class="t sm" x="556" y="130">marketdata · /universe /klines</text>
+  <text class="t sm" x="556" y="148">scanapi · /scan /multi /adopt</text>
+  <text class="t sm" x="556" y="166">/missing · /status</text>
+  <text class="t sm" x="556" y="184">no auth · per-IP bucket</text>
+
+  <rect class="box" rx="9" x="540" y="228" width="270" height="76" fill="var(--go-bg)" stroke="var(--go)"/>
+  <text class="t ttl" x="556" y="252">reports</text>
+  <text class="t sm" x="556" y="272">clienterrors · POST /client-errors</text>
+  <text class="t sm" x="556" y="292">separate bucket, no auth</text>
+
+  <rect class="box" rx="9" x="540" y="340" width="270" height="150" fill="var(--go-bg)" stroke="var(--go)"/>
+  <text class="t ttl" x="556" y="364">authenticated /v1</text>
+  <text class="t sm" x="556" y="384">accountapi · /watchlist /settings</text>
+  <text class="t sm" x="556" y="402">alertapi · /alerts /alerts/unread</text>
+  <text class="t sm" x="556" y="420">telegramapi · /telegram/*</text>
+  <text class="t sm" x="556" y="440">per-user rate limit</text>
+  <text class="t sm" x="556" y="460">mounted only if Clerk set</text>
+  <text class="t sm" x="556" y="478">owner = Clerk subject</text>
+
+  <!-- Stores -->
+  <rect class="box" rx="9" x="890" y="86" width="266" height="150" fill="var(--pg-bg)" stroke="var(--pg)"/>
+  <text class="t ttl" x="906" y="110">Postgres</text>
+  <text class="t sm" x="906" y="131">symbols (universe)</text>
+  <text class="t sm" x="906" y="149">scan_results</text>
+  <text class="t sm" x="906" y="167">watchlists · user_settings</text>
+  <text class="t sm" x="906" y="185">alerts</text>
+  <text class="t sm" x="906" y="203">telegram_link · opt_out</text>
+  <text class="t sm" x="906" y="220">watchlist_direction</text>
+
+  <rect class="box" rx="9" x="890" y="276" width="266" height="150" fill="var(--redis-bg)" stroke="var(--redis)"/>
+  <text class="t ttl" x="906" y="300">Redis</text>
+  <text class="t sm" x="906" y="321">kline cache</text>
+  <text class="t sm" x="906" y="339">Binance weight budget</text>
+  <text class="t sm" x="906" y="357">alert dedupe TTLs</text>
+  <text class="t sm" x="906" y="375">SSE fan-out</text>
+  <text class="t sm" x="906" y="393">tfl:tg:link:* tokens</text>
+  <text class="t sm" x="906" y="411">tfl:cross:state:*</text>
+
+  <!-- edges -->
+  <path class="edge" d="M210,268 L246,268"/>
+  <text class="t lbl" x="228" y="288" text-anchor="middle">HTTPS</text>
+
+  <path class="edge-d" d="M110,196 C110,120 180,80 246,72"/>
+  <text class="t lbl" x="60" y="152">sign-in · getToken</text>
+
+  <path class="edge-d" d="M360,120 L360,182"/>
+  <text class="t lbl" x="368" y="156">JWKS verify</text>
+
+  <path class="edge" d="M470,250 C506,250 506,146 536,140"/>
+  <path class="edge" d="M470,268 L536,266"/>
+  <path class="edge" d="M470,290 C506,290 506,400 536,406"/>
+
+  <path class="edge" d="M810,124 L886,150"/>
+  <text class="t lbl" x="848" y="118" text-anchor="middle">reads</text>
+  <path class="edge" d="M810,170 C846,196 852,286 886,308"/>
+  <text class="t lbl" x="848" y="240" text-anchor="middle">cache</text>
+
+  <path class="edge" d="M810,372 C846,344 852,246 886,214"/>
+  <text class="t lbl" x="850" y="336" text-anchor="middle">account data</text>
+  <path class="edge" d="M810,420 L886,392"/>
+  <text class="t lbl" x="850" y="446" text-anchor="middle">SSE</text>
+</svg>
+</div>
+
+<div class="note"><strong>Hard rule:</strong> the owner key is <code>claims.Subject</code> only. No account or user id is ever read from body, query, or custom header. Auth failures return a uniform <code>401</code>; the reason goes to logs with the <code>request_id</code>.</div>
+
+<h2><span class="num">02</span>Market data and alert pipeline</h2>
+<p class="lede">The worker is the only process that talks to Binance. It ingests, scans, evaluates alerts, and detects EMA crossovers; Redis carries cache, budget, dedupe, and the pub/sub channel that feeds the Telegram dispatcher.</p>
+
+<div class="figure">
+<svg viewBox="0 0 1180 700" role="img" aria-label="Pipeline from Binance through the worker into Redis, Postgres, and the Telegram dispatcher">
+
+  <!-- Binance -->
+  <rect class="box" rx="9" x="20" y="60" width="180" height="180" fill="var(--ext-bg)" stroke="var(--ext)"/>
+  <text class="t ttl" x="36" y="86">Binance spot</text>
+  <text class="t sm" x="36" y="108">REST /api/v3/klines</text>
+  <text class="t sm" x="36" y="126">WS kline streams</text>
+  <text class="t sm" x="36" y="150">per-IP weight limit</text>
+  <text class="t sm" x="36" y="168">→ one shared budget</text>
+  <text class="t sm" x="36" y="192">read-only</text>
+  <text class="t sm" x="36" y="210">no order path,</text>
+  <text class="t sm" x="36" y="228">ever</text>
+
+  <!-- Worker container -->
+  <rect class="box" rx="9" x="232" y="30" width="448" height="470" fill="none" stroke="var(--go)" stroke-dasharray="6 5"/>
+  <text class="t ttl" x="250" y="52" fill="var(--go)">cmd/worker — single instance</text>
+
+  <rect class="box" rx="9" x="264" y="70" width="392" height="76" fill="var(--go-bg)" stroke="var(--go)"/>
+  <text class="t ttl" x="280" y="94">internal/ingest + internal/binance</text>
+  <text class="t sm" x="280" y="114">universe refresh → symbols · sharded WS reader</text>
+  <text class="t sm" x="280" y="132">candle close enqueued, never handled on read loop</text>
+
+  <rect class="box" rx="9" x="264" y="166" width="392" height="86" fill="var(--go-bg)" stroke="var(--go)"/>
+  <text class="t ttl" x="280" y="190">internal/scanloop + internal/indicators</text>
+  <text class="t sm" x="280" y="210">EMA ribbon · trend · MTF, computed once system-wide</text>
+  <text class="t sm" x="280" y="228">timeframes 15m…1d, minQuoteVolume24h filter</text>
+  <text class="t sm" x="280" y="246">per-account enabled set applied as a filter</text>
+
+  <rect class="box" rx="9" x="264" y="272" width="392" height="76" fill="var(--go-bg)" stroke="var(--go)"/>
+  <text class="t ttl" x="280" y="296">internal/alerts</text>
+  <text class="t sm" x="280" y="316">evaluate per account · Deduper (Redis TTL)</text>
+  <text class="t sm" x="280" y="334">runs whether or not a browser is open</text>
+
+  <rect class="box" rx="9" x="264" y="368" width="392" height="110" fill="var(--go-bg)" stroke="var(--go)"/>
+  <text class="t ttl" x="280" y="392">internal/crossover</text>
+  <text class="t sm" x="280" y="412">EMA7 × EMA25 cross held across 2 closed candles</text>
+  <text class="t sm" x="280" y="430">timeframes 1h · 4h · 1d only</text>
+  <text class="t sm" x="280" y="448">state: tfl:cross:state:&lt;sym&gt;:&lt;tf&gt; (30d TTL)</text>
+  <text class="t sm" x="280" y="466">gated by CROSSOVER_ENABLED</text>
+
+  <!-- Redis -->
+  <rect class="box" rx="9" x="740" y="60" width="200" height="180" fill="var(--redis-bg)" stroke="var(--redis)"/>
+  <text class="t ttl" x="756" y="86">Redis</text>
+  <text class="t sm" x="756" y="108">kline cache</text>
+  <text class="t sm" x="756" y="126">weight budget</text>
+  <text class="t sm" x="756" y="144">alert dedupe TTL</text>
+  <text class="t sm" x="756" y="162">cross state</text>
+  <text class="t sm" x="756" y="186">tfl:tg:sent:&lt;user&gt;:</text>
+  <text class="t sm" x="756" y="203">&lt;event&gt; SETNX</text>
+  <text class="t sm" x="756" y="227">per-user dedupe</text>
+
+  <!-- Postgres -->
+  <rect class="box" rx="9" x="740" y="278" width="200" height="140" fill="var(--pg-bg)" stroke="var(--pg)"/>
+  <text class="t ttl" x="756" y="304">Postgres</text>
+  <text class="t sm" x="756" y="326">symbols</text>
+  <text class="t sm" x="756" y="344">scan_results</text>
+  <text class="t sm" x="756" y="362">alerts</text>
+  <text class="t sm" x="756" y="380">telegram_link</text>
+  <text class="t sm" x="756" y="398">watchlist directions</text>
+
+  <!-- pub/sub -->
+  <rect class="box" rx="9" x="690" y="470" width="235" height="66" fill="var(--redis-bg)" stroke="var(--redis)"/>
+  <text class="t ttl" x="706" y="494">tfl.alerts.cross</text>
+  <text class="t sm" x="706" y="516">Redis pub/sub channel</text>
+
+  <!-- dispatcher -->
+  <rect class="box" rx="9" x="950" y="440" width="210" height="120" fill="var(--go-bg)" stroke="var(--go)"/>
+  <text class="t ttl" x="966" y="464">cmd/telegram-</text>
+  <text class="t ttl" x="966" y="482">dispatcher</text>
+  <text class="t sm" x="966" y="504">single instance</text>
+  <text class="t sm" x="966" y="522">25 msg/s global</text>
+  <text class="t sm" x="966" y="540">1 msg/s per chat</text>
+
+  <rect class="box" rx="9" x="950" y="600" width="210" height="76" fill="var(--ext-bg)" stroke="var(--ext)"/>
+  <text class="t ttl" x="966" y="624">Telegram Bot API</text>
+  <text class="t sm" x="966" y="646">/start &lt;token&gt; link flow</text>
+  <text class="t sm" x="966" y="664">429 → Retry-After</text>
+
+  <!-- edges -->
+  <path class="edge" d="M200,116 L260,106"/>
+
+  <path class="edge" d="M460,146 L460,162"/>
+  <path class="edge" d="M460,252 L460,268"/>
+
+  <path class="edge" d="M264,214 L248,214 L248,404 L260,404"/>
+  <text class="t lbl" x="60" y="400">same closed candles</text>
+  <text class="t lbl" x="60" y="416">feed the detector</text>
+
+  <path class="edge" d="M656,104 L736,110"/>
+  <text class="t lbl" x="697" y="94" text-anchor="middle">write</text>
+  <path class="edge" d="M656,198 L736,164"/>
+  <text class="t lbl" x="697" y="172" text-anchor="middle">read</text>
+  <path class="edge" d="M656,228 L736,306"/>
+  <text class="t lbl" x="700" y="272" text-anchor="middle">scan_results</text>
+
+  <path class="edge" d="M656,452 L686,482"/>
+
+  <path class="edge" d="M925,502 L946,498"/>
+
+  <path class="edge-d" d="M962,440 L944,422"/>
+  <text class="t lbl" x="940" y="440" text-anchor="end">targets</text>
+
+  <path class="edge" d="M1055,560 L1055,596"/>
+  <text class="t lbl" x="1042" y="582" text-anchor="end">formatted VN text</text>
+</svg>
+</div>
+
+<div class="note"><strong>Why the worker is single-instance:</strong> it holds the Binance WebSocket connections and the shared request-weight budget, and Binance limits per IP. A second worker would double upstream load against the same ceiling. The API scales horizontally instead.</div>
+
+<h2><span class="num">03</span>Processes and deploy topology</h2>
+<div class="grid">
+  <div class="card">
+    <h3><span class="tag t-go">go</span>cmd/api</h3>
+    <ul>
+      <li>Stateless HTTP, <strong>scales horizontally</strong></li>
+      <li>Probes <code>/livez</code>, <code>/readyz</code> outside <code>/v1</code></li>
+      <li>Never runs migrations at startup</li>
+      <li>Reads Postgres + Redis; no Binance WS</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3><span class="tag t-go">go</span>cmd/worker</h3>
+    <ul>
+      <li><strong>Exactly one instance</strong> by design</li>
+      <li>Ingest → scan loop → alerts → crossover</li>
+      <li>Owns the shared weight budget</li>
+      <li>Bounded shutdown; both loops unwind on signal</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3><span class="tag t-go">go</span>cmd/telegram-dispatcher</h3>
+    <ul>
+      <li><strong>One instance</strong>: long-poll + consumer</li>
+      <li>Empty <code>TELEGRAM_BOT_TOKEN</code> → log <code>telegram.disabled</code>, exit 0</li>
+      <li>SETNX dedupe per user per event</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3><span class="tag t-go">go</span>cmd/migrate</h3>
+    <ul>
+      <li>goose, <code>migrations/*.sql</code></li>
+      <li>One-shot job, run before rollout</li>
+      <li>The only writer of schema</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3><span class="tag t-web">web</span>apps/web</h3>
+    <ul>
+      <li>App Router, TypeScript strict, Vitest</li>
+      <li>Clerk middleware keeps session fresh — not the authorization</li>
+      <li>Anonymous mode: localStorage, migrated on first sign-in</li>
+      <li>Only direct Binance link left: public kline WS</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3><span class="tag t-pg">pkg</span>packages/</h3>
+    <ul>
+      <li><code>contracts</code> — shared domain + API types</li>
+      <li><code>fixtures</code> — golden vectors, the cross-language spec</li>
+      <li>Generated by <code>pnpm --filter @trade-for-life/web fixtures:generate</code></li>
+    </ul>
+  </div>
+</div>
+
+<div class="rule"></div>
+
+<h2><span class="num">04</span>Indicator parity — the one invariant</h2>
+<p class="lede">Go and TypeScript implement the same indicators. The golden vectors in <code>packages/fixtures/vectors</code> are the contract between them, not a test convenience.</p>
+<div class="grid">
+  <div class="card">
+    <h3>Changing an algorithm</h3>
+    <ul>
+      <li>1. Regenerate fixtures and <strong>review the diff</strong></li>
+      <li>2. Update Go <em>and</em> TypeScript</li>
+      <li>3. Call out fixture diffs in the PR text</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3>Never</h3>
+    <ul>
+      <li>Regenerate fixtures to silence a failing test</li>
+      <li>Hand-edit <code>internal/store/dbgen</code> — edit <code>queries/*.sql</code>, run <code>sqlc generate</code></li>
+      <li>Trust a client-supplied user id</li>
+      <li>Use <code>*</code> for CORS</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3>Proof of correctness</h3>
+    <ul>
+      <li>Hand-written <code>ema</code>/<code>trend</code>/<code>mtf</code>/<code>scanEngine</code> tests</li>
+      <li>Goldens are the <em>parity</em> mechanism, not the proof</li>
+      <li>Integration: <code>go test -tags=integration ./apps/api/internal/...</code></li>
+    </ul>
+  </div>
+</div>
+
+<h2><span class="num">05</span>Surface reference</h2>
+
+<h3 style="margin-top:24px">HTTP endpoints</h3>
+<div class="scroll">
+<table>
+  <thead><tr><th>Route</th><th>Group</th><th>Handler package</th></tr></thead>
+  <tbody>
+    <tr><td>GET /livez · /readyz</td><td>probe</td><td>internal/health — outside /v1</td></tr>
+    <tr><td>GET /v1/universe</td><td>public</td><td>marketdata — stored symbol universe</td></tr>
+    <tr><td>GET /v1/klines</td><td>public</td><td>marketdata — stored universe only, no arbitrary upstream spend</td></tr>
+    <tr><td>GET /v1/scan · /multi · /adopt · /missing · /status</td><td>public</td><td>scanapi — server-computed scan results</td></tr>
+    <tr><td>POST /v1/client-errors</td><td>reports</td><td>clienterrors — own rate bucket</td></tr>
+    <tr><td>GET/PUT /v1/watchlist · /watchlist/:symbol</td><td>auth</td><td>accountapi</td></tr>
+    <tr><td>GET/PUT /v1/settings · GET /v1/me</td><td>auth</td><td>accountapi</td></tr>
+    <tr><td>GET /v1/alerts · /alerts/unread · /alerts/:id</td><td>auth</td><td>alertapi</td></tr>
+    <tr><td>POST /v1/alerts/read · /alerts/:id/read</td><td>auth</td><td>alertapi</td></tr>
+    <tr><td>POST/DELETE /v1/telegram/link · GET /telegram/status</td><td>auth</td><td>telegramapi</td></tr>
+    <tr><td>PUT /v1/telegram/opt-out</td><td>auth</td><td>telegramapi — cap 500 symbols</td></tr>
+    <tr><td>PUT /v1/watchlist/:symbol/telegram-direction</td><td>auth</td><td>telegramapi</td></tr>
+  </tbody>
+</table>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <h3><span class="tag t-pg">postgres</span>tables</h3>
+    <ul>
+      <li><code>symbols</code> — universe snapshot</li>
+      <li><code>scan_results</code></li>
+      <li><code>watchlists</code>, <code>user_settings</code></li>
+      <li><code>alerts</code></li>
+      <li><code>telegram_link</code> (FK → user_settings, cascade)</li>
+      <li><code>telegram_opt_out</code></li>
+      <li><code>telegram_watchlist_direction</code> (CHECK on 3 values)</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3><span class="tag t-redis">redis</span>keys and channels</h3>
+    <ul>
+      <li><code>tfl.alerts.cross</code> — pub/sub channel</li>
+      <li><code>tfl.watchlist</code></li>
+      <li><code>tfl:cross:state:&lt;sym&gt;:&lt;tf&gt;</code> — 30d TTL</li>
+      <li><code>tfl:tg:link:&lt;token&gt;</code>, <code>tfl:tg:linkrev:&lt;user&gt;</code></li>
+      <li><code>tfl:tg:sent:&lt;user&gt;:&lt;event_id&gt;</code> — SETNX dedupe</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3><span class="tag t-ext">env</span>feature flags</h3>
+    <ul>
+      <li><code>TELEGRAM_ENABLED</code> (false) — consumer side</li>
+      <li><code>CROSSOVER_ENABLED</code> (false) — producer side, worker only</li>
+      <li><code>TELEGRAM_BOT_TOKEN</code> / <code>_BOT_USERNAME</code></li>
+      <li><code>TELEGRAM_DISPATCH_RATE_PER_SEC</code> (25)</li>
+      <li><code>CLERK_SECRET_KEY</code>, <code>CLERK_AUTHORIZED_PARTIES</code></li>
+      <li><code>WEB_ORIGINS</code> — exact origins, never <code>*</code></li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3>Local stack</h3>
+    <ul>
+      <li><code>docker compose up -d</code></li>
+      <li>Postgres <code>:55432</code> · Redis <code>:56379</code></li>
+      <li><code>go run ./cmd/migrate</code> then <code>./cmd/api</code></li>
+      <li><code>pnpm dev</code> at repo root (turbo)</li>
+    </ul>
+  </div>
+</div>
+
+<h2><span class="num">06</span>Explicit non-goals</h2>
+<div class="card">
+  <ul>
+    <li>Trade execution or any exchange write path</li>
+    <li>Exchanges other than Binance spot</li>
+    <li>Mobile push, email, third-party webhooks — SSE, in-app, browser notifications, and Telegram only</li>
+    <li>Multi-tenant organizations or shared accounts</li>
+    <li>Dropping client-side indicator code — it stays for optimistic UI; the server is authoritative</li>
+  </ul>
+</div>
+
+<footer>
+  Source of truth: <code>AGENTS.md</code>, <code>apps/api/README.md</code>, <code>docs/telegram.md</code>, and the active OpenSpec change under <code>openspec/changes/</code>. Regenerate this page when a process, store, or route group changes.
+</footer>
+
+</div>
+</body>
+</html>
