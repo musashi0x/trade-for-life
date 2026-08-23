@@ -41,9 +41,11 @@ describe('telegram contract types', () => {
       ema7AtConfirm: 67280.0,
       ema25AtConfirm: 67200.0,
       detectedAt: '2026-08-20T09:00:01.234Z',
+      catchUp: true,
     };
     expect(event.timeframe).toBe('4h');
     expect(event.confirmClose).toBe(67432.1);
+    expect(event.catchUp).toBe(true);
   });
 
   it('TelegramLinkStatus shape matches the /v1/telegram/status response', () => {

@@ -13,6 +13,13 @@
 // confirmed on the next closed candle C, where the close of C must be on the
 // correct side of EMA7. A cross that appears for the first time on the most
 // recent closed candle does not fire (single-candle fakeout filter).
+//
+// When Redis has no state (or the last evaluated candle is older than the
+// latest closed one), the detector walks every closed candle inside
+// CatchUpWindow of the latest open time and emits each confirm it finds.
+// That is how a worker that was down, or a producer that was just enabled,
+// still notifies Telegram of a cross that already confirmed a few candles
+// ago rather than waiting for the next one.
 package crossover
 
 import (
@@ -40,6 +47,13 @@ const ChannelName = "tfl.alerts.cross"
 // but do not produce crossover events.
 var SupportedTimeframes = []string{"1h", "4h", "1d"}
 
+// CatchUpWindow is how far back from the latest closed candle a cold (or
+// gapped) detector will replay. Confirms older than this are not published:
+// the Telegram message would quote a price the chart has already left, and
+// replaying a month of 1d confirms on the first cycle after enablement
+// would flood every linked chat.
+const CatchUpWindow = 48 * time.Hour
+
 // Direction is the cross direction, also the direction string the dispatcher
 // logs in the Telegram message.
 type Direction string
@@ -66,6 +80,10 @@ type Event struct {
 	Ema7AtConfirm         float64 `json:"ema7AtConfirm"`
 	Ema25AtConfirm        float64 `json:"ema25AtConfirm"`
 	DetectedAt            string  `json:"detectedAt"`
+	// CatchUp is true when this confirm is not the latest closed candle
+	// — the detector replayed it after a gap. The dispatcher labels the
+	// Telegram message as a recovered older signal.
+	CatchUp bool `json:"catchUp,omitempty"`
 }
 
 // state is the per-(symbol, timeframe) detector state persisted in Redis.
@@ -132,16 +150,19 @@ func IsSupportedTimeframe(tf string) bool {
 }
 
 // OnClosedCandle evaluates the cross+confirm rule for one (symbol, timeframe)
-// pair on the most recent closed candle. It returns a non-nil event when a
-// cross was just confirmed on this candle, nil otherwise.
+// pair. It returns one event per confirm found between the last evaluated
+// candle (or CatchUpWindow ago, on a cold start) and the latest closed
+// candle. An empty slice means nothing confirmed.
 //
-// The series must end with the most recently closed candle; older history is
-// consulted only to detect the sign-change on C-1.
+// The series must end with the most recently closed candle. A cold detector
+// walks that window in order so a confirm that already happened — while the
+// producer was off, or during a worker gap — still becomes a Telegram event
+// instead of disappearing behind the two-candle live view.
 //
 // The detector persists state under tfl:cross:state:<symbol>:<timeframe> on
-// every transition so a worker restart rehydrates with the same in-flight
-// cross visible.
-func (d *Detector) OnClosedCandle(ctx context.Context, symbol, timeframe string, candles []indicators.Candle) (*Event, error) {
+// every call that moves the marker, so a worker restart rehydrates with the
+// same in-flight cross visible.
+func (d *Detector) OnClosedCandle(ctx context.Context, symbol, timeframe string, candles []indicators.Candle) ([]*Event, error) {
 	if !IsSupportedTimeframe(timeframe) {
 		return nil, nil
 	}
@@ -151,19 +172,18 @@ func (d *Detector) OnClosedCandle(ctx context.Context, symbol, timeframe string,
 
 	n := len(candles)
 	last := candles[n-1]
-	prev := candles[n-2]
 
 	st, err := d.loadState(ctx, symbol, timeframe)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("load crossover state: %w", err)
 	}
 
 	// Idempotency guard. The caller is free to hand the same closed candle
 	// over as often as it likes; only the first evaluation of a candle
 	// moves the state machine. Without it, the second evaluation of a
 	// candle holding a pending cross would fall into the confirm branch
-	// below and confirm the cross on the cross candle itself — exactly
-	// what the confirmation rule exists to prevent.
+	// and confirm the cross on the cross candle itself — exactly what the
+	// confirmation rule exists to prevent.
 	//
 	// The comparison is <= rather than == so an older series (a cache read
 	// that returns a shorter window than the previous call) is dropped too:
@@ -178,23 +198,128 @@ func (d *Detector) OnClosedCandle(ctx context.Context, symbol, timeframe string,
 	if err != nil {
 		return nil, err
 	}
-	curSign := sign(series.ema7[n-1] - series.ema25[n-1])
-	prevSign := sign(series.ema7[n-2] - series.ema25[n-2])
 
-	// Case 1: a cross exists from the previous step and we are on the next
-	// closed candle. Confirm if the close of the latest candle is on the
-	// correct side of EMA7.
+	start := catchUpStart(candles, st)
+	if start >= n {
+		return nil, nil
+	}
+
+	working := cloneState(st)
+	seedAfterSkip(working, candles, series, start)
+
+	var events []*Event
+	for i := start; i < n; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if ev := d.evaluateAt(working, symbol, timeframe, candles, series, i); ev != nil {
+			events = append(events, ev)
+		}
+	}
+
+	if err := d.saveEvaluated(ctx, symbol, timeframe, working, last.OpenTime); err != nil {
+		return nil, fmt.Errorf("save crossover state: %w", err)
+	}
+	return events, nil
+}
+
+// catchUpStart is the first index that still needs evaluation. Index 0 is
+// never returned: evaluateAt needs a previous candle for the sign change.
+func catchUpStart(candles []indicators.Candle, st *state) int {
+	n := len(candles)
+	windowStart := candles[n-1].OpenTime - CatchUpWindow.Milliseconds()
+
+	var lastEval, pendingCross int64
+	if st != nil {
+		lastEval = st.LastEvaluatedCandleOpen
+		if st.LastCrossDirection != "" && st.LastConfirmCandleOpen == 0 {
+			pendingCross = st.LastCrossCandleOpen
+		}
+	}
+
+	start := 1
+	for i := 1; i < n; i++ {
+		ot := candles[i].OpenTime
+		alreadyDone := lastEval > 0 && ot <= lastEval
+		tooOld := ot < windowStart
+		beforeLegacyPending := lastEval == 0 && pendingCross > 0 && ot < pendingCross
+		if alreadyDone || tooOld || beforeLegacyPending {
+			start = i + 1
+			continue
+		}
+		break
+	}
+	if start < 1 {
+		return 1
+	}
+	return start
+}
+
+func cloneState(st *state) *state {
+	if st == nil {
+		return &state{}
+	}
+	cp := *st
+	return &cp
+}
+
+// seedAfterSkip drops a pending cross that lives in the skipped prefix.
+// Confirming it against a candle days later would be a false fill of a
+// gap the lookback deliberately did not replay.
+func seedAfterSkip(st *state, candles []indicators.Candle, series *emaSeries, start int) {
+	if start < 1 || start >= len(candles) {
+		return
+	}
+	prev := candles[start-1].OpenTime
+	if st.LastCrossDirection != "" && st.LastConfirmCandleOpen == 0 &&
+		st.LastCrossCandleOpen < prev {
+		st.LastCrossDirection = ""
+		st.LastCrossCandleOpen = 0
+		st.LastSign = sign(series.ema7[start-1] - series.ema25[start-1])
+	}
+}
+
+// evaluateAt applies the cross+confirm rule at candles[i] and mutates st.
+// It does not persist: the caller writes Redis once after the walk so a
+// mid-loop cancel does not leave a half-advanced marker.
+func (d *Detector) evaluateAt(
+	st *state,
+	symbol, timeframe string,
+	candles []indicators.Candle,
+	series *emaSeries,
+	i int,
+) *Event {
+	last := candles[i]
+	prev := candles[i-1]
+	ema7Now := series.ema7[i]
+	ema25Now := series.ema25[i]
+	curSign := sign(ema7Now - ema25Now)
+	prevSign := sign(series.ema7[i-1] - series.ema25[i-1])
+
+	// Prefix values are left at zero until each EMA has enough closes to
+	// seed. Walking that prefix would see EMA25 spring from 0 to its first
+	// real value and treat it as a down cross. Skip until both lines (and
+	// the previous candle's lines) are defined.
+	emaReady := series.ema7[i] != 0 && series.ema25[i] != 0 &&
+		series.ema7[i-1] != 0 && series.ema25[i-1] != 0
+	if !emaReady {
+		if series.ema7[i] != 0 && series.ema25[i] != 0 {
+			st.LastSign = curSign
+		}
+		st.LastEvaluatedCandleOpen = last.OpenTime
+		return nil
+	}
+
+	// Case 1: a cross exists from an earlier candle and this is a later
+	// closed candle. Confirm if the close is on the correct side of EMA7.
 	//
-	// The open-time comparison is the second half of the fakeout filter and
-	// is deliberately independent of the guard above: state persisted before
-	// LastEvaluatedCandleOpen existed carries a zero marker, so the guard
-	// waves it through, and only this check keeps a pending cross from
+	// The open-time comparison is the second half of the fakeout filter:
+	// state persisted before LastEvaluatedCandleOpen existed carries a
+	// zero marker, so only this check keeps a pending cross from
 	// confirming against its own candle.
-	if st != nil && st.LastCrossDirection != "" && st.LastConfirmCandleOpen == 0 &&
+	if st.LastCrossDirection != "" && st.LastConfirmCandleOpen == 0 &&
 		last.OpenTime > st.LastCrossCandleOpen {
 		confirmDir := Direction(st.LastCrossDirection)
-		ema7Now := series.ema7[n-1]
-		ema25Now := series.ema25[n-1]
 		confirmed := false
 		switch confirmDir {
 		case DirUp:
@@ -203,22 +328,18 @@ func (d *Detector) OnClosedCandle(ctx context.Context, symbol, timeframe string,
 			confirmed = curSign == -1 && last.Close < ema7Now
 		}
 		if confirmed {
-			ev := buildEvent(symbol, timeframe, confirmDir, last, prev, ema7Now, ema25Now, d.now())
+			ev := buildEvent(symbol, timeframe, confirmDir, last, prev, ema7Now, ema25Now, d.now(), i < len(candles)-1)
 			st.LastConfirmCandleOpen = last.OpenTime
-			if err := d.saveEvaluated(ctx, symbol, timeframe, st, last.OpenTime); err != nil {
-				return nil, err
-			}
+			st.LastSign = curSign
+			st.LastEvaluatedCandleOpen = last.OpenTime
 			d.logf("crossover.confirmed", "symbol", symbol, "timeframe", timeframe, "direction", string(confirmDir), "event_id", ev.EventID)
-			return ev, nil
+			return ev
 		}
-		// Did not confirm: drop the pending cross and reset.
 		st.LastCrossDirection = ""
 		st.LastCrossCandleOpen = 0
 		st.LastSign = curSign
-		if err := d.saveEvaluated(ctx, symbol, timeframe, st, last.OpenTime); err != nil {
-			return nil, err
-		}
-		return nil, nil
+		st.LastEvaluatedCandleOpen = last.OpenTime
+		return nil
 	}
 
 	// Case 2: no pending cross. Check for a fresh sign change on this
@@ -227,33 +348,23 @@ func (d *Detector) OnClosedCandle(ctx context.Context, symbol, timeframe string,
 	// were equal on C-1) or curSign == 0 (they are equal on C) the rule
 	// does not fire.
 	if curSign != 0 && prevSign != 0 && curSign != prevSign {
-		newState := &state{
-			LastSign:              curSign,
-			LastCrossDirection:    signToDirection(curSign),
-			LastCrossCandleOpen:   last.OpenTime,
-			LastConfirmCandleOpen: 0,
-		}
-		if err := d.saveEvaluated(ctx, symbol, timeframe, newState, last.OpenTime); err != nil {
-			return nil, err
-		}
-		d.logf("crossover.detected", "symbol", symbol, "timeframe", timeframe, "direction", newState.LastCrossDirection)
-		return nil, nil
+		st.LastSign = curSign
+		st.LastCrossDirection = signToDirection(curSign)
+		st.LastCrossCandleOpen = last.OpenTime
+		st.LastConfirmCandleOpen = 0
+		st.LastEvaluatedCandleOpen = last.OpenTime
+		d.logf("crossover.detected", "symbol", symbol, "timeframe", timeframe, "direction", st.LastCrossDirection)
+		return nil
 	}
 
-	// No cross and no confirmation: update the running sign.
-	if st == nil {
-		st = &state{}
-	}
 	st.LastSign = curSign
-	if err := d.saveEvaluated(ctx, symbol, timeframe, st, last.OpenTime); err != nil {
-		return nil, err
-	}
-	return nil, nil
+	st.LastEvaluatedCandleOpen = last.OpenTime
+	return nil
 }
 
 // buildEvent constructs the event payload from the cross+confirm context.
 // EventID is sha256(symbol + ":" + timeframe + ":" + confirmOpenTime).
-func buildEvent(symbol, timeframe string, dir Direction, last, prev indicators.Candle, ema7, ema25 float64, now time.Time) *Event {
+func buildEvent(symbol, timeframe string, dir Direction, last, prev indicators.Candle, ema7, ema25 float64, now time.Time, catchUp bool) *Event {
 	return &Event{
 		EventID:               EventID(symbol, timeframe, last.OpenTime),
 		Symbol:                symbol,
@@ -265,6 +376,7 @@ func buildEvent(symbol, timeframe string, dir Direction, last, prev indicators.C
 		Ema7AtConfirm:         ema7,
 		Ema25AtConfirm:        ema25,
 		DetectedAt:            now.UTC().Format(time.RFC3339Nano),
+		CatchUp:               catchUp,
 	}
 }
 

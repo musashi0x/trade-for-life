@@ -106,10 +106,7 @@ func TestFixtureParity(t *testing.T) {
 			}
 
 			// Second call: detector sees the confirmation candle.
-			ev, err := d.OnClosedCandle(context.Background(), "VECTOR", "4h", candles)
-			if err != nil {
-				t.Fatalf("confirm candle: %v", err)
-			}
+			ev := evalOne(t, d, context.Background(), "VECTOR", "4h", candles)
 
 			if vec.Expected == nil {
 				if ev != nil {

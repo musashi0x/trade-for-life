@@ -47,6 +47,17 @@ Giá (nến xác nhận): 67,432.10
 24h: +2.3%
 Xu hướng: TĂNG
 Đã có nến xác nhận ở khung 4H
+
+Nến cross: 20/08/2026 12:00 ICT
+Nến xác nhận: 20/08/2026 16:00 ICT
+Chart Binance: https://www.binance.com/vi/trade/BTC_USDT?type=spot&interval=4h
+```
+
+A confirm the detector recovered from the last 48 hours (producer was off,
+worker gap) adds a banner so the user can tell it apart from a live close:
+
+```
+⚠️ DẤU HIỆU CŨ — bot bắt lại tín hiệu đã xác nhận trước đó
 ```
 
 The marker "Đã có nến xác nhận ở khung X" is the user-facing version of the
@@ -92,6 +103,13 @@ guard, the second evaluation of a candle holding a pending cross would confirm
 the cross on the cross candle itself, which is exactly what the confirmation
 rule exists to prevent.
 
+When Redis has no state — the producer was just enabled, or the worker was
+down long enough that the marker is stale — the detector walks every closed
+candle inside a 48-hour window of the latest open time and emits each confirm
+it finds. That is how a COMPUSDT cross that already confirmed a few hours ago
+still reaches Telegram instead of vanishing behind the two-candle live view.
+Confirms older than 48 hours are not replayed.
+
 Producer failures are never fatal to the scan. A detector error or a failed
 publish is logged and counted in the per-cycle summary; the symbol's screener
 row is persisted either way. Redis pub/sub has no persistence, so a confirmed
@@ -126,11 +144,14 @@ sequence is:
    notification. The worker logs `crossover producer enabled` (or `disabled`)
    at startup, so the wire is confirmable from the logs alone.
 
-   **Expect silence at first.** With empty state, the first evaluation of a
-   `(symbol, timeframe)` pair can at best record a *pending* cross — no event
-   can fire on the first cycle after enablement, and the first `1d` alert is up
-   to 24h out. Watch `crosses_detected` in the `telegram.cross.cycle` line to
-   confirm the rule is alive while `crosses_confirmed` is still zero.
+   **First cycle after enablement is a catch-up.** Empty Redis state makes
+   the detector walk the last 48 hours of closed candles and publish every
+   confirm in that window (the same `CROSSOVER_CONFIRMED` event the live path
+   uses, so per-user SETNX still dedupes). Watch `crosses_confirmed` on
+   `telegram.cross.cycle` — it will be non-zero if the market actually
+   confirmed crosses recently. A cross that is only *pending* on the latest
+   candle still waits for the next close, same as before. Confirms older
+   than 48 hours stay silent.
 
 1. **Bot registration (out of band).** Create the bot via BotFather, capture
    the token and the @handle. Do not commit either to source control.

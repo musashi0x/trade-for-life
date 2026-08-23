@@ -62,18 +62,21 @@ func NewPublisher(opts PublisherOptions) *Publisher {
 	return p
 }
 
-// Cross evaluates one (symbol, timeframe) series and publishes a confirmed cross.
+// Cross evaluates one (symbol, timeframe) series and publishes each confirmed cross.
 //
 // The scan loop hands the same closed candle over repeatedly — it sweeps on a timer and
 // recomputes on every candle close — so most calls reach the detector's idempotency guard and
 // return without doing anything. That is the intended shape, not waste.
+//
+// A cold or gapped series can yield more than one confirm (the detector walks CatchUpWindow).
+// Each event is published independently; one publish failure does not skip the rest.
 func (p *Publisher) Cross(
 	ctx context.Context, symbol string, timeframe indicators.Timeframe, candles []indicators.Candle,
 ) {
 	tf := string(timeframe)
 	p.tally(tf, func(c *timeframeCounters) { c.symbolsScanned++ })
 
-	event, err := p.detector.OnClosedCandle(ctx, symbol, tf, candles)
+	events, err := p.detector.OnClosedCandle(ctx, symbol, tf, candles)
 	if err != nil {
 		// A cancelled context is the worker shutting down, not a fault worth an
 		// operator's attention.
@@ -88,10 +91,16 @@ func (p *Publisher) Cross(
 		p.tally(tf, func(c *timeframeCounters) { c.publishFailures++ })
 		return
 	}
-	if event == nil {
-		return
-	}
 
+	for _, event := range events {
+		if event == nil {
+			continue
+		}
+		p.publishOne(ctx, symbol, tf, event)
+	}
+}
+
+func (p *Publisher) publishOne(ctx context.Context, symbol, tf string, event *Event) {
 	p.tally(tf, func(c *timeframeCounters) { c.crossesConfirmed++ })
 
 	if err := Publish(ctx, p.rdb, event); err != nil {

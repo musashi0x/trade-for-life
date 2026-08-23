@@ -260,7 +260,10 @@ Integration tests: `go test -tags=integration ./apps/api/internal/...` against t
 ### TypeScript / React
 
 - Prefer function components and hooks.
-- Keep server-authoritative data flowing through the API client; do not reintroduce per-browser Binance weight budget as the primary path.
+- Keep server-authoritative data flowing through the API client. The browser issues no Binance REST
+  request and keeps no request-weight budget of its own — the backend owns the one shared budget.
+  The public kline WebSocket (`lib/binance/klineStream.ts`) is the only direct Binance connection the
+  web app still holds, and it stays only until the API exposes server-side candle-close fan-out.
 - When changing shared domain types, update `packages/contracts` and both consumers.
 
 ### Commits / PRs

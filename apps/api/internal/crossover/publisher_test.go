@@ -93,6 +93,32 @@ func TestPublisher_PublishesConfirmedCross(t *testing.T) {
 	}
 }
 
+// TestPublisher_CatchUpPublishesHistoricalConfirm: the worker's first look
+// at a series that already contains a confirmed cross (producer was off)
+// must still reach the channel.
+func TestPublisher_CatchUpPublishesHistoricalConfirm(t *testing.T) {
+	p, _, rdb, _ := newTestPublisher(t)
+	sub := subscribe(t, rdb)
+
+	candles := appendCloses(crossSeries(), []float64{130, 131, 132})
+	p.Cross(context.Background(), "COMPUSDT", indicators.TF1h, candles)
+
+	msg, ok := receiveWithin(t, sub, 2*time.Second)
+	if !ok {
+		t.Fatal("catch-up confirm did not reach the channel")
+	}
+	var got Event
+	if err := json.Unmarshal([]byte(msg.Payload), &got); err != nil {
+		t.Fatalf("payload is not an Event: %v", err)
+	}
+	if got.Symbol != "COMPUSDT" || got.ConfirmClose != 120 {
+		t.Fatalf("unexpected catch-up event: %+v", got)
+	}
+	if msg, ok := receiveWithin(t, sub, 200*time.Millisecond); ok {
+		t.Fatalf("catch-up published extra events: %s", msg.Payload)
+	}
+}
+
 // TestPublisher_RepeatedEvaluationPublishesOnce joins the detector's idempotency guard to the
 // publish path. The scan loop hands the same closed candle over on every sweep and every
 // candle close, and each repeat must be silent.
