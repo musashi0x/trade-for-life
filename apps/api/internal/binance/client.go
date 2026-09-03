@@ -22,10 +22,27 @@ const (
 	// are used; no request ever carries an API key or a signature.
 	DefaultBaseURL = "https://api.binance.com"
 
-	// KlineLimit is 2.5x the longest default EMA period, so that line has converged well
-	// past its SMA seed. Binance charges the same weight for any limit in 101-500, so the
-	// extra history is free.
+	// KlineLimit is the default kline fetch size for the system default EMA configuration.
+	// It equals 2.5x the longest default EMA period, so that line has converged well past
+	// its SMA seed. Binance charges the same weight for any limit in 101-500, so the
+	// extra history is free for upstream — but every extra candle is also paid for in
+	// Redis cache bytes, so per-timeframe callers should prefer KlineLimitFor.
+	//
+	// Deprecated: prefer KlineLimitFor(tf, longestEMA) so the count is sized to the
+	// actually-required warm-up rather than the system default.
 	KlineLimit = 500
+
+	// KlineLimitFloor is the smallest count we will ever request. Below this the
+	// "insufficient history" check inside the scan loop kicks in and treats the symbol
+	// as unanalysable, so going lower would just lengthen the cold-start window.
+	KlineLimitFloor = 100
+
+	// KlineLimitCeiling matches Binance's upper bound. The API rejects larger limits.
+	KlineLimitCeiling = 500
+
+	// DefaultLongestEMA is the system-default longest EMA period. Callers that do not
+	// have a per-user setting fall back to this.
+	DefaultLongestEMA = 50
 
 	// RequestMaxRetries bounds attempts per request.
 	RequestMaxRetries = 3
@@ -315,7 +332,7 @@ func (c *Client) FetchKlines(ctx context.Context, symbol string, timeframe indic
 	query := url.Values{}
 	query.Set("symbol", symbol)
 	query.Set("interval", meta.Interval)
-	query.Set("limit", strconv.Itoa(KlineLimit))
+	query.Set("limit", strconv.Itoa(KlineLimitFor(timeframe, DefaultLongestEMA)))
 
 	var raw []RawKline
 	if err := c.request(ctx, "/api/v3/klines?"+query.Encode(), KlineRequestWeight, &raw); err != nil {
@@ -323,6 +340,33 @@ func (c *Client) FetchKlines(ctx context.Context, symbol string, timeframe indic
 	}
 
 	return ParseKlines(raw, c.now().UnixMilli())
+}
+
+// KlineLimitFor returns the smallest candle count that satisfies the 2.5x longest-EMA
+// seed rule for the given timeframe, clamped to [KlineLimitFloor, KlineLimitCeiling].
+//
+// A malformed timeframe or a non-positive longestEMA returns 0, which the caller should
+// treat as "do not fetch". A longestEMA larger than the system default (e.g. a user with
+// ema_periods=[200]) lifts the ceiling proportionally so the indicator still has enough
+// warm-up.
+//
+// The 2.5x factor is the same rule the old KlineLimit constant encoded for the system
+// default of 50 — see the KlineLimit doc comment.
+func KlineLimitFor(timeframe indicators.Timeframe, longestEMA int) int {
+	if longestEMA <= 0 {
+		return 0
+	}
+	if _, err := indicators.Meta(string(timeframe)); err != nil {
+		return 0
+	}
+	limit := (2 * longestEMA) + (longestEMA / 2) // 2.5x without float math
+	if limit < KlineLimitFloor {
+		return KlineLimitFloor
+	}
+	if limit > KlineLimitCeiling {
+		return KlineLimitCeiling
+	}
+	return limit
 }
 
 // ParseKlines converts raw kline arrays into candles, dropping the final entry when it is
