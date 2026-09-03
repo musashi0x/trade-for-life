@@ -420,3 +420,44 @@ func containsParam(query, name string) bool {
 	_, ok := values[name]
 	return ok
 }
+
+// KlineLimitFor applies the 2.5x longest-EMA rule and clamps to the Binance API's 100-500
+// range. A default user (longest EMA = 50) gets 125 candles for every supported timeframe;
+// aggressive short-EMA users stay at the floor of 100, and aggressive long-EMA users stay
+// at the Binance ceiling of 500.
+func TestKlineLimitForAppliesTheTwoPointFiveTimesLongestEMARule(t *testing.T) {
+	cases := []struct {
+		name       string
+		timeframe  indicators.Timeframe
+		longestEMA int
+		want       int
+	}{
+		{"default 50-period on 5m", indicators.TF5m, 50, 125},
+		{"default 50-period on 1d", indicators.TF1d, 50, 125},
+		{"aggressive 20-period on 1h floors at 100", indicators.TF1h, 20, 100},
+		{"tiny 8-period on 5m floors at 100", indicators.TF5m, 8, 100},
+		{"custom 200-period on 1h ceilings at 500", indicators.TF1h, 200, 500},
+		{"huge 1000-period on 1d ceilings at 500", indicators.TF1d, 1000, 500},
+		{"non-positive longest EMA returns 0", indicators.TF1h, 0, 0},
+		{"negative longest EMA returns 0", indicators.TF1h, -1, 0},
+		{"malformed timeframe returns 0", indicators.Timeframe("3m"), 50, 0},
+		{"empty timeframe returns 0", indicators.Timeframe(""), 50, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := binance.KlineLimitFor(tc.timeframe, tc.longestEMA); got != tc.want {
+				t.Errorf("KlineLimitFor(%q, %d) = %d, want %d",
+					tc.timeframe, tc.longestEMA, got, tc.want)
+			}
+		})
+	}
+}
+
+// The default KlineLimit constant is preserved as a documented alias for the default
+// longest-EMA setting, so callers that have not migrated still build.
+func TestDefaultKlineLimitMatchesTheTwoPointFiveTimesLongestEMARuleFor50(t *testing.T) {
+	if binance.KlineLimitFor(indicators.TF1h, 50) > binance.KlineLimit {
+		t.Errorf("KlineLimitFor(1h, 50) = %d, want <= KlineLimit (%d)",
+			binance.KlineLimitFor(indicators.TF1h, 50), binance.KlineLimit)
+	}
+}

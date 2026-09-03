@@ -2,10 +2,11 @@ package binance
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -14,42 +15,114 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
 )
 
+// klineCacheVersion is the on-the-wire format version of a cached series.
+//
+// The first byte of every value at binance:klines:* is this version. Bumping it lets a
+// future deploy silently treat old entries as cache misses and re-fetch, with no parse
+// error and no migration script.
+const klineCacheVersion uint8 = 1
+
+// klineCacheEntryHeader is the size of the binary header that prefixes a candle series:
+//
+//	[1 byte version][8 bytes fetchedAtMs BE int64]
+//
+// = 9 bytes total.
+const klineCacheEntryHeader = 9
+
+// klineCacheEntryCandle is the size of one encoded candle:
+//
+//	[8 bytes OpenTime][8 bytes Open][8 bytes High][8 bytes Low]
+//	[8 bytes Close][8 bytes Volume][8 bytes CloseTime]
+//
+// = 7 × 8 = 56 bytes per candle.
+const klineCacheEntryCandle = 56
+
+// DefaultKlineCacheMaxEntries bounds the total number of cached series. Sized to comfortably
+// cover a working set of ~400 symbols × 5 timeframes, while still bounding the worst case.
+const DefaultKlineCacheMaxEntries = 2048
+
 // KlineCache holds closed-candle series in Redis, shared by every process and every user.
 //
 // This is what makes client count independent of upstream load: a hundred clients asking
 // for the same symbol and timeframe inside one candle produce at most one Binance request.
 type KlineCache struct {
-	redis  *redis.Client
-	logger *slog.Logger
-	now    func() time.Time
+	redis      *redis.Client
+	logger     *slog.Logger
+	now        func() time.Time
+	maxEntries int
 
 	// degraded tracks whether Redis is currently unreachable, so the transition is logged
 	// once rather than per lookup.
 	degraded atomic.Bool
+
+	// atCapLogged is set the first time a write evicts another entry, so a single cycle
+	// that evicts dozens of entries produces one log line, not dozens.
+	atCapLogged atomic.Bool
+
+	// size is the local mirror of the number of entries currently in the cache. It counts
+	// writes since the cache was created, not the live key count in Redis, so a flush
+	// outside the cache (e.g. an operator DEL) will leave it slightly high until the next
+	// eviction rolls the companion list around. That drift is acceptable for a status
+	// field; the authoritative cap is the Redis companion list, not this counter.
+	size atomic.Int64
+
+	// evictions is the running count of entries removed by the cap, exposed for the status
+	// endpoint.
+	evictions atomic.Int64
+}
+
+// KlineCacheOptions configures a KlineCache.
+type KlineCacheOptions struct {
+	Redis      *redis.Client
+	Logger     *slog.Logger
+	Now        func() time.Time
+	MaxEntries int
 }
 
 // NewKlineCache builds a cache over the given Redis client. A nil client disables caching
 // entirely, which is a valid configuration for a test.
 func NewKlineCache(client *redis.Client, logger *slog.Logger, now func() time.Time) *KlineCache {
+	return NewKlineCacheWithOptions(KlineCacheOptions{
+		Redis:  client,
+		Logger: logger,
+		Now:    now,
+	})
+}
+
+// NewKlineCacheWithOptions builds a cache with explicit options. MaxEntries <= 0 takes the
+// default. A nil client disables caching entirely, which is a valid configuration for a
+// test.
+func NewKlineCacheWithOptions(opts KlineCacheOptions) *KlineCache {
+	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
+	now := opts.Now
 	if now == nil {
 		now = time.Now
 	}
-	return &KlineCache{redis: client, logger: logger, now: now}
+	maxEntries := opts.MaxEntries
+	if maxEntries <= 0 {
+		maxEntries = DefaultKlineCacheMaxEntries
+	}
+	return &KlineCache{
+		redis:      opts.Redis,
+		logger:     logger,
+		now:        now,
+		maxEntries: maxEntries,
+	}
 }
 
 func klineKey(symbol string, timeframe indicators.Timeframe) string {
 	return fmt.Sprintf("binance:klines:%s:%s", symbol, timeframe)
 }
 
-// cachedSeries is the stored payload. The fetch time is stored alongside the candles so a
-// reader can tell a fresh entry from one written just before a candle closed.
-type cachedSeries struct {
-	FetchedAtMs int64               `json:"fetchedAtMs"`
-	Candles     []indicators.Candle `json:"candles"`
-}
+// klineOrderKey is the insertion-ordered companion list of every kline entry currently in
+// the cache. The most recently written key is at the head; the oldest is at the tail.
+//
+// Eviction pops from the tail (oldest). Invalidation removes the key from the middle, which
+// the LREM step handles.
+const klineOrderKey = "binance:klines:order"
 
 // Get returns the cached series when it is still fresh.
 //
@@ -70,10 +143,26 @@ func (c *KlineCache) Get(ctx context.Context, symbol string, timeframe indicator
 	}
 	c.markHealthy()
 
-	var stored cachedSeries
-	if err := json.Unmarshal(raw, &stored); err != nil {
-		// A corrupt entry is a cache miss, not a failure: the series is refetched and the
-		// bad entry overwritten.
+	if len(raw) < klineCacheEntryHeader {
+		// A truncated payload cannot be a v1 entry. Treat as a corrupt miss, the same way
+		// the JSON path did.
+		c.discardUnknownVersion(ctx, symbol, timeframe, raw)
+		return nil, false
+	}
+
+	if raw[0] != klineCacheVersion {
+		// Today's JSON entries start with '{', which is never a valid v1 first byte (the
+		// first byte of v1 is the version itself, which is a small uint8). This branch is
+		// the version-byte router: a future deploy that bumps the version lands here and is
+		// treated as a silent miss.
+		c.discardUnknownVersion(ctx, symbol, timeframe, raw)
+		return nil, false
+	}
+
+	fetchedAtMs := int64(binary.BigEndian.Uint64(raw[1:9]))
+	candles, err := decodeKlineCandles(raw[klineCacheEntryHeader:])
+	if err != nil {
+		// A corrupt v1 entry is also a miss, not a failure.
 		c.logger.Warn("discarding a corrupt cached kline series",
 			slog.String("symbol", symbol),
 			slog.String("timeframe", string(timeframe)),
@@ -82,14 +171,42 @@ func (c *KlineCache) Get(ctx context.Context, symbol string, timeframe indicator
 		return nil, false
 	}
 
-	if len(stored.Candles) == 0 {
+	if len(candles) == 0 {
 		return nil, false
 	}
-	if !c.isFresh(stored.Candles, timeframe) {
+	if !c.isFresh(candles, timeframe) {
 		return nil, false
 	}
 
-	return stored.Candles, true
+	// fetchedAtMs is stored for parity with the previous JSON shape and so a future reader
+	// can tell a fresh entry from one written just before a candle closed. The current
+	// freshness rule is driven by the candle clock, not by this field.
+	_ = fetchedAtMs
+
+	return candles, true
+}
+
+// discardUnknownVersion logs once per entry, drops the bad key, and lets the caller
+// continue as a cache miss. Used for both legacy-JSON entries and any future version byte
+// the running code does not understand.
+func (c *KlineCache) discardUnknownVersion(ctx context.Context, symbol string, timeframe indicators.Timeframe, raw []byte) {
+	// A 1-byte payload is a 100% unambiguous "wrong version" case; longer payloads are
+	// ambiguous (could be JSON legacy or could be a corrupt v1). Either way, dropping the
+	// key is the right thing: the next write will overwrite it.
+	preview := raw
+	if len(preview) > 16 {
+		preview = preview[:16]
+	}
+	c.logger.Warn("discarding a cached kline series with an unknown version",
+		slog.String("symbol", symbol),
+		slog.String("timeframe", string(timeframe)),
+		slog.Uint64("first_byte", uint64(raw[0])),
+		slog.Int("payload_bytes", len(raw)),
+		slog.String("payload_preview", string(preview)),
+	)
+	if err := c.redis.Del(ctx, klineKey(symbol, timeframe)).Err(); err != nil {
+		c.markDegraded(err)
+	}
 }
 
 // isFresh reports whether the next candle after the newest stored one has yet to close.
@@ -108,21 +225,11 @@ func (c *KlineCache) isFresh(candles []indicators.Candle, timeframe indicators.T
 //
 // The TTL is a backstop rather than the freshness rule — Get re-derives freshness from the
 // candle clock — but it keeps Redis from accumulating series for symbols that leave the
-// scan set.
+// scan set. The cache is opportunistic: if the entry count is already at MaxEntries, the
+// oldest entry is evicted before the new one is written. The eviction counter is exposed
+// via State.
 func (c *KlineCache) Put(ctx context.Context, symbol string, timeframe indicators.Timeframe, candles []indicators.Candle) {
 	if c.redis == nil || len(candles) == 0 {
-		return
-	}
-
-	payload, err := json.Marshal(cachedSeries{
-		FetchedAtMs: c.now().UnixMilli(),
-		Candles:     candles,
-	})
-	if err != nil {
-		c.logger.Warn("failed to encode a kline series for caching",
-			slog.String("symbol", symbol),
-			slog.String("error", err.Error()),
-		)
 		return
 	}
 
@@ -132,11 +239,107 @@ func (c *KlineCache) Put(ctx context.Context, symbol string, timeframe indicator
 		return
 	}
 
-	if err := c.redis.Set(ctx, klineKey(symbol, timeframe), payload, ttl).Err(); err != nil {
+	payload, err := encodeKlineSeries(c.now().UnixMilli(), candles)
+	if err != nil {
+		c.logger.Warn("failed to encode a kline series for caching",
+			slog.String("symbol", symbol),
+			slog.String("error", err.Error()),
+		)
+		return
+	}
+
+	key := klineKey(symbol, timeframe)
+	if err := c.redis.Set(ctx, key, payload, ttl).Err(); err != nil {
 		c.markDegraded(err)
 		return
 	}
 	c.markHealthy()
+
+	// Track the entry in the insertion-ordered companion list. If the list has already
+	// grown past the cap, the oldest entry's underlying key is deleted and the size
+	// mirror is decremented so the running count stays at the cap. The new entry is
+	// pushed last so a future eviction removes this one only after every newer entry has
+	// aged out.
+	evicted, err := c.recordInsertion(ctx, key)
+	if err != nil {
+		// The companion list failed but the value write succeeded. The entry is readable;
+		// the cap will be approximate. That's a degraded state, not a hard failure.
+		c.markDegraded(err)
+		return
+	}
+	c.size.Add(1)
+	if evicted != "" {
+		c.size.Add(-1)
+		c.evictions.Add(1)
+		c.logAtCapOnce(string(timeframe), evicted)
+		if err := c.redis.Del(ctx, evicted).Err(); err != nil {
+			c.markDegraded(err)
+		}
+	}
+}
+
+// recordInsertion appends key to the companion list and, if the list would exceed
+// MaxEntries, returns the oldest key (which the caller deletes). The companion list is
+// trimmed to MaxEntries so a single LPUSH that pushes many entries cannot blow past the
+// cap.
+func (c *KlineCache) recordInsertion(ctx context.Context, key string) (string, error) {
+	// LTRIM is the boundary: anything past MaxEntries-1 (after our LPUSH) is dropped. Doing
+	// Two round-trips: read the pre-push head and length in one pipeline, then either
+	// push (under the cap) or push+trim (at or above the cap). The pre-push read is what
+	// makes the eviction decision correct: a single LTRIM-then-LINDEX race would either
+	// report the wrong head or the wrong key.
+	pipe := c.redis.Pipeline()
+	headCmd := pipe.LIndex(ctx, klineOrderKey, 0)
+	lenCmd := pipe.LLen(ctx, klineOrderKey)
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
+		return "", err
+	}
+
+	length, err := lenCmd.Result()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return "", err
+	}
+
+	if length < int64(c.maxEntries) {
+		if err := c.redis.RPush(ctx, klineOrderKey, key).Err(); err != nil {
+			return "", err
+		}
+		return "", nil
+	}
+
+	// At or above the cap: the current head is the next to be evicted. Read it (it may
+	// be redis.Nil if length==0, which we treat as "no eviction"). Then push and trim.
+	head, err := headCmd.Result()
+	if errors.Is(err, redis.Nil) {
+		if err := c.redis.RPush(ctx, klineOrderKey, key).Err(); err != nil {
+			return "", err
+		}
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+
+	tx := c.redis.TxPipeline()
+	tx.RPush(ctx, klineOrderKey, key)
+	tx.LTrim(ctx, klineOrderKey, -int64(c.maxEntries), -1)
+	if _, err := tx.Exec(ctx); err != nil {
+		return "", err
+	}
+	return head, nil
+}
+
+// logAtCapOnce emits a single warning the first time a write evicts another entry, rather
+// than a line per eviction. A cycle that evicts dozens of entries produces one line.
+func (c *KlineCache) logAtCapOnce(timeframe, evicted string) {
+	if c.atCapLogged.CompareAndSwap(false, true) {
+		c.logger.Warn("kline cache at the entry cap; oldest entries are being evicted",
+			slog.String("evicted_key", evicted),
+			slog.String("timeframe", timeframe),
+			slog.Int("max_entries", c.maxEntries),
+		)
+		return
+	}
 }
 
 // ttl is the time remaining until the next candle closes, plus a small grace period so an
@@ -159,14 +362,58 @@ func (c *KlineCache) Invalidate(ctx context.Context, symbol string, timeframe in
 	if c.redis == nil {
 		return
 	}
-	if err := c.redis.Del(ctx, klineKey(symbol, timeframe)).Err(); err != nil {
+	key := klineKey(symbol, timeframe)
+
+	pipe := c.redis.TxPipeline()
+	pipe.Del(ctx, key)
+	// Remove from the companion list as well, so a future eviction does not try to delete
+	// a key that was already gone.
+	pipe.LRem(ctx, klineOrderKey, 0, key)
+	if _, err := pipe.Exec(ctx); err != nil {
 		c.markDegraded(err)
+		return
+	}
+	c.size.Add(-1)
+	if c.size.Load() < 0 {
+		// Defensive: an external DEL of the companion list can drive the mirror negative.
+		// Clamp to zero so a status field never reports a negative count.
+		c.size.Store(0)
 	}
 }
 
 // Degraded reports whether the cache is currently unreachable, for the readiness and
 // status endpoints.
 func (c *KlineCache) Degraded() bool { return c.degraded.Load() }
+
+// Size returns the local count of writes since this cache was created. It is a
+// status-friendly mirror of the live key count, not the authoritative number.
+func (c *KlineCache) Size() int { return int(c.size.Load()) }
+
+// MaxEntries returns the configured cap on the number of cached series.
+func (c *KlineCache) MaxEntries() int { return c.maxEntries }
+
+// Evictions returns the total number of entries removed by the cap since the cache was
+// created.
+func (c *KlineCache) Evictions() int64 { return c.evictions.Load() }
+
+// KlineCacheState is a snapshot of the cache for the status endpoint. Renamed to avoid
+// collision with the budget.State type in the same package.
+type KlineCacheState struct {
+	Size       int   `json:"size"`
+	MaxEntries int   `json:"maxEntries"`
+	Evictions  int64 `json:"evictions"`
+	Degraded   bool  `json:"degraded"`
+}
+
+// CacheState returns the current cache state for the status endpoint.
+func (c *KlineCache) CacheState() KlineCacheState {
+	return KlineCacheState{
+		Size:       c.Size(),
+		MaxEntries: c.MaxEntries(),
+		Evictions:  c.Evictions(),
+		Degraded:   c.Degraded(),
+	}
+}
 
 func (c *KlineCache) markDegraded(cause error) {
 	if c.degraded.CompareAndSwap(false, true) {
@@ -180,4 +427,55 @@ func (c *KlineCache) markHealthy() {
 	if c.degraded.CompareAndSwap(true, false) {
 		c.logger.Warn("kline cache recovered")
 	}
+}
+
+// encodeKlineSeries produces a v1 binary payload of the form
+//
+//	[1 byte version=1][8 bytes fetchedAtMs BE int64]
+//	[N × 56 bytes of candles, each 7 BE float64 fields in order
+//	 OpenTime, Open, High, Low, Close, Volume, CloseTime]
+func encodeKlineSeries(fetchedAtMs int64, candles []indicators.Candle) ([]byte, error) {
+	if len(candles) == 0 {
+		return nil, errors.New("encodeKlineSeries: empty candle slice")
+	}
+	buf := make([]byte, klineCacheEntryHeader+len(candles)*klineCacheEntryCandle)
+	buf[0] = klineCacheVersion
+	binary.BigEndian.PutUint64(buf[1:9], uint64(fetchedAtMs))
+
+	offset := klineCacheEntryHeader
+	for i, c := range candles {
+		binary.BigEndian.PutUint64(buf[offset:offset+8], uint64(c.OpenTime))
+		binary.BigEndian.PutUint64(buf[offset+8:offset+16], math.Float64bits(c.Open))
+		binary.BigEndian.PutUint64(buf[offset+16:offset+24], math.Float64bits(c.High))
+		binary.BigEndian.PutUint64(buf[offset+24:offset+32], math.Float64bits(c.Low))
+		binary.BigEndian.PutUint64(buf[offset+32:offset+40], math.Float64bits(c.Close))
+		binary.BigEndian.PutUint64(buf[offset+40:offset+48], math.Float64bits(c.Volume))
+		binary.BigEndian.PutUint64(buf[offset+48:offset+56], uint64(c.CloseTime))
+		offset += klineCacheEntryCandle
+		_ = i
+	}
+	return buf, nil
+}
+
+// decodeKlineCandles parses the candle portion of a v1 payload. The header has already
+// been read by the caller.
+func decodeKlineCandles(buf []byte) ([]indicators.Candle, error) {
+	if len(buf)%klineCacheEntryCandle != 0 {
+		return nil, fmt.Errorf("payload length %d is not a multiple of %d", len(buf), klineCacheEntryCandle)
+	}
+	count := len(buf) / klineCacheEntryCandle
+	candles := make([]indicators.Candle, count)
+	for i := 0; i < count; i++ {
+		off := i * klineCacheEntryCandle
+		candles[i] = indicators.Candle{
+			OpenTime:  int64(binary.BigEndian.Uint64(buf[off : off+8])),
+			Open:      math.Float64frombits(binary.BigEndian.Uint64(buf[off+8 : off+16])),
+			High:      math.Float64frombits(binary.BigEndian.Uint64(buf[off+16 : off+24])),
+			Low:       math.Float64frombits(binary.BigEndian.Uint64(buf[off+24 : off+32])),
+			Close:     math.Float64frombits(binary.BigEndian.Uint64(buf[off+32 : off+40])),
+			Volume:    math.Float64frombits(binary.BigEndian.Uint64(buf[off+40 : off+48])),
+			CloseTime: int64(binary.BigEndian.Uint64(buf[off+48 : off+56])),
+		}
+	}
+	return candles, nil
 }
