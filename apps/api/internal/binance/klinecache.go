@@ -83,9 +83,9 @@ type KlineCacheOptions struct {
 // entirely, which is a valid configuration for a test.
 func NewKlineCache(client *redis.Client, logger *slog.Logger, now func() time.Time) *KlineCache {
 	return NewKlineCacheWithOptions(KlineCacheOptions{
-		Redis: client,
+		Redis:  client,
 		Logger: logger,
-		Now: now,
+		Now:    now,
 	})
 }
 
@@ -399,10 +399,10 @@ func (c *KlineCache) Evictions() int64 { return c.evictions.Load() }
 // KlineCacheState is a snapshot of the cache for the status endpoint. Renamed to avoid
 // collision with the budget.State type in the same package.
 type KlineCacheState struct {
-	Size       int  `json:"size"`
-	MaxEntries int  `json:"maxEntries"`
+	Size       int   `json:"size"`
+	MaxEntries int   `json:"maxEntries"`
 	Evictions  int64 `json:"evictions"`
-	Degraded   bool `json:"degraded"`
+	Degraded   bool  `json:"degraded"`
 }
 
 // CacheState returns the current cache state for the status endpoint.
