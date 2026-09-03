@@ -256,7 +256,8 @@ func (c *KlineCache) Put(ctx context.Context, symbol string, timeframe indicator
 	c.markHealthy()
 
 	// Track the entry in the insertion-ordered companion list. If the list has already
-	// grown past the cap, pop the oldest and delete its underlying key. The new entry is
+	// grown past the cap, the oldest entry's underlying key is deleted and the size
+	// mirror is decremented so the running count stays at the cap. The new entry is
 	// pushed last so a future eviction removes this one only after every newer entry has
 	// aged out.
 	evicted, err := c.recordInsertion(ctx, key)
@@ -268,8 +269,12 @@ func (c *KlineCache) Put(ctx context.Context, symbol string, timeframe indicator
 	}
 	c.size.Add(1)
 	if evicted != "" {
+		c.size.Add(-1)
 		c.evictions.Add(1)
 		c.logAtCapOnce(string(timeframe), evicted)
+		if err := c.redis.Del(ctx, evicted).Err(); err != nil {
+			c.markDegraded(err)
+		}
 	}
 }
 
@@ -279,31 +284,49 @@ func (c *KlineCache) Put(ctx context.Context, symbol string, timeframe indicator
 // cap.
 func (c *KlineCache) recordInsertion(ctx context.Context, key string) (string, error) {
 	// LTRIM is the boundary: anything past MaxEntries-1 (after our LPUSH) is dropped. Doing
-	// this in one pipeline keeps the read-modify-write atomic from Redis's perspective.
-	pipe := c.redis.TxPipeline()
-	pipe.RPush(ctx, klineOrderKey, key)
-	// After this RPUSH, the list length is at most current+1. We always want to keep the
-	// last MaxEntries entries (newest at the right end, oldest at the left). The companion
-	// list is right-anchored: LPUSH would put the newest at the head, but RPUSH+LTRIM
-	// keeps the newest at the tail, which is what an LPop-on-evict needs.
-	pipe.LTrim(ctx, klineOrderKey, -int64(c.maxEntries), -1)
-	// LLEN before and after would be ideal, but LLEN is O(1) and a single read is enough:
-	// the list length after the LTRIM is at most MaxEntries.
-	oldest, err := pipe.LIndex(ctx, klineOrderKey, 0).Result()
-	if err != nil && !errors.Is(err, redis.Nil) {
-		return "", err
-	}
-	if _, err := pipe.Exec(ctx); err != nil {
+	// Two round-trips: read the pre-push head and length in one pipeline, then either
+	// push (under the cap) or push+trim (at or above the cap). The pre-push read is what
+	// makes the eviction decision correct: a single LTRIM-then-LINDEX race would either
+	// report the wrong head or the wrong key.
+	pipe := c.redis.Pipeline()
+	headCmd := pipe.LIndex(ctx, klineOrderKey, 0)
+	lenCmd := pipe.LLen(ctx, klineOrderKey)
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
 		return "", err
 	}
 
-	// If oldest is the key we just wrote, the list is at or under the cap. If oldest is
-	// a different key, the list was already at the cap before our push and that key is
-	// the next to be evicted.
-	if oldest == key {
+	length, err := lenCmd.Result()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return "", err
+	}
+
+	if length < int64(c.maxEntries) {
+		if err := c.redis.RPush(ctx, klineOrderKey, key).Err(); err != nil {
+			return "", err
+		}
 		return "", nil
 	}
-	return oldest, nil
+
+	// At or above the cap: the current head is the next to be evicted. Read it (it may
+	// be redis.Nil if length==0, which we treat as "no eviction"). Then push and trim.
+	head, err := headCmd.Result()
+	if errors.Is(err, redis.Nil) {
+		if err := c.redis.RPush(ctx, klineOrderKey, key).Err(); err != nil {
+			return "", err
+		}
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+
+	tx := c.redis.TxPipeline()
+	tx.RPush(ctx, klineOrderKey, key)
+	tx.LTrim(ctx, klineOrderKey, -int64(c.maxEntries), -1)
+	if _, err := tx.Exec(ctx); err != nil {
+		return "", err
+	}
+	return head, nil
 }
 
 // logAtCapOnce emits a single warning the first time a write evicts another entry, rather

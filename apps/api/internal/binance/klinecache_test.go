@@ -270,3 +270,169 @@ func TestNilRedisDisablesCachingCleanly(t *testing.T) {
 	}
 	cache.Invalidate(ctx, "BTCUSDT", indicators.TF1h)
 }
+
+// The default cap (DefaultKlineCacheMaxEntries = 2048) is reflected in Size/MaxEntries
+// and starts at zero. A failed Get never changes Size.
+func TestCacheSizeStartsAtZeroAndExposesTheCap(t *testing.T) {
+	client := testRedis(t)
+	clock := &fixedClock{now: time.UnixMilli(1_700_000_000_000)}
+	cache := binance.NewKlineCacheWithOptions(binance.KlineCacheOptions{
+		Redis: client,
+		Now:   clock.Now,
+	})
+	ctx := context.Background()
+
+	if got := cache.Size(); got != 0 {
+		t.Errorf("size = %d, want 0", got)
+	}
+	if got := cache.MaxEntries(); got != binance.DefaultKlineCacheMaxEntries {
+		t.Errorf("maxEntries = %d, want %d", got, binance.DefaultKlineCacheMaxEntries)
+	}
+
+	// A Get on an empty key does not change size.
+	_, _ = cache.Get(ctx, "BTCUSDT", indicators.TF1h)
+	if got := cache.Size(); got != 0 {
+		t.Errorf("size after miss = %d, want 0", got)
+	}
+}
+
+// Writes below the cap grow the size mirror one by one.
+func TestCacheSizeGrowsWithWritesUntilTheCap(t *testing.T) {
+	client := testRedis(t)
+	lastClose := int64(1_700_000_000_000)
+	clock := &fixedClock{now: time.UnixMilli(lastClose + 60_000)}
+	cache := binance.NewKlineCacheWithOptions(binance.KlineCacheOptions{
+		Redis: client,
+		Now:   clock.Now,
+	})
+	ctx := context.Background()
+
+	candles := hourlyCandles(lastClose, 3)
+	for i, sym := range []string{"AAAUSDT", "BBBUSDT", "CCCUSDT"} {
+		cache.Put(ctx, sym, indicators.TF1h, candles)
+		if got := cache.Size(); got != i+1 {
+			t.Errorf("size after %d writes = %d, want %d", i+1, got, i+1)
+		}
+	}
+}
+
+// Once the cap is hit, the next write evicts the oldest entry. A subsequent read of the
+// evicted key falls through to upstream (here: a fresh Get returns a miss).
+func TestCacheEvictsTheOldestEntryAtTheCap(t *testing.T) {
+	client := testRedis(t)
+	lastClose := int64(1_700_000_000_000)
+	clock := &fixedClock{now: time.UnixMilli(lastClose + 60_000)}
+	cache := binance.NewKlineCacheWithOptions(binance.KlineCacheOptions{
+		Redis:      client,
+		Now:        clock.Now,
+		MaxEntries: 2,
+	})
+	ctx := context.Background()
+
+	candles := hourlyCandles(lastClose, 3)
+	cache.Put(ctx, "AAAUSDT", indicators.TF1h, candles)
+	cache.Put(ctx, "BBBUSDT", indicators.TF1h, candles)
+
+	if got := cache.Size(); got != 2 {
+		t.Fatalf("size = %d, want 2", got)
+	}
+
+	// The third write evicts AAAUSDT (oldest).
+	cache.Put(ctx, "CCCUSDT", indicators.TF1h, candles)
+
+	if got := cache.Size(); got != 2 {
+		t.Errorf("size after eviction = %d, want 2", got)
+	}
+	if got := cache.Evictions(); got != 1 {
+		t.Errorf("evictions = %d, want 1", got)
+	}
+
+	if _, ok := cache.Get(ctx, "AAAUSDT", indicators.TF1h); ok {
+		t.Error("evicted entry was still served from the cache")
+	}
+	// The two newer entries are still served.
+	if _, ok := cache.Get(ctx, "BBBUSDT", indicators.TF1h); !ok {
+		t.Error("BBBUSDT disappeared after eviction of AAAUSDT")
+	}
+	if _, ok := cache.Get(ctx, "CCCUSDT", indicators.TF1h); !ok {
+		t.Error("CCCUSDT was not served from the cache immediately after write")
+	}
+}
+
+// A write well above the cap evicts exactly one entry per write, not more.
+func TestCacheEvictsExactlyOneEntryPerOverflowingWrite(t *testing.T) {
+	client := testRedis(t)
+	lastClose := int64(1_700_000_000_000)
+	clock := &fixedClock{now: time.UnixMilli(lastClose + 60_000)}
+	cache := binance.NewKlineCacheWithOptions(binance.KlineCacheOptions{
+		Redis:      client,
+		Now:        clock.Now,
+		MaxEntries: 1,
+	})
+	ctx := context.Background()
+
+	candles := hourlyCandles(lastClose, 3)
+	cache.Put(ctx, "AAAUSDT", indicators.TF1h, candles)
+	cache.Put(ctx, "BBBUSDT", indicators.TF1h, candles)
+	cache.Put(ctx, "CCCUSDT", indicators.TF1h, candles)
+
+	if got := cache.Size(); got != 1 {
+		t.Errorf("size = %d, want 1", got)
+	}
+	if got := cache.Evictions(); got != 2 {
+		t.Errorf("evictions = %d, want 2", got)
+	}
+
+	// Only the most recent entry is still in the cache.
+	if _, ok := cache.Get(ctx, "CCCUSDT", indicators.TF1h); !ok {
+		t.Error("CCCUSDT was not served from the cache")
+	}
+	if _, ok := cache.Get(ctx, "BBBUSDT", indicators.TF1h); ok {
+		t.Error("BBBUSDT survived an eviction but should not have")
+	}
+	if _, ok := cache.Get(ctx, "AAAUSDT", indicators.TF1h); ok {
+		t.Error("AAAUSDT survived two evictions but should not have")
+	}
+}
+
+// CacheState returns the four public counters in one struct.
+func TestCacheStateReportsAllCounters(t *testing.T) {
+	client := testRedis(t)
+	lastClose := int64(1_700_000_000_000)
+	clock := &fixedClock{now: time.UnixMilli(lastClose + 60_000)}
+	cache := binance.NewKlineCacheWithOptions(binance.KlineCacheOptions{
+		Redis:      client,
+		Now:        clock.Now,
+		MaxEntries: 1,
+	})
+	ctx := context.Background()
+
+	cache.Put(ctx, "AAAUSDT", indicators.TF1h, hourlyCandles(lastClose, 3))
+	cache.Put(ctx, "BBBUSDT", indicators.TF1h, hourlyCandles(lastClose, 3))
+
+	state := cache.CacheState()
+	if state.Size != 1 {
+		t.Errorf("state.Size = %d, want 1", state.Size)
+	}
+	if state.MaxEntries != 1 {
+		t.Errorf("state.MaxEntries = %d, want 1", state.MaxEntries)
+	}
+	if state.Evictions != 1 {
+		t.Errorf("state.Evictions = %d, want 1", state.Evictions)
+	}
+	if state.Degraded {
+		t.Error("state.Degraded = true, want false")
+	}
+}
+
+// NewKlineCache (the old constructor) still works and gives the default cap.
+func TestLegacyNewKlineCacheConstructorStillBuilds(t *testing.T) {
+	client := testRedis(t)
+	clock := &fixedClock{now: time.UnixMilli(1_700_000_000_000)}
+	cache := binance.NewKlineCache(client, nil, clock.Now)
+
+	if got := cache.MaxEntries(); got != binance.DefaultKlineCacheMaxEntries {
+		t.Errorf("maxEntries via legacy constructor = %d, want %d",
+			got, binance.DefaultKlineCacheMaxEntries)
+	}
+}
