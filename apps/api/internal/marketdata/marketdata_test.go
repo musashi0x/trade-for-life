@@ -412,3 +412,52 @@ func TestStatusSurfacesCacheDegradation(t *testing.T) {
 		t.Errorf("degraded = %v, want [%s]", body.Degraded, marketdata.DegradationKlineCache)
 	}
 }
+
+// The status endpoint surfaces the cache cap state (Size, MaxEntries, Evictions, Degraded)
+// so an operator can tell whether the cap is doing its job without redis-cli. A fresh
+// cache reports the default cap and a size of 0.
+func TestStatusReportsKlineCacheState(t *testing.T) {
+	h := newHarness(t, &fakeStore{})
+
+	body := decode[marketdata.StatusResponse](t, h.get("/v1/status"))
+	if got, want := body.KlineCache.MaxEntries, binance.DefaultKlineCacheMaxEntries; got != want {
+		t.Errorf("KlineCache.MaxEntries = %d, want %d", got, want)
+	}
+	if got := body.KlineCache.Size; got != 0 {
+		t.Errorf("KlineCache.Size = %d, want 0", got)
+	}
+	if got := body.KlineCache.Evictions; got != 0 {
+		t.Errorf("KlineCache.Evictions = %d, want 0", got)
+	}
+	if body.KlineCache.Degraded {
+		t.Error("KlineCache.Degraded = true, want false (nil client is treated as no cache, not as degraded)")
+	}
+}
+
+// After a successful Klines fetch, the cache's size mirror increments by exactly one. A
+// second identical request is a hit and does not change the mirror.
+func TestStatusKlineCacheSizeReflectsWritesOnly(t *testing.T) {
+	h := newHarness(t, &fakeStore{
+		eligible: map[string]bool{"BTCUSDT": true},
+	})
+
+	// First call: cache miss + upstream fetch + write. Size grows to 1.
+	if r := h.get("/v1/klines?symbol=BTCUSDT&timeframe=1h"); r.Code != http.StatusOK {
+		t.Fatalf("first request status = %d, want 200", r.Code)
+	}
+
+	body := decode[marketdata.StatusResponse](t, h.get("/v1/status"))
+	if got, want := body.KlineCache.Size, 1; got != want {
+		t.Errorf("KlineCache.Size after one write = %d, want %d", got, want)
+	}
+
+	// Second call: cache hit. Size must not change.
+	if r := h.get("/v1/klines?symbol=BTCUSDT&timeframe=1h"); r.Code != http.StatusOK {
+		t.Fatalf("second request status = %d, want 200", r.Code)
+	}
+
+	body2 := decode[marketdata.StatusResponse](t, h.get("/v1/status"))
+	if got, want := body2.KlineCache.Size, 1; got != want {
+		t.Errorf("KlineCache.Size after a hit = %d, want %d", got, want)
+	}
+}

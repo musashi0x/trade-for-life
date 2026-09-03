@@ -209,6 +209,11 @@ type StatusResponse struct {
 	// CacheDegraded is true while the closed-candle cache is unreachable and every read is
 	// being served upstream.
 	CacheDegraded bool `json:"cacheDegraded"`
+	// KlineCache reports the cache size, cap, eviction count, and degraded flag so an
+	// operator can tell whether the cap is doing its job without redis-cli. Size is a
+	// local mirror updated on every write, not a live key count, so a manual DEL outside
+	// the cache leaves it slightly high until the next eviction.
+	KlineCache binance.KlineCacheState `json:"klineCache"`
 	// Degraded names every subsystem in a reduced mode, so a client has one field to branch
 	// on rather than having to know which flags exist.
 	Degraded []string  `json:"degraded,omitempty"`
@@ -226,6 +231,7 @@ func (h *Handlers) Status(c echo.Context) error {
 		Budget:        state,
 		RateLimited:   state.BackoffUntil > now.UnixMilli(),
 		CacheDegraded: h.cache.Degraded(),
+		KlineCache:    h.cache.CacheState(),
 		ServerAt:      now,
 	}
 	response.Degraded = degradedNames(state.Degraded, response.CacheDegraded)
