@@ -143,6 +143,101 @@ func TestCorruptEntryIsTreatedAsAMiss(t *testing.T) {
 	}
 }
 
+// Legacy JSON entries (the pre-v1 wire format) must be detected by the version-byte router
+// and treated as cache misses without panicking, so a deploy of the new code does not
+// require a cache flush.
+func TestLegacyJSONEntryIsTreatedAsAMiss(t *testing.T) {
+	client := testRedis(t)
+	clock := &fixedClock{now: time.UnixMilli(1_700_000_000_000)}
+	cache := newCache(t, client, clock)
+	ctx := context.Background()
+
+	// A small JSON object that starts with '{', which is never a valid v1 first byte.
+	legacy := `{"fetchedAtMs":1,"candles":[]}`
+	if err := client.Set(ctx, "binance:klines:BTCUSDT:1h", legacy, time.Minute).Err(); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	if _, ok := cache.Get(ctx, "BTCUSDT", indicators.TF1h); ok {
+		t.Error("legacy JSON entry was served as a hit")
+	}
+
+	// The bad key is dropped on a miss, so a follow-up read returns redis.Nil cleanly.
+	if _, err := client.Get(ctx, "binance:klines:BTCUSDT:1h").Result(); err == nil {
+		t.Error("legacy JSON entry was not removed on miss")
+	}
+}
+
+// A future version byte (any byte != 1) is treated as a cache miss and the bad key is
+// dropped, exactly like the legacy-JSON case. The first byte is the only check.
+func TestUnknownVersionByteIsTreatedAsAMiss(t *testing.T) {
+	client := testRedis(t)
+	clock := &fixedClock{now: time.UnixMilli(1_700_000_000_000)}
+	cache := newCache(t, client, clock)
+	ctx := context.Background()
+
+	// 2 is a plausible "future" version. 9 bytes of header + 1 truncated candle = 65.
+	future := make([]byte, 9+56)
+	future[0] = 2
+	if err := client.Set(ctx, "binance:klines:BTCUSDT:1h", future, time.Minute).Err(); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	if _, ok := cache.Get(ctx, "BTCUSDT", indicators.TF1h); ok {
+		t.Error("unknown-version entry was served as a hit")
+	}
+	if _, err := client.Get(ctx, "binance:klines:BTCUSDT:1h").Result(); err == nil {
+		t.Error("unknown-version entry was not removed on miss")
+	}
+}
+
+// A v1 entry with a corrupted candle block (truncated) is a miss, not a panic.
+func TestCorruptV1EntryIsTreatedAsAMiss(t *testing.T) {
+	client := testRedis(t)
+	clock := &fixedClock{now: time.UnixMilli(1_700_000_000_000)}
+	cache := newCache(t, client, clock)
+	ctx := context.Background()
+
+	// Valid v1 header (version=1, fetchedAtMs=1) but a truncated candle block: 30 bytes
+	// is not a multiple of 56.
+	truncated := make([]byte, 9+30)
+	truncated[0] = 1
+	if err := client.Set(ctx, "binance:klines:BTCUSDT:1h", truncated, time.Minute).Err(); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	if _, ok := cache.Get(ctx, "BTCUSDT", indicators.TF1h); ok {
+		t.Error("corrupt v1 entry was served as a hit")
+	}
+}
+
+// The full 500-candle payload round-trips byte-exactly through the cache. This is the size
+// the rest of the system was sized for, so a regression here shows up as a silent loss of
+// history on every cache miss.
+func TestFullSizeSeriesRoundTripsThroughTheCache(t *testing.T) {
+	client := testRedis(t)
+	lastClose := int64(1_700_000_000_000)
+	clock := &fixedClock{now: time.UnixMilli(lastClose + 60_000)}
+	cache := newCache(t, client, clock)
+	ctx := context.Background()
+
+	in := hourlyCandles(lastClose, 500)
+	cache.Put(ctx, "BTCUSDT", indicators.TF1h, in)
+
+	got, ok := cache.Get(ctx, "BTCUSDT", indicators.TF1h)
+	if !ok {
+		t.Fatal("500-candle series was not served from the cache")
+	}
+	if len(got) != len(in) {
+		t.Fatalf("round-tripped %d candles, want %d", len(got), len(in))
+	}
+	for i := range in {
+		if got[i] != in[i] {
+			t.Errorf("candle %d differs: got %+v, want %+v", i, got[i], in[i])
+		}
+	}
+}
+
 // Losing Redis must degrade to upstream fetching rather than taking the screener offline:
 // the cache holds no authoritative data.
 func TestCacheDegradesWhenRedisIsUnreachable(t *testing.T) {
