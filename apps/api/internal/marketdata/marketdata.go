@@ -45,6 +45,9 @@ type Options struct {
 	Client *binance.Client
 	Budget *binance.Budget
 	Logger *slog.Logger
+	// BatchMissWait bounds how long a batch request waits on upstream misses. Zero takes
+	// DefaultBatchMissWait.
+	BatchMissWait time.Duration
 }
 
 // Handlers serves the public market-data endpoints.
@@ -59,6 +62,8 @@ type Handlers struct {
 	// Without it, the hundred-clients-one-candle case becomes a hundred Binance requests
 	// whenever they arrive together rather than in sequence.
 	fetches singleflight.Group
+
+	batchMissWait time.Duration
 }
 
 // New builds the handlers.
@@ -66,12 +71,16 @@ func New(opts Options) *Handlers {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
+	if opts.BatchMissWait <= 0 {
+		opts.BatchMissWait = DefaultBatchMissWait
+	}
 	return &Handlers{
-		store:  opts.Store,
-		cache:  opts.Cache,
-		client: opts.Client,
-		budget: opts.Budget,
-		logger: opts.Logger,
+		store:         opts.Store,
+		cache:         opts.Cache,
+		client:        opts.Client,
+		budget:        opts.Budget,
+		logger:        opts.Logger,
+		batchMissWait: opts.BatchMissWait,
 	}
 }
 
@@ -168,6 +177,10 @@ func (h *Handlers) Klines(c echo.Context) error {
 
 	candles, err := h.fetch(ctx, symbol, timeframe)
 	if err != nil {
+		if ctx.Err() != nil {
+			// The client left. The fetch carries on and lands in the cache for the next caller.
+			return ctx.Err()
+		}
 		return upstreamError(err)
 	}
 
@@ -176,23 +189,35 @@ func (h *Handlers) Klines(c echo.Context) error {
 	})
 }
 
+// upstreamFetchTimeout bounds one upstream fetch, including its wait on the weight budget.
+// The fetch runs detached from its callers, so this is what guarantees it ends.
+const upstreamFetchTimeout = 60 * time.Second
+
 // fetch retrieves a series upstream, collapsing concurrent requests for the same series.
+//
+// The upstream call runs detached from the caller. A caller that stops waiting (a client
+// that disconnects, a batch whose wait ran out) returns at once, while the fetch finishes
+// and lands in the cache for the next request. Tied to the caller, one cancellation threw
+// away weight the budget had already spent and failed every request sharing the flight.
 func (h *Handlers) fetch(
 	ctx context.Context, symbol string, timeframe indicators.Timeframe,
 ) ([]indicators.Candle, error) {
 	key := symbol + ":" + string(timeframe)
 
-	result, err, _ := h.fetches.Do(key, func() (any, error) {
+	flight := h.fetches.DoChan(key, func() (any, error) {
+		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), upstreamFetchTimeout)
+		defer cancel()
+
 		// A second check inside the flight: the request this one is sharing with may have
 		// just populated the cache.
-		if cached, ok := h.cache.Get(ctx, symbol, timeframe); ok {
+		if cached, ok := h.cache.Get(flightCtx, symbol, timeframe); ok {
 			return cached, nil
 		}
-		candles, err := h.client.FetchKlines(ctx, symbol, timeframe)
+		candles, err := h.client.FetchKlines(flightCtx, symbol, timeframe)
 		if err != nil {
 			return nil, err
 		}
-		h.cache.Put(ctx, symbol, timeframe, candles)
+		h.cache.Put(flightCtx, symbol, timeframe, candles)
 
 		// Debug rather than info: a miss is normal at every candle close, and a line per
 		// series across the universe would be the largest source of volume in the process.
@@ -203,10 +228,16 @@ func (h *Handlers) fetch(
 		)
 		return candles, nil
 	})
-	if err != nil {
-		return nil, err
+
+	select {
+	case result := <-flight:
+		if result.Err != nil {
+			return nil, result.Err
+		}
+		return result.Val.([]indicators.Candle), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	return result.([]indicators.Candle), nil
 }
 
 // MaxBatchSymbols caps the distinct symbols in one batch request. The full universe across
@@ -221,6 +252,15 @@ const batchSymbolsPerToken = 10
 // weight budget is the real ceiling; this keeps one batch from queueing fifty requests on
 // it at once.
 const batchFetchConcurrency = 4
+
+// DefaultBatchMissWait is how long a batch waits on upstream misses before answering with
+// what it has. A cold cache can queue fifty fetches behind the shared weight budget; a
+// request that waited for all of them held the client for minutes.
+const DefaultBatchMissWait = 5 * time.Second
+
+// batchPendingRetryAfterSeconds is the retry hint on a series the batch stopped waiting
+// for. Its fetch is still running, so a short wait is usually enough.
+const batchPendingRetryAfterSeconds = 2
 
 // KlinesBatchSeries is one series in a batch response.
 type KlinesBatchSeries struct {
@@ -299,8 +339,13 @@ func (h *Handlers) KlinesBatch(c echo.Context) error {
 // same singleflight path as Klines, so a batch and a single read of one series share one
 // upstream call.
 //
+// Misses are waited on for at most batchMissWait. A series still being fetched then is
+// reported as pending with a retry hint; fetches already started finish in the background
+// and fill the cache, while symbols not yet started are left for a later request.
+//
 // The returned error is reserved for the eligibility query itself failing, which leaves
-// nothing in the batch servable safely. Per-symbol upstream failures are returned as items.
+// nothing in the batch servable safely, and for the client having disconnected. Per-symbol
+// upstream failures are returned as items.
 func (h *Handlers) fetchMisses(
 	ctx context.Context, misses []string, timeframe indicators.Timeframe,
 ) (map[string][]indicators.Candle, map[string]KlinesBatchItemError, error) {
@@ -327,26 +372,42 @@ func (h *Handlers) fetchMisses(
 		toFetch = append(toFetch, symbol)
 	}
 
+	waitCtx, cancel := context.WithTimeout(ctx, h.batchMissWait)
+	defer cancel()
+
 	var (
 		mu        sync.Mutex
 		group     errgroup.Group
 		failed    int
+		pending   int
 		lastCause error
 	)
 	group.SetLimit(batchFetchConcurrency)
 	for _, symbol := range toFetch {
 		group.Go(func() error {
-			candles, err := h.fetch(ctx, symbol, timeframe)
+			// A symbol whose turn comes after the wait ran out is not started: a background
+			// fetch nobody is waiting for would only spend budget ahead of real requests.
+			var candles []indicators.Candle
+			err := waitCtx.Err()
+			if err == nil {
+				candles, err = h.fetch(waitCtx, symbol, timeframe)
+			}
 
 			mu.Lock()
 			defer mu.Unlock()
-			if err != nil {
+			switch {
+			case err == nil:
+				fetched[symbol] = candles
+			case ctx.Err() != nil:
+				// The client left; nothing recorded here is read.
+			case errors.Is(err, context.DeadlineExceeded):
+				failures[symbol] = batchPendingError(symbol)
+				pending++
+			default:
 				failures[symbol] = batchItemError(symbol, upstreamError(err))
 				failed++
 				lastCause = err
-				return nil
 			}
-			fetched[symbol] = candles
 			return nil
 		})
 	}
@@ -354,6 +415,19 @@ func (h *Handlers) fetchMisses(
 	// not cancel or hide the others.
 	_ = group.Wait()
 
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	if pending > 0 {
+		// Expected while the cache is cold, so info rather than warn: it says how far behind
+		// the budget is, not that something broke.
+		h.logger.Info("batch returned before every upstream miss was served",
+			slog.String("timeframe", string(timeframe)),
+			slog.Int("pending", pending),
+			slog.Int("attempted", len(toFetch)),
+		)
+	}
 	if failed > 0 {
 		// One summary line per batch rather than one per symbol: a degraded upstream would
 		// otherwise log fifty lines per request.
@@ -375,6 +449,15 @@ func batchItemError(symbol string, apiErr *httpx.APIError) KlinesBatchItemError 
 		Message: apiErr.Message,
 		Details: apiErr.Details,
 	}
+}
+
+// batchPendingError reports a series whose upstream fetch had not finished when the batch
+// stopped waiting. The fetch is still running and will land in the cache, so it carries the
+// usual transient code with a short retry hint.
+func batchPendingError(symbol string) KlinesBatchItemError {
+	return batchItemError(symbol, httpx.NewError(http.StatusServiceUnavailable,
+		httpx.CodeUnavailable, "series is still being fetched upstream").
+		WithDetail("retry_after_seconds", batchPendingRetryAfterSeconds))
 }
 
 // batchSymbolsParam reads the repeated `symbol` parameter, de-duplicated in first-seen

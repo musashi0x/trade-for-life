@@ -492,6 +492,11 @@ func (c *KlineCache) CacheState() KlineCacheState {
 }
 
 func (c *KlineCache) markDegraded(cause error) {
+	// A caller that stopped waiting says nothing about Redis. Counting it as an outage
+	// flipped the cache to degraded every time a browser reloaded mid-request.
+	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+		return
+	}
 	if c.degraded.CompareAndSwap(false, true) {
 		c.logger.Warn("kline cache unavailable, serving from upstream within the budget",
 			slog.String("cause", cause.Error()),
