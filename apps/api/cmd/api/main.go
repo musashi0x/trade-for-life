@@ -391,7 +391,9 @@ func (a *telegramStoreAdapter) EnsureUserSettings(ctx context.Context, userID st
 // Requires `sessionRequired` to have already populated the request context when
 // `cfg.RequireAuth` is true, which is the order `publicMiddleware` wires.
 func rateLimitByAddressExceptAccount(limiter *httpx.RateLimiter) echo.MiddlewareFunc {
-	limited := httpx.RateLimitByAddress(limiter)
+	// Weighted by symbol count so a batch read pays for the series it asks for; every
+	// single-symbol or symbol-less public request still costs one token.
+	limited := httpx.RateLimitByAddressCost(limiter, marketdata.RequestCost)
 
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {

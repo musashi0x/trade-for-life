@@ -9,12 +9,16 @@ package marketdata
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v4/middleware"
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/binance"
@@ -30,6 +34,8 @@ const defaultUniverseLimit = 1000
 type Store interface {
 	Universe(ctx context.Context, minQuoteVolume float64, limit int) ([]binance.SymbolInfo, time.Time, error)
 	IsEligible(ctx context.Context, symbol string) (bool, error)
+	// EligibleAmong answers IsEligible for a whole batch in one query.
+	EligibleAmong(ctx context.Context, symbols []string) (map[string]struct{}, error)
 }
 
 // Options configures the handlers.
@@ -73,6 +79,9 @@ func New(opts Options) *Handlers {
 func (h *Handlers) Register(g *echo.Group) {
 	g.GET("/universe", h.Universe)
 	g.GET("/klines", h.Klines)
+	// Gzip on this route only: a full batch is around a megabyte of candle JSON, which
+	// compresses by close to an order of magnitude, while every other response is small.
+	g.GET("/klines/batch", h.KlinesBatch, middleware.Gzip())
 	g.GET("/status", h.Status)
 }
 
@@ -200,6 +209,228 @@ func (h *Handlers) fetch(
 	return result.([]indicators.Candle), nil
 }
 
+// MaxBatchSymbols caps the distinct symbols in one batch request. The full universe across
+// five timeframes is about 2,200 series, so this is ~45 requests for a cold sweep, while
+// bounding both the response size and how many upstream misses one request can cause.
+const MaxBatchSymbols = 50
+
+// batchSymbolsPerToken is how many symbols one rate-limit token buys.
+const batchSymbolsPerToken = 10
+
+// batchFetchConcurrency bounds the upstream misses one batch has in flight. The shared
+// weight budget is the real ceiling; this keeps one batch from queueing fifty requests on
+// it at once.
+const batchFetchConcurrency = 4
+
+// KlinesBatchSeries is one series in a batch response.
+type KlinesBatchSeries struct {
+	Symbol  string              `json:"symbol"`
+	Candles []indicators.Candle `json:"candles"`
+	Cached  bool                `json:"cached"`
+}
+
+// KlinesBatchItemError reports one symbol the batch could not serve. It carries the same
+// code, message, and details the single-series endpoint would have answered with.
+type KlinesBatchItemError struct {
+	Symbol  string         `json:"symbol"`
+	Code    string         `json:"code"`
+	Message string         `json:"message"`
+	Details map[string]any `json:"details,omitempty"`
+}
+
+// KlinesBatchResponse is the shape of GET /v1/klines/batch. Every distinct requested symbol
+// appears exactly once, in Series or in Errors, and both are always arrays.
+type KlinesBatchResponse struct {
+	Timeframe indicators.Timeframe   `json:"timeframe"`
+	Series    []KlinesBatchSeries    `json:"series"`
+	Errors    []KlinesBatchItemError `json:"errors"`
+}
+
+// KlinesBatch serves up to MaxBatchSymbols series of one timeframe.
+//
+// It answers the same question as Klines for many symbols at once, with the same rules:
+// fresh series come from the shared cache, and a miss is fetched upstream only for a
+// symbol in the stored universe and only within the weight budget. A symbol that cannot
+// be served is reported on its own rather than failing the other series in the batch.
+func (h *Handlers) KlinesBatch(c echo.Context) error {
+	ctx := c.Request().Context()
+
+	timeframe, err := timeframeParam(c)
+	if err != nil {
+		return err
+	}
+	symbols, err := batchSymbolsParam(c)
+	if err != nil {
+		return err
+	}
+
+	hits, misses := h.cache.GetMany(ctx, symbols, timeframe)
+	fetched, failures, err := h.fetchMisses(ctx, misses, timeframe)
+	if err != nil {
+		return err
+	}
+
+	response := KlinesBatchResponse{
+		Timeframe: timeframe,
+		Series:    make([]KlinesBatchSeries, 0, len(symbols)),
+		Errors:    []KlinesBatchItemError{},
+	}
+	for _, symbol := range symbols {
+		if candles, ok := hits[symbol]; ok {
+			response.Series = append(response.Series,
+				KlinesBatchSeries{Symbol: symbol, Candles: candles, Cached: true})
+			continue
+		}
+		if candles, ok := fetched[symbol]; ok {
+			response.Series = append(response.Series,
+				KlinesBatchSeries{Symbol: symbol, Candles: candles, Cached: false})
+			continue
+		}
+		if failure, ok := failures[symbol]; ok {
+			response.Errors = append(response.Errors, failure)
+		}
+	}
+
+	return c.JSON(http.StatusOK, response)
+}
+
+// fetchMisses resolves the symbols the cache could not serve: ineligible ones become
+// not_found items without an upstream request, and eligible ones are fetched through the
+// same singleflight path as Klines, so a batch and a single read of one series share one
+// upstream call.
+//
+// The returned error is reserved for the eligibility query itself failing, which leaves
+// nothing in the batch servable safely. Per-symbol upstream failures are returned as items.
+func (h *Handlers) fetchMisses(
+	ctx context.Context, misses []string, timeframe indicators.Timeframe,
+) (map[string][]indicators.Candle, map[string]KlinesBatchItemError, error) {
+	fetched := make(map[string][]indicators.Candle, len(misses))
+	failures := make(map[string]KlinesBatchItemError)
+	if len(misses) == 0 {
+		return fetched, failures, nil
+	}
+
+	eligible, err := h.store.EligibleAmong(ctx, misses)
+	if err != nil {
+		return nil, nil, httpx.Internal(err)
+	}
+
+	// Ineligible symbols are settled before any goroutine starts, so the maps below are
+	// only ever written under mu.
+	toFetch := make([]string, 0, len(misses))
+	for _, symbol := range misses {
+		if _, ok := eligible[symbol]; !ok {
+			failures[symbol] = batchItemError(symbol,
+				httpx.NotFound("unknown or ineligible symbol"))
+			continue
+		}
+		toFetch = append(toFetch, symbol)
+	}
+
+	var (
+		mu        sync.Mutex
+		group     errgroup.Group
+		failed    int
+		lastCause error
+	)
+	group.SetLimit(batchFetchConcurrency)
+	for _, symbol := range toFetch {
+		group.Go(func() error {
+			candles, err := h.fetch(ctx, symbol, timeframe)
+
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				failures[symbol] = batchItemError(symbol, upstreamError(err))
+				failed++
+				lastCause = err
+				return nil
+			}
+			fetched[symbol] = candles
+			return nil
+		})
+	}
+	// Every goroutine records its own outcome and returns nil: one symbol's failure must
+	// not cancel or hide the others.
+	_ = group.Wait()
+
+	if failed > 0 {
+		// One summary line per batch rather than one per symbol: a degraded upstream would
+		// otherwise log fifty lines per request.
+		h.logger.Warn("batch kline reads could not be served upstream",
+			slog.String("timeframe", string(timeframe)),
+			slog.Int("failed", failed),
+			slog.Int("attempted", len(toFetch)),
+			slog.String("error", lastCause.Error()),
+		)
+	}
+
+	return fetched, failures, nil
+}
+
+func batchItemError(symbol string, apiErr *httpx.APIError) KlinesBatchItemError {
+	return KlinesBatchItemError{
+		Symbol:  symbol,
+		Code:    apiErr.Code,
+		Message: apiErr.Message,
+		Details: apiErr.Details,
+	}
+}
+
+// batchSymbolsParam reads the repeated `symbol` parameter, de-duplicated in first-seen
+// order. Repeated parameters rather than one comma-separated value because a comma is a
+// legal symbol character as far as IsSafeSymbol is concerned, which would make a joined
+// list ambiguous.
+func batchSymbolsParam(c echo.Context) ([]string, error) {
+	raw := c.QueryParams()["symbol"]
+	if len(raw) == 0 {
+		return nil, httpx.BadRequest("at least one symbol is required").
+			WithDetail("field", "symbol")
+	}
+
+	seen := make(map[string]struct{}, min(len(raw), MaxBatchSymbols))
+	symbols := make([]string, 0, min(len(raw), MaxBatchSymbols))
+	for _, symbol := range raw {
+		if !binance.IsSafeSymbol(symbol) {
+			return nil, httpx.BadRequest("symbol is malformed").WithDetail("field", "symbol")
+		}
+		if _, duplicate := seen[symbol]; duplicate {
+			continue
+		}
+		seen[symbol] = struct{}{}
+		symbols = append(symbols, symbol)
+		if len(symbols) > MaxBatchSymbols {
+			return nil, httpx.BadRequest(
+				fmt.Sprintf("at most %d distinct symbols per request", MaxBatchSymbols)).
+				WithDetail("field", "symbol").
+				WithDetail("max", MaxBatchSymbols)
+		}
+	}
+	return symbols, nil
+}
+
+// RequestCost is the per-address rate-limit cost of a public market-data request: one
+// token per batchSymbolsPerToken distinct `symbol` parameters, rounded up, never below one.
+//
+// Only the batch route takes more than one symbol, so every other route — the single-series
+// one included — keeps costing one token without the limiter having to know route paths.
+// The count stops at MaxBatchSymbols, since a request past it is rejected by the handler.
+func RequestCost(c echo.Context) int {
+	raw := c.QueryParams()["symbol"]
+	if len(raw) <= 1 {
+		return 1
+	}
+
+	distinct := make(map[string]struct{}, min(len(raw), MaxBatchSymbols))
+	for _, symbol := range raw {
+		distinct[symbol] = struct{}{}
+		if len(distinct) >= MaxBatchSymbols {
+			break
+		}
+	}
+	return max(1, (len(distinct)+batchSymbolsPerToken-1)/batchSymbolsPerToken)
+}
+
 // StatusResponse is the shape of GET /v1/status.
 type StatusResponse struct {
 	// Budget is the shared Binance weight window.
@@ -262,7 +493,7 @@ const (
 //
 // None of these are the caller's fault, and all of them are transient, so they answer 503
 // with a retry hint rather than surfacing an upstream status code the client cannot act on.
-func upstreamError(err error) error {
+func upstreamError(err error) *httpx.APIError {
 	var rateLimit *binance.RateLimitError
 	if errors.As(err, &rateLimit) {
 		seconds := int(rateLimit.RetryAfter.Seconds())

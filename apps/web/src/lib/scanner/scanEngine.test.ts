@@ -10,7 +10,8 @@ import {
   monotonicUp,
   ribbonFlipUp,
 } from '@/lib/indicators/fixtures';
-import type { Candle, ScanResult, ScannerSettings, SymbolInfo } from '@/types';
+import { TIMEFRAMES } from '@/lib/timeframes';
+import type { Candle, ScanResult, ScannerSettings, SymbolInfo, Timeframe } from '@/types';
 
 const HOUR = 3_600_000;
 
@@ -326,6 +327,169 @@ describe('ScanEngine sweep', () => {
     await vi.advanceTimersByTimeAsync(120_000);
     expect(calls.length).toBe(afterPause);
     expect(client.queue.isPaused()).toBe(true);
+    engine.stop();
+  });
+});
+
+/**
+ * A client stub that also serves batches. Symbols in `failing`, or with no canned series,
+ * come back as per-item errors, the way the API reports an ineligible or unavailable one.
+ */
+function batchClient(
+  series: Record<string, number[]>,
+  universe: SymbolInfo[],
+  failing: ReadonlySet<string> = new Set(),
+) {
+  const singles: string[] = [];
+  const batches: Array<{ timeframe: Timeframe; symbols: readonly string[] }> = [];
+  const served = (symbol: string) => !failing.has(symbol) && series[symbol] !== undefined;
+
+  const client: MarketDataSource = {
+    queue: new RequestGate(),
+    fetchUniverse: vi.fn(async () => universe),
+    fetchKlines: vi.fn(async (symbol: string) => {
+      singles.push(symbol);
+      const closes = series[symbol];
+      if (!closes) throw new Error(`no series for ${symbol}`);
+      return anchored(closes, Date.now() - 1);
+    }),
+    fetchKlinesBatch: vi.fn(async (timeframe: Timeframe, symbols: readonly string[]) => {
+      batches.push({ timeframe, symbols });
+      return {
+        timeframe,
+        series: symbols.filter(served).map((symbol) => ({
+          symbol,
+          candles: anchored(series[symbol]!, Date.now() - 1),
+          cached: true,
+        })),
+        errors: symbols
+          .filter((symbol) => !served(symbol))
+          .map((symbol) => ({ symbol, code: 'service_unavailable', message: 'upstream unavailable' })),
+      };
+    }),
+  };
+
+  return { client, singles, batches };
+}
+
+describe('ScanEngine batched sweep', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  // The reason batching exists: one request per series is ~2,200 requests for this
+  // universe, several times what one address may send in a minute.
+  it('sweeps 444 symbols across five timeframes in at most 50 requests', async () => {
+    const universe = Array.from({ length: 444 }, (_, i) => symbolInfo(`S${i}USDT`));
+    const closes = monotonicUp(300);
+    const series = Object.fromEntries(universe.map((s) => [s.symbol, closes]));
+    const { client, singles, batches } = batchClient(series, universe);
+
+    let cycles = 0;
+    const engine = new ScanEngine({
+      client,
+      cache: new KlineCache(),
+      callbacks: {
+        onResult: () => {},
+        onProgress: () => {},
+        onCycleComplete: () => {
+          cycles += 1;
+        },
+      },
+    });
+
+    engine.start({ ...settings, enabledTimeframes: TIMEFRAMES });
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(cycles).toBe(1);
+    expect(batches.length).toBeLessThanOrEqual(50);
+    expect(Math.max(...batches.map((b) => b.symbols.length))).toBeLessThanOrEqual(50);
+    expect(new Set(batches.map((b) => b.timeframe))).toEqual(new Set(TIMEFRAMES));
+    expect(singles).toEqual([]);
+    expect(engine.getProgress().processed).toBe(444);
+    engine.stop();
+  });
+
+  it('reads a symbol the batch could not serve through the single-series path', async () => {
+    const universe = [symbolInfo('FORMUSDT'), symbolInfo('FLAKYUSDT')];
+    const { client, singles } = batchClient(
+      { FORMUSDT: ribbonFlipUp(), FLAKYUSDT: monotonicUp(300) },
+      universe,
+      new Set(['FLAKYUSDT']),
+    );
+
+    const completed: ScanResult[][] = [];
+    const engine = new ScanEngine({
+      client,
+      cache: new KlineCache(),
+      callbacks: {
+        onResult: () => {},
+        onProgress: () => {},
+        onCycleComplete: (list) => completed.push(list),
+      },
+    });
+
+    engine.start(settings);
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(singles).toEqual(['FLAKYUSDT']);
+    expect(completed[0]!.map((r) => r.symbol)).toEqual(['FORMUSDT']);
+    expect(engine.getProgress().errored).toBe(0);
+    engine.stop();
+  });
+
+  it('falls back to single reads when the backend has no batch route', async () => {
+    const universe = [symbolInfo('FORMUSDT'), symbolInfo('OLDUSDT')];
+    const { client, singles, batches } = batchClient(
+      { FORMUSDT: ribbonFlipUp(), OLDUSDT: monotonicUp(300) },
+      universe,
+    );
+    (client.fetchKlinesBatch as unknown as ReturnType<typeof vi.fn>).mockImplementation(
+      async (timeframe: Timeframe, symbols: readonly string[]) => {
+        batches.push({ timeframe, symbols });
+        return null;
+      },
+    );
+
+    const completed: ScanResult[][] = [];
+    const engine = new ScanEngine({
+      client,
+      cache: new KlineCache(),
+      callbacks: {
+        onResult: () => {},
+        onProgress: () => {},
+        onCycleComplete: (list) => completed.push(list),
+      },
+    });
+
+    engine.start(settings);
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(batches).toHaveLength(1);
+    expect([...singles].sort()).toEqual(['FORMUSDT', 'OLDUSDT']);
+    expect(completed[0]!.map((r) => r.symbol)).toEqual(['FORMUSDT']);
+    engine.stop();
+  });
+
+  it('asks only for series that are missing or stale', async () => {
+    const universe = [symbolInfo('FORMUSDT')];
+    const { client, batches } = batchClient({ FORMUSDT: ribbonFlipUp() }, universe);
+
+    const engine = new ScanEngine({
+      client,
+      cache: new KlineCache(),
+      callbacks: { onResult: () => {}, onProgress: () => {}, onCycleComplete: () => {} },
+    });
+
+    engine.start(settings);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(batches).toHaveLength(1);
+
+    // The next tick lands inside the same 1h candle: nothing is stale, so no batch.
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(batches).toHaveLength(1);
     engine.stop();
   });
 });

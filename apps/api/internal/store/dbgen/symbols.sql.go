@@ -61,6 +61,35 @@ func (q *Queries) GetSymbolPriceChange24h(ctx context.Context, symbol string) (f
 	return price_change_percent_24h, err
 }
 
+const listEligibleAmong = `-- name: ListEligibleAmong :many
+SELECT symbol
+FROM symbols
+WHERE eligible
+  AND symbol = ANY($1::TEXT[])
+`
+
+// The batch kline endpoint checks every missed symbol in one round trip rather than one
+// GetSymbol per symbol, so a batch of misses costs one query however large it is.
+func (q *Queries) ListEligibleAmong(ctx context.Context, symbols []string) ([]string, error) {
+	rows, err := q.db.Query(ctx, listEligibleAmong, symbols)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var symbol string
+		if err := rows.Scan(&symbol); err != nil {
+			return nil, err
+		}
+		items = append(items, symbol)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listEligibleSymbols = `-- name: ListEligibleSymbols :many
 SELECT symbol, base_asset, quote_asset, quote_volume_24h, last_price, price_change_percent_24h, eligible, updated_at
 FROM symbols

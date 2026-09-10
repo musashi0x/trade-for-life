@@ -105,6 +105,9 @@ type Querier interface {
 	// borrow the same guarantee and does not add a second thing to fix if alert writing is ever
 	// sharded.
 	ListAlerts(ctx context.Context, arg ListAlertsParams) ([]Alert, error)
+	// The batch kline endpoint checks every missed symbol in one round trip rather than one
+	// GetSymbol per symbol, so a batch of misses costs one query however large it is.
+	ListEligibleAmong(ctx context.Context, symbols []string) ([]string, error)
 	ListEligibleSymbols(ctx context.Context, arg ListEligibleSymbolsParams) ([]Symbol, error)
 	// Returns every symbol the user has muted for GENERAL_CROSSOVER, sorted for stable
 	// UI rendering.
@@ -115,21 +118,17 @@ type Querier interface {
 	ListScanResults(ctx context.Context) ([]ScanResult, error)
 	// The dispatcher's per-event join. For a CROSSOVER_CONFIRMED event with the given
 	// (symbol, direction), returns one row per user that should receive a Telegram
-	// message, with the chat_id and the alert kind (GENERAL or WATCHLIST).
+	// message, with the chat_id and the alert kind.
 	//
-	// A user gets a GENERAL row when:
+	// Telegram alerts are watchlist-only. A user gets a row when:
 	//   - their link is active (chat_id NOT NULL, revoked_at IS NULL), and
-	//   - the symbol is not on their opt-out list.
-	//
-	// A user gets a WATCHLIST row when:
-	//   - their link is active, and
 	//   - the symbol is on their watchlist, and
 	//   - the per-symbol direction matches the event's direction (or is BOTH).
-	// The opt-out table is intentionally NOT consulted for the watchlist path; the user
-	// flagged the symbol and the opt-out would be contradictory.
+	// A symbol that is not on the user's watchlist never reaches their chat, so the
+	// opt-out table is not consulted here.
 	//
-	// UNION dedupes the (user, kind) pair: a user with the symbol on both their watchlist
-	// and the universe gets exactly two rows, one per kind. Distinct is the safety net.
+	// kind is always WATCHLIST; the column stays so the dispatcher's row shape does
+	// not change. DISTINCT is the safety net against duplicate watchlist rows.
 	ListTelegramDeliveryTargets(ctx context.Context, arg ListTelegramDeliveryTargetsParams) ([]ListTelegramDeliveryTargetsRow, error)
 	// Returns one row per watchlist symbol, joined with the per-symbol Telegram
 	// direction preference. The COALESCE keeps the BOTH default visible to the

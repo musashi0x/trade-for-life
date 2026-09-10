@@ -74,6 +74,21 @@ export function requiredCandles(periods: readonly number[]): number {
 export const MAX_CONCURRENT_REQUESTS = 8;
 export const REQUEST_MAX_RETRIES = 3;
 
+/**
+ * Sustained pace and burst for requests to the API, kept just under its default per-address
+ * limit (600/min, burst 120). Concurrency alone does not bound the rate: most kline reads are
+ * Redis hits that return in milliseconds, so eight in flight is hundreds a second, and a
+ * cold-start sweep would spend the whole allowance in a second and then stall on 429s.
+ */
+export const REQUESTS_PER_SECOND = 9;
+export const REQUEST_BURST = 60;
+
+/**
+ * Symbols per `GET /v1/klines/batch` request — the API's own cap. A cold sweep of the whole
+ * universe across every timeframe is then a few dozen requests rather than thousands.
+ */
+export const KLINES_BATCH_SIZE = 50;
+
 export const SCAN_INTERVAL_MS = 60_000;
 /** On refocus, force a cycle if this much time has passed since the last completed one. */
 export const RESYNC_THRESHOLD_MS = 90_000;

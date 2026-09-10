@@ -203,6 +203,36 @@ export interface KlinesResponse {
   cached: boolean;
 }
 
+/** One series inside a `GET /v1/klines/batch` response. */
+export interface KlinesBatchSeries {
+  symbol: string;
+  candles: Candle[];
+  /** Whether the series came from the shared cache rather than from Binance. */
+  cached: boolean;
+}
+
+/**
+ * A symbol the batch could not serve. Reuses the API's error codes (`not_found`,
+ * `unavailable`), and `details.retry_after_seconds` when the backend knows how long to wait.
+ */
+export interface KlinesBatchItemError {
+  symbol: string;
+  code: string;
+  message: string;
+  details?: Record<string, unknown>;
+}
+
+/**
+ * `GET /v1/klines/batch?timeframe=&symbol=&symbol=…` — closed-candle series for up to 50
+ * symbols of one timeframe. Every distinct requested symbol appears exactly once, in either
+ * `series` or `errors`, so one bad symbol never fails the rest of the batch.
+ */
+export interface KlinesBatchResponse {
+  timeframe: Timeframe;
+  series: KlinesBatchSeries[];
+  errors: KlinesBatchItemError[];
+}
+
 /** The shared Binance request-weight window. */
 export interface WeightBudgetState {
   usedWeight: number;

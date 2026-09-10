@@ -120,48 +120,30 @@ ON CONFLICT (clerk_user_id, symbol) DO UPDATE
 -- name: ListTelegramDeliveryTargets :many
 -- The dispatcher's per-event join. For a CROSSOVER_CONFIRMED event with the given
 -- (symbol, direction), returns one row per user that should receive a Telegram
--- message, with the chat_id and the alert kind (GENERAL or WATCHLIST).
+-- message, with the chat_id and the alert kind.
 --
--- A user gets a GENERAL row when:
+-- Telegram alerts are watchlist-only. A user gets a row when:
 --   - their link is active (chat_id NOT NULL, revoked_at IS NULL), and
---   - the symbol is not on their opt-out list.
---
--- A user gets a WATCHLIST row when:
---   - their link is active, and
 --   - the symbol is on their watchlist, and
 --   - the per-symbol direction matches the event's direction (or is BOTH).
--- The opt-out table is intentionally NOT consulted for the watchlist path; the user
--- flagged the symbol and the opt-out would be contradictory.
+-- A symbol that is not on the user's watchlist never reaches their chat, so the
+-- opt-out table is not consulted here.
 --
--- UNION dedupes the (user, kind) pair: a user with the symbol on both their watchlist
--- and the universe gets exactly two rows, one per kind. Distinct is the safety net.
+-- kind is always WATCHLIST; the column stays so the dispatcher's row shape does
+-- not change. DISTINCT is the safety net against duplicate watchlist rows.
 SELECT DISTINCT
     u.clerk_user_id,
     l.chat_id,
-    CASE
-        WHEN w.symbol IS NOT NULL THEN 'WATCHLIST'::text
-        ELSE 'GENERAL'::text
-    END AS kind
+    'WATCHLIST'::text AS kind
 FROM user_settings u
 JOIN telegram_link l
   ON l.clerk_user_id = u.clerk_user_id
  AND l.chat_id       IS NOT NULL
  AND l.revoked_at    IS NULL
-LEFT JOIN watchlists w
+JOIN watchlists w
   ON w.clerk_user_id = u.clerk_user_id
  AND w.symbol        = $1
-LEFT JOIN telegram_opt_out o
-  ON o.clerk_user_id = u.clerk_user_id
- AND o.symbol        = $1
- AND w.symbol IS NULL
 LEFT JOIN telegram_watchlist_direction d
   ON d.clerk_user_id = u.clerk_user_id
  AND d.symbol        = $1
- AND w.symbol IS NOT NULL
-WHERE
-    (
-        (w.symbol IS NOT NULL
-         AND COALESCE(d.direction, 'BOTH') IN ('BOTH', $2::text))
-        OR
-        (w.symbol IS NULL AND o.symbol IS NULL)
-    );
+WHERE COALESCE(d.direction, 'BOTH') IN ('BOTH', $2::text);

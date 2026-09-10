@@ -5,7 +5,12 @@ This page covers the user-facing flow and the operator's rollout checklist.
 
 ## What the user sees
 
-The web app has a settings page at `/settings/telegram` with three sections:
+Telegram alerts are **watchlist-only**: a confirmed cross reaches a user's chat
+only when the symbol is on that user's watchlist and the event direction
+matches the row's direction preference. Symbols off the watchlist never alert.
+
+The web app has a settings page at `/settings/telegram`. It originally shipped
+with three sections; section 2 is now hidden:
 
 1. **Liên kết tài khoản** — a "Liên kết ngay" button opens the bot's deep link in
    a new tab. The user taps Start in Telegram, and the page polls every 3s;
@@ -16,6 +21,8 @@ The web app has a settings page at `/settings/telegram` with three sections:
    universe. Symbols here do not get the GENERAL_CROSSOVER stream (the 1H /
    4H / 1D cross+confirm alerts). Watchlist alerts ignore the opt-out list
    because the user explicitly flagged the symbol. The cap is 500 symbols.
+   **Retired:** Telegram alerts are now watchlist-only (see below), so the
+   dispatcher no longer reads this list and the section is hidden.
 
 3. **Hướng cho watchlist** — every watchlist row has a direction selector:
    `Cả hai` (default), `Chỉ TĂNG`, or `Chỉ GIẢM`. The dispatcher uses this
@@ -91,7 +98,7 @@ the classifier already loaded: `scanloop` hands every `(symbol, timeframe)`
 series to a `CrossSink`, and `crossover.Publisher` is the implementation that
 runs the detector and publishes confirmed crosses. Only `1h`, `4h`, and `1d`
 are handed over. The dispatcher subscribes to that channel, joins the event to
-the user's link + opt-out + direction state in Postgres, applies a per-user
+the user's link + watchlist + direction state in Postgres, applies a per-user
 `SETNX` dedupe (`tfl:tg:sent:<user>:<event_id>` with 24h TTL), formats the
 message, and POSTs to the Bot API.
 

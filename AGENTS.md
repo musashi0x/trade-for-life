@@ -202,7 +202,7 @@ Telegram is a first-class delivery channel for cross+confirm alerts. The archite
 - **`apps/api/internal/crossover`** — pure-function detector that watches the (EMA7, EMA25) pair for a cross held across two consecutive closed candles (the "confirmation candle"). Emits a `CROSSOVER_CONFIRMED` event on the Redis pub/sub channel `tfl.alerts.cross` only for timeframes `1h`, `4h`, `1d`. State persists in Redis under `tfl:cross:state:<symbol>:<timeframe>` with a 30-day TTL.
 - **`apps/api/internal/telegram`** — `Client` (Bot API HTTP wrapper, honours 429 Retry-After as `*ErrRateLimited`), `Bot` (the /start &lt;token&gt; link flow), `MessageFormatter` (renders the Vietnamese text per the spec), `Dispatcher` (consumes the event stream, joins to delivery targets via Postgres, applies per-user SETNX dedupe at `tfl:tg:sent:<user>:<event_id>`, rate-limits at 25 msg/s global + 1 msg/s per chat).
 - **`apps/api/cmd/telegram-dispatcher`** — single-instance binary. Runs the long-poll goroutine and the dispatcher consumer in parallel. Empty `TELEGRAM_BOT_TOKEN` → log `telegram.disabled` and exit 0.
-- **`apps/web/src/app/settings/telegram`** — Clerk-gated settings page with three sections: link status, opt-out list editor, per-watchlist direction table.
+- **`apps/web/src/app/settings/telegram`** — Clerk-gated settings page with two sections: link status and the per-watchlist direction table. Telegram alerts are **watchlist-only** — `ListTelegramDeliveryTargets` returns a user only when the symbol is on their watchlist.
 
 New env vars (see `apps/api/internal/config/config.go`):
 
@@ -215,7 +215,7 @@ New env vars (see `apps/api/internal/config/config.go`):
 New tables (migration `00003_telegram.sql`):
 
 - `telegram_link` — one row per user, FK'd to `user_settings` with `ON DELETE CASCADE`.
-- `telegram_opt_out` — per-user symbol mute for general crossovers (cap 500, enforced at the API layer).
+- `telegram_opt_out` — per-user symbol mute for general crossovers (cap 500, enforced at the API layer). Unused by the dispatcher since alerts went watchlist-only; table and endpoint kept.
 - `telegram_watchlist_direction` — per-(user, symbol) direction preference with a CHECK constraint keeping the three valid values.
 
 New endpoints (all under `/v1`, Clerk-gated):

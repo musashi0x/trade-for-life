@@ -20,7 +20,10 @@ import (
 // The first byte of every value at binance:klines:* is this version. Bumping it lets a
 // future deploy silently treat old entries as cache misses and re-fetch, with no parse
 // error and no migration script.
-const klineCacheVersion uint8 = 1
+//
+// Version 2: series were cached at 125 candles before DefaultLongestEMA rose to 200;
+// the bump drops them so they are re-fetched at the full 500.
+const klineCacheVersion uint8 = 2
 
 // klineCacheEntryHeader is the size of the binary header that prefixes a candle series:
 //
@@ -37,9 +40,12 @@ const klineCacheEntryHeader = 9
 // = 7 × 8 = 56 bytes per candle.
 const klineCacheEntryCandle = 56
 
-// DefaultKlineCacheMaxEntries bounds the total number of cached series. Sized to comfortably
-// cover a working set of ~400 symbols × 5 timeframes, while still bounding the worst case.
-const DefaultKlineCacheMaxEntries = 2048
+// DefaultKlineCacheMaxEntries bounds the total number of cached series. It must stay above
+// the scan working set (universe × enabled timeframes, 444 × 5 = 2220 today): a cap below it
+// turns every sweep into a FIFO cycle larger than the cache, so almost every read misses and
+// the upstream budget pins at its ceiling. 4096 leaves room for the universe to grow while
+// still bounding the worst case (~115 MB at 500 candles per series).
+const DefaultKlineCacheMaxEntries = 4096
 
 // KlineCache holds closed-candle series in Redis, shared by every process and every user.
 //
@@ -143,6 +149,66 @@ func (c *KlineCache) Get(ctx context.Context, symbol string, timeframe indicator
 	}
 	c.markHealthy()
 
+	return c.decodeEntry(ctx, symbol, timeframe, raw)
+}
+
+// GetMany returns the fresh cached series for as many symbols as it can in one Redis round
+// trip, and names the rest as misses in request order.
+//
+// Every entry passes through the same version, decode, and freshness checks as Get, so a
+// series is a hit here exactly when it would be a hit there. An unreachable cache marks the
+// cache degraded and reports every symbol as a miss, which is how Get degrades too.
+func (c *KlineCache) GetMany(
+	ctx context.Context, symbols []string, timeframe indicators.Timeframe,
+) (map[string][]indicators.Candle, []string) {
+	hits := make(map[string][]indicators.Candle, len(symbols))
+	if len(symbols) == 0 {
+		return hits, nil
+	}
+	if c.redis == nil {
+		return hits, append([]string(nil), symbols...)
+	}
+
+	keys := make([]string, len(symbols))
+	for i, symbol := range symbols {
+		keys[i] = klineKey(symbol, timeframe)
+	}
+
+	values, err := c.redis.MGet(ctx, keys...).Result()
+	if err != nil {
+		c.markDegraded(err)
+		return hits, append([]string(nil), symbols...)
+	}
+	c.markHealthy()
+
+	var misses []string
+	for i, symbol := range symbols {
+		// MGET answers nil for an absent key and a string for a present one.
+		var raw string
+		if i < len(values) {
+			raw, _ = values[i].(string)
+		}
+		if raw == "" {
+			misses = append(misses, symbol)
+			continue
+		}
+		candles, ok := c.decodeEntry(ctx, symbol, timeframe, []byte(raw))
+		if !ok {
+			misses = append(misses, symbol)
+			continue
+		}
+		hits[symbol] = candles
+	}
+	return hits, misses
+}
+
+// decodeEntry turns a stored value into a series, reporting false for anything that must
+// be treated as a miss: a truncated or unknown-version payload, a corrupt one, an empty
+// series, or one the candle clock has made stale. Shared by Get and GetMany so the two
+// cannot disagree about what counts as a hit.
+func (c *KlineCache) decodeEntry(
+	ctx context.Context, symbol string, timeframe indicators.Timeframe, raw []byte,
+) ([]indicators.Candle, bool) {
 	if len(raw) < klineCacheEntryHeader {
 		// A truncated payload cannot be a v1 entry. Treat as a corrupt miss, the same way
 		// the JSON path did.
@@ -260,14 +326,16 @@ func (c *KlineCache) Put(ctx context.Context, symbol string, timeframe indicator
 	// mirror is decremented so the running count stays at the cap. The new entry is
 	// pushed last so a future eviction removes this one only after every newer entry has
 	// aged out.
-	evicted, err := c.recordInsertion(ctx, key)
+	evicted, rewrite, err := c.recordInsertion(ctx, key)
 	if err != nil {
 		// The companion list failed but the value write succeeded. The entry is readable;
 		// the cap will be approximate. That's a degraded state, not a hard failure.
 		c.markDegraded(err)
 		return
 	}
-	c.size.Add(1)
+	if !rewrite {
+		c.size.Add(1)
+	}
 	if evicted != "" {
 		c.size.Add(-1)
 		c.evictions.Add(1)
@@ -278,12 +346,20 @@ func (c *KlineCache) Put(ctx context.Context, symbol string, timeframe indicator
 	}
 }
 
-// recordInsertion appends key to the companion list and, if the list would exceed
-// MaxEntries, returns the oldest key (which the caller deletes). The companion list is
-// trimmed to MaxEntries so a single LPUSH that pushes many entries cannot blow past the
-// cap.
-func (c *KlineCache) recordInsertion(ctx context.Context, key string) (string, error) {
-	// LTRIM is the boundary: anything past MaxEntries-1 (after our LPUSH) is dropped. Doing
+// recordInsertion moves key to the tail of the companion list and, if the list would
+// exceed MaxEntries, returns the oldest key (which the caller deletes). rewrite reports
+// that key was already listed, so the entry count did not grow. The companion list is
+// trimmed to MaxEntries so a single push can never blow past the cap.
+func (c *KlineCache) recordInsertion(ctx context.Context, key string) (evicted string, rewrite bool, err error) {
+	// Drop any earlier listing of this key first. Without it every refresh of a series
+	// appended a duplicate name, so the list filled with repeats and evicted live entries
+	// while far fewer than MaxEntries distinct series were cached.
+	removed, err := c.redis.LRem(ctx, klineOrderKey, 0, key).Result()
+	if err != nil {
+		return "", false, err
+	}
+	rewrite = removed > 0
+
 	// Two round-trips: read the pre-push head and length in one pipeline, then either
 	// push (under the cap) or push+trim (at or above the cap). The pre-push read is what
 	// makes the eviction decision correct: a single LTRIM-then-LINDEX race would either
@@ -292,19 +368,19 @@ func (c *KlineCache) recordInsertion(ctx context.Context, key string) (string, e
 	headCmd := pipe.LIndex(ctx, klineOrderKey, 0)
 	lenCmd := pipe.LLen(ctx, klineOrderKey)
 	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
-		return "", err
+		return "", rewrite, err
 	}
 
 	length, err := lenCmd.Result()
 	if err != nil && !errors.Is(err, redis.Nil) {
-		return "", err
+		return "", rewrite, err
 	}
 
 	if length < int64(c.maxEntries) {
 		if err := c.redis.RPush(ctx, klineOrderKey, key).Err(); err != nil {
-			return "", err
+			return "", rewrite, err
 		}
-		return "", nil
+		return "", rewrite, nil
 	}
 
 	// At or above the cap: the current head is the next to be evicted. Read it (it may
@@ -312,21 +388,21 @@ func (c *KlineCache) recordInsertion(ctx context.Context, key string) (string, e
 	head, err := headCmd.Result()
 	if errors.Is(err, redis.Nil) {
 		if err := c.redis.RPush(ctx, klineOrderKey, key).Err(); err != nil {
-			return "", err
+			return "", rewrite, err
 		}
-		return "", nil
+		return "", rewrite, nil
 	}
 	if err != nil {
-		return "", err
+		return "", rewrite, err
 	}
 
 	tx := c.redis.TxPipeline()
 	tx.RPush(ctx, klineOrderKey, key)
 	tx.LTrim(ctx, klineOrderKey, -int64(c.maxEntries), -1)
 	if _, err := tx.Exec(ctx); err != nil {
-		return "", err
+		return "", rewrite, err
 	}
-	return head, nil
+	return head, rewrite, nil
 }
 
 // logAtCapOnce emits a single warning the first time a write evicts another entry, rather
