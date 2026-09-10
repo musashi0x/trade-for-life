@@ -160,6 +160,11 @@ type Querier interface {
 	// Sets revoked_at to the current time. The row is kept so a re-link re-uses it; the
 	// dispatcher's join filters out rows with a non-NULL revoked_at.
 	RevokeTelegramLink(ctx context.Context, clerkUserID string) error
+	// Revokes the link only while it still points at the given chat. The dispatcher runs
+	// this when Telegram reports the chat unreachable (bot blocked, account deleted). The
+	// chat_id guard keeps a stale failure from revoking a re-link to a different chat that
+	// landed between the dispatcher's target lookup and the failed send.
+	RevokeTelegramLinkForChat(ctx context.Context, arg RevokeTelegramLinkForChatParams) error
 	// Taken by the sweep so that several API replicas running the same ticker do not delete the
 	// same rows at once. Transaction-scoped, so a replica that dies mid-sweep releases it.
 	TryAlertRetentionLock(ctx context.Context, lockKey int64) (bool, error)

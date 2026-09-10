@@ -188,7 +188,31 @@ func TestTelegramStore_Roundtrip_Integration(t *testing.T) {
 		t.Error("expected a consumed token to be unusable a second time")
 	}
 
-	// 8. OptOutCap enforces the 500-symbol ceiling.
+	// 8. RevokeLinkForChat only revokes while the link still points at the
+	// chat that failed. A stale failure for the pre-re-link chat is a
+	// no-op; a failure for the current chat revokes.
+	if err := s.RevokeLinkForChat(ctx, userID, 123456); err != nil {
+		t.Fatalf("revoke for stale chat: %v", err)
+	}
+	link, err = s.GetLink(ctx, userID)
+	if err != nil {
+		t.Fatalf("get after stale-chat revoke: %v", err)
+	}
+	if link == nil || link.RevokedAt != nil {
+		t.Errorf("expected a stale-chat revoke to leave the link active, got %+v", link)
+	}
+	if err := s.RevokeLinkForChat(ctx, userID, 654321); err != nil {
+		t.Fatalf("revoke for current chat: %v", err)
+	}
+	link, err = s.GetLink(ctx, userID)
+	if err != nil {
+		t.Fatalf("get after current-chat revoke: %v", err)
+	}
+	if link == nil || link.RevokedAt == nil {
+		t.Errorf("expected a current-chat revoke to set revoked_at, got %+v", link)
+	}
+
+	// 9. OptOutCap enforces the 500-symbol ceiling.
 	big := make([]string, OptOutCap+1)
 	for i := range big {
 		big[i] = "SYM" + string(rune('A'+(i%26)))

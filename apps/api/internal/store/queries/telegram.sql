@@ -57,6 +57,18 @@ SET revoked_at = NOW(),
 WHERE clerk_user_id = $1
   AND revoked_at IS NULL;
 
+-- name: RevokeTelegramLinkForChat :exec
+-- Revokes the link only while it still points at the given chat. The dispatcher runs
+-- this when Telegram reports the chat unreachable (bot blocked, account deleted). The
+-- chat_id guard keeps a stale failure from revoking a re-link to a different chat that
+-- landed between the dispatcher's target lookup and the failed send.
+UPDATE telegram_link
+SET revoked_at = NOW(),
+    updated_at = NOW()
+WHERE clerk_user_id = $1
+  AND chat_id       = $2
+  AND revoked_at IS NULL;
+
 -- name: ListOptOut :many
 -- Returns every symbol the user has muted for GENERAL_CROSSOVER, sorted for stable
 -- UI rendering.

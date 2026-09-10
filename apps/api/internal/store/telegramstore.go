@@ -134,6 +134,16 @@ func (s *TelegramStore) RevokeLink(ctx context.Context, userID string) error {
 	return s.q.RevokeTelegramLink(ctx, userID)
 }
 
+// RevokeLinkForChat revokes the user's link only while it still points at
+// chatID. The dispatcher calls it when Telegram reports the chat
+// unreachable; a re-link to a different chat is left untouched. Idempotent.
+func (s *TelegramStore) RevokeLinkForChat(ctx context.Context, userID string, chatID int64) error {
+	return s.q.RevokeTelegramLinkForChat(ctx, dbgen.RevokeTelegramLinkForChatParams{
+		ClerkUserID: userID,
+		ChatID:      &chatID,
+	})
+}
+
 // ListOptOut returns the symbols the user has muted for GENERAL_CROSSOVER.
 func (s *TelegramStore) ListOptOut(ctx context.Context, userID string) ([]string, error) {
 	rows, err := s.q.ListOptOut(ctx, userID)

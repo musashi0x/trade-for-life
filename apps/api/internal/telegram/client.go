@@ -40,6 +40,12 @@ func (e *ErrRateLimited) Error() string {
 	return fmt.Sprintf("telegram rate limited, retry after %s", e.RetryAfter)
 }
 
+// ErrChatUnreachable is wrapped into the error returned when Telegram
+// answers 403: the user blocked the bot, deleted their account, or never
+// opened a chat with it. Retrying cannot succeed until the user acts, so
+// the dispatcher revokes the link when it sees this error.
+var ErrChatUnreachable = errors.New("telegram chat unreachable")
+
 // IsRateLimited reports whether err is or wraps an ErrRateLimited.
 func IsRateLimited(err error) bool {
 	var rl *ErrRateLimited
@@ -194,6 +200,9 @@ func (c *Client) call(ctx context.Context, method string, query url.Values, form
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var ae apiError
 		_ = json.Unmarshal(raw, &ae)
+		if resp.StatusCode == http.StatusForbidden {
+			return fmt.Errorf("telegram %s: %d %s: %w", method, resp.StatusCode, ae.Description, ErrChatUnreachable)
+		}
 		return fmt.Errorf("telegram %s: %d %s", method, resp.StatusCode, ae.Description)
 	}
 

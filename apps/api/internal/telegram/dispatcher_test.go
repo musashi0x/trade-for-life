@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,12 +23,24 @@ import (
 // pre-loaded by the test setup.
 type fakeStore struct {
 	targets []DeliveryTargetRow
+
+	// mu guards revoked; the dispatcher calls RevokeLinkForChat from its
+	// own goroutine in the Run-based tests.
+	mu      sync.Mutex
+	revoked []DeliveryTargetRow
 }
 
 func (f *fakeStore) ListDeliveryTargets(_ context.Context, _, _ string) ([]DeliveryTargetRow, error) {
 	out := make([]DeliveryTargetRow, len(f.targets))
 	copy(out, f.targets)
 	return out, nil
+}
+
+func (f *fakeStore) RevokeLinkForChat(_ context.Context, userID string, chatID int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.revoked = append(f.revoked, DeliveryTargetRow{UserID: userID, ChatID: chatID})
+	return nil
 }
 
 // fakePrices is the PriceSource the test injects. It returns a fixed
@@ -221,6 +236,69 @@ func TestDispatcher_NoTargets(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 }
 
+func TestDispatcher_RevokesUnreachableChat(t *testing.T) {
+	tests := []struct {
+		name        string
+		status      int
+		body        string
+		wantRevoked bool
+	}{
+		{
+			name:        "403 bot blocked revokes the link",
+			status:      http.StatusForbidden,
+			body:        `{"ok":false,"error_code":403,"description":"Forbidden: bot was blocked by the user"}`,
+			wantRevoked: true,
+		},
+		{
+			name:        "403 user deactivated revokes the link",
+			status:      http.StatusForbidden,
+			body:        `{"ok":false,"error_code":403,"description":"Forbidden: user is deactivated"}`,
+			wantRevoked: true,
+		},
+		{
+			name:   "500 keeps the link",
+			status: http.StatusInternalServerError,
+			body:   `{"ok":false,"error_code":500,"description":"Internal Server Error"}`,
+		},
+		{
+			name:   "429 keeps the link",
+			status: http.StatusTooManyRequests,
+			body:   `{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":1}}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			target := DeliveryTargetRow{UserID: "u1", ChatID: 111, Kind: "GENERAL"}
+			store := &fakeStore{targets: []DeliveryTargetRow{target}}
+			d, _, cleanup := newTestDispatcher(t, store, &fakePrices{}, nil, 1000)
+			defer cleanup()
+			d.client = &Client{token: "fake", api: "http://telegram.test", http: &http.Client{
+				Transport: statusTransport{status: tt.status, body: tt.body},
+			}}
+
+			out := d.handleEvent(t.Context(), makeEvent("BTCUSDT", "UP", "1h"))
+
+			if out.Failed != 1 || out.Sent != 0 {
+				t.Errorf("outcome: got sent=%d failed=%d, want sent=0 failed=1", out.Sent, out.Failed)
+			}
+			wantCount := 0
+			if tt.wantRevoked {
+				wantCount = 1
+			}
+			if out.Revoked != wantCount {
+				t.Errorf("outcome.Revoked: got %d, want %d", out.Revoked, wantCount)
+			}
+			if len(store.revoked) != wantCount {
+				t.Fatalf("store revokes: got %d, want %d", len(store.revoked), wantCount)
+			}
+			if tt.wantRevoked && store.revoked[0] != (DeliveryTargetRow{UserID: target.UserID, ChatID: target.ChatID}) {
+				t.Errorf("revoked: got %+v, want user %q chat %d", store.revoked[0], target.UserID, target.ChatID)
+			}
+		})
+	}
+}
+
 func TestRateLimiter_WaitsBetweenSends(t *testing.T) {
 	d := &Dispatcher{
 		now:            time.Now,
@@ -311,4 +389,19 @@ type errTransport struct{}
 
 func (errTransport) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, errors.New("test: no network")
+}
+
+// statusTransport answers every request with a fixed status and JSON
+// body, standing in for a Bot API error response.
+type statusTransport struct {
+	status int
+	body   string
+}
+
+func (s statusTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: s.status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(s.body)),
+	}, nil
 }

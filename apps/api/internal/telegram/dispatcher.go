@@ -32,6 +32,9 @@ import (
 // needs. The interface exists so the test can swap a fake.
 type DispatcherStore interface {
 	ListDeliveryTargets(ctx context.Context, symbol, direction string) ([]DeliveryTargetRow, error)
+	// RevokeLinkForChat revokes the user's link only while it still
+	// points at chatID, so a re-link to another chat is left alone.
+	RevokeLinkForChat(ctx context.Context, userID string, chatID int64) error
 }
 
 // DeliveryTargetRow is one row the dispatcher turns into a Telegram send.
@@ -121,6 +124,9 @@ type DispatchOutcome struct {
 	SkippedDedup     int
 	SkippedRevoked   int
 	Failed           int
+	// Revoked counts links the dispatcher revoked because Telegram
+	// reported the chat unreachable. Each one is also counted in Failed.
+	Revoked int
 }
 
 // Run subscribes to the CROSSOVER_CONFIRMED channel and blocks until
@@ -158,6 +164,7 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 				"skipped_dedup", outcome.SkippedDedup,
 				"skipped_revoked", outcome.SkippedRevoked,
 				"failed", outcome.Failed,
+				"revoked", outcome.Revoked,
 			)
 		}
 	}
@@ -231,19 +238,21 @@ func (d *Dispatcher) handleEvent(ctx context.Context, ev *crossover.Event) Dispa
 		err = d.client.SendMessage(ctx, target.ChatID, text)
 		latencyMs := time.Since(latencyStart).Milliseconds()
 		if err != nil {
+			out.Failed++
 			if IsRateLimited(err) {
 				d.logger.Warn("telegram.dispatch.retry_after",
 					"chat_id_masked", maskChat(target.ChatID),
 					"event_id", ev.EventID,
 				)
-				out.Failed++
-			} else {
-				d.logger.Warn("telegram.dispatch.failed",
-					"chat_id_masked", maskChat(target.ChatID),
-					"event_id", ev.EventID,
-					"error", err.Error(),
-				)
-				out.Failed++
+				continue
+			}
+			d.logger.Warn("telegram.dispatch.failed",
+				"chat_id_masked", maskChat(target.ChatID),
+				"event_id", ev.EventID,
+				"error", err.Error(),
+			)
+			if errors.Is(err, ErrChatUnreachable) && d.revokeUnreachable(ctx, target, ev.EventID) {
+				out.Revoked++
 			}
 			continue
 		}
@@ -255,6 +264,29 @@ func (d *Dispatcher) handleEvent(ctx context.Context, ev *crossover.Event) Dispa
 		out.Sent++
 	}
 	return out
+}
+
+// revokeUnreachable revokes a link whose chat Telegram refused with 403.
+// Without it the dispatcher would retry a blocked chat on every event,
+// and the settings page would keep showing the account as linked.
+// Re-linking from the settings page clears revoked_at and resumes
+// delivery. Reports whether the revoke was written.
+func (d *Dispatcher) revokeUnreachable(ctx context.Context, target DeliveryTargetRow, eventID string) bool {
+	if err := d.store.RevokeLinkForChat(ctx, target.UserID, target.ChatID); err != nil {
+		d.logger.Warn("telegram.dispatch.revoke_failed",
+			"user_id", target.UserID,
+			"chat_id_masked", maskChat(target.ChatID),
+			"event_id", eventID,
+			"error", err.Error(),
+		)
+		return false
+	}
+	d.logger.Warn("telegram.dispatch.link_revoked",
+		"user_id", target.UserID,
+		"chat_id_masked", maskChat(target.ChatID),
+		"event_id", eventID,
+	)
+	return true
 }
 
 // waitForToken blocks until the global and per-chat buckets each have
