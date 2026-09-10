@@ -11,16 +11,15 @@
 // advisory by silencing it locally.
 /* eslint-disable react-hooks/set-state-in-effect */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useAuth } from '@clerk/nextjs';
 import type {
-  SymbolInfo,
   WatchlistDirection,
   WatchlistResponse,
 } from '@trade-for-life/contracts';
 import { useTelegramClient } from '@/hooks/useTelegramClient';
 import { useAccountClient } from '@/hooks/useAccountClient';
-import { ApiError, MarketDataClient } from '@/lib/api/marketData';
+import { ApiError } from '@/lib/api/marketData';
 import type { WatchlistRow } from '@trade-for-life/contracts';
 import { Select, type SelectOption } from '@/components/ui/Select';
 
@@ -31,40 +30,20 @@ const DIRECTION_OPTIONS: readonly SelectOption<WatchlistDirection>[] = [
 ];
 
 /**
- * The Telegram settings page is three sections:
+ * The Telegram settings page is two sections:
  *   1. Link status — connect/revoke the Telegram account.
- *   2. Opt-out list — symbols the user wants to silence for general crossovers.
- *   3. Watchlist direction — per-symbol UP_ONLY / DOWN_ONLY / BOTH switch.
+ *   2. Watchlist direction — per-symbol UP_ONLY / DOWN_ONLY / BOTH switch.
  *
- * Each section talks to its own API surface; the page is a thin layout
- * shell that hosts the three. The Vietnamese strings live inline so the
+ * Telegram alerts are watchlist-only, so the old opt-out list for general
+ * crossovers is gone from the page. Each section talks to its own API
+ * surface; the page is a thin layout shell. The Vietnamese strings live inline so the
  * page renders without an i18n catalogue while we figure out whether the
  * rest of the app needs i18n at all.
  */
 export default function TelegramSettingsPage() {
-  const { isLoaded, isSignedIn, getToken } = useAuth();
+  const { isLoaded, isSignedIn } = useAuth();
   const telegram = useTelegramClient();
   const account = useAccountClient();
-
-  // Clerk's getToken is a fresh function on every render, so it can't
-  // be a useMemo dep. Mirror the same effect+ref dance as the client
-  // hooks above: keep the latest token in a ref, build the client once
-  // when sign-in flips, store in state.
-  const getTokenRef = useRef(getToken);
-  const [market, setMarket] = useState<MarketDataClient | null>(null);
-  const lastMarketSignedIn = useRef<boolean | undefined>(undefined);
-  useEffect(() => {
-    getTokenRef.current = getToken;
-  });
-  useEffect(() => {
-    if (lastMarketSignedIn.current === isSignedIn) return;
-    lastMarketSignedIn.current = isSignedIn;
-    if (!isSignedIn) {
-      setMarket(null);
-      return;
-    }
-    setMarket(new MarketDataClient({ getToken: () => getTokenRef.current() }));
-  }, [isSignedIn]);
 
   // Link status. undefined = not yet loaded; otherwise the API response.
   const [status, setStatus] = useState<{
@@ -77,12 +56,6 @@ export default function TelegramSettingsPage() {
   } | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [linking, setLinking] = useState(false);
-
-  // Opt-out list editor.
-  const [optOut, setOptOut] = useState<string[]>([]);
-  const [universe, setUniverse] = useState<SymbolInfo[]>([]);
-  const [optOutSaving, setOptOutSaving] = useState(false);
-  const [optOutError, setOptOutError] = useState<string | null>(null);
 
   // Watchlist direction table.
   const [watchlist, setWatchlist] = useState<WatchlistResponse | null>(null);
@@ -101,7 +74,6 @@ export default function TelegramSettingsPage() {
         optOutCount: s.optOutCount,
         optOut: (s as { optOut?: string[] }).optOut ?? [],
       });
-      setOptOut((s as { optOut?: string[] }).optOut ?? []);
     } catch (err) {
       setStatusError(toMessage(err));
     }
@@ -142,10 +114,7 @@ export default function TelegramSettingsPage() {
     }
     void loadStatus();
     void loadWatchlist();
-    if (market) {
-      void market.fetchUniverse({ minQuoteVolume24h: 100_000 }).then(setUniverse).catch(() => {});
-    }
-  }, [isLoaded, isSignedIn, market, loadStatus, loadWatchlist]);
+  }, [isLoaded, isSignedIn, loadStatus, loadWatchlist]);
 
   // Poll the status endpoint while a link is in flight, so the page flips
   // to "linked" without requiring a manual refresh.
@@ -165,7 +134,6 @@ export default function TelegramSettingsPage() {
             optOutCount: s.optOutCount,
             optOut: (s as { optOut?: string[] }).optOut ?? [],
           });
-          setOptOut((s as { optOut?: string[] }).optOut ?? []);
           setLinking(false);
         }
       } catch {
@@ -204,31 +172,6 @@ export default function TelegramSettingsPage() {
     }
   }, [telegram, loadStatus]);
 
-  const handleSaveOptOut = useCallback(async () => {
-    if (!telegram) return;
-    setOptOutSaving(true);
-    setOptOutError(null);
-    try {
-      const s = await telegram.setOptOut(optOut);
-      setStatus({
-        linked: s.linked,
-        chatIdMasked: s.chatIdMasked,
-        linkedAt: s.linkedAt,
-        revokedAt: s.revokedAt,
-        optOutCount: s.optOutCount,
-        optOut: (s as { optOut?: string[] }).optOut ?? optOut,
-      });
-    } catch (err) {
-      if (err instanceof ApiError && err.code === 'opt_out_limit_exceeded') {
-        setOptOutError('Danh sách tắt thông báo đã vượt quá 500 cặp. Vui lòng bỏ bớt.');
-      } else {
-        setOptOutError(toMessage(err));
-      }
-    } finally {
-      setOptOutSaving(false);
-    }
-  }, [telegram, optOut]);
-
   const handleSetDirection = useCallback(
     async (symbol: string, direction: WatchlistDirection) => {
       if (!telegram) return;
@@ -261,24 +204,10 @@ export default function TelegramSettingsPage() {
         />
       </Section>
 
-      <Section title="2. Cặp tắt thông báo chung">
+      <Section title="2. Hướng cho watchlist">
         <p className="text-sm text-[var(--color-text-muted)] mb-2">
-          Bạn sẽ không nhận cảnh báo cho các cặp này trên khung 1H, 4H, 1D. Watchlist vẫn
-          nhận bình thường nếu bạn đã đánh dấu cặp đó.
-        </p>
-        <OptOutEditor
-          universe={universe}
-          value={optOut}
-          onChange={setOptOut}
-          onSave={handleSaveOptOut}
-          saving={optOutSaving}
-          error={optOutError}
-        />
-      </Section>
-
-      <Section title="3. Hướng cho watchlist">
-        <p className="text-sm text-[var(--color-text-muted)] mb-2">
-          Mỗi cặp trong watchlist có thể chỉ nhận cảnh báo TĂNG, GIẢM, hoặc CẢ HAI.
+          Chỉ các cặp trong watchlist mới gửi cảnh báo Telegram (khung 1H, 4H, 1D). Mỗi cặp có
+          thể chỉ nhận cảnh báo TĂNG, GIẢM, hoặc CẢ HAI.
         </p>
         <WatchlistDirections
           watchlist={watchlist}
@@ -369,89 +298,6 @@ function LinkStatus({
   );
 }
 
-function OptOutEditor({
-  universe,
-  value,
-  onChange,
-  onSave,
-  saving,
-  error,
-}: {
-  universe: SymbolInfo[];
-  value: string[];
-  onChange: (next: string[]) => void;
-  onSave: () => void;
-  saving: boolean;
-  error: string | null;
-}) {
-  const [query, setQuery] = useState('');
-  const sortedUniverse = useMemo(
-    () => [...universe].sort((a, b) => a.symbol.localeCompare(b.symbol)),
-    [universe],
-  );
-  const filteredUniverse = useMemo(() => {
-    const q = query.trim().toUpperCase();
-    if (!q) return sortedUniverse;
-    return sortedUniverse.filter((s) => s.symbol.includes(q));
-  }, [sortedUniverse, query]);
-  const valueSet = useMemo(() => new Set(value), [value]);
-
-  const toggle = (symbol: string) => {
-    if (valueSet.has(symbol)) {
-      onChange(value.filter((s) => s !== symbol));
-    } else {
-      onChange([...value, symbol]);
-    }
-  };
-
-  return (
-    <div>
-      <input
-        type="text"
-        value={query}
-        onChange={(e) => setQuery(e.target.value)}
-        placeholder="Tìm cặp…"
-        className="mb-2 w-full rounded border border-[var(--color-border-subtle)] bg-transparent px-3 py-1.5 text-sm text-[var(--color-text-primary)] placeholder:text-[var(--color-text-dim)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)]"
-      />
-      <div className="max-h-64 overflow-y-auto rounded border border-[var(--color-border-subtle)] divide-y divide-[var(--color-hairline)]">
-        {sortedUniverse.length === 0 ? (
-          <p className="p-3 text-sm text-[var(--color-text-dim)]">Đang tải danh sách cặp…</p>
-        ) : filteredUniverse.length === 0 ? (
-          <p className="p-3 text-sm text-[var(--color-text-dim)]">Không tìm thấy cặp nào.</p>
-        ) : (
-          filteredUniverse.map((s) => (
-            <label
-              key={s.symbol}
-              className="flex items-center gap-2 px-3 py-1.5 text-sm hover:bg-[var(--color-row-hover)]"
-            >
-              <input
-                type="checkbox"
-                checked={valueSet.has(s.symbol)}
-                onChange={() => toggle(s.symbol)}
-              />
-              <span className="font-mono text-[var(--color-text-primary)]">{s.symbol}</span>
-              <span className="text-[var(--color-text-dim)] text-xs">
-                vol {formatVolume(s.quoteVolume24h)}
-              </span>
-            </label>
-          ))
-        )}
-      </div>
-      <p className="text-xs text-[var(--color-text-dim)] mt-1">
-        Đã chọn: {value.length} / 500
-      </p>
-      <button
-        onClick={onSave}
-        disabled={saving}
-        className="mt-2 rounded-md bg-[var(--color-accent)] px-3 py-1.5 text-white text-sm font-medium hover:bg-[var(--color-accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
-      >
-        {saving ? 'Đang lưu…' : 'Lưu'}
-      </button>
-      {error && <p className="text-sm text-[var(--color-down)] mt-2">{error}</p>}
-    </div>
-  );
-}
-
 function WatchlistDirections({
   watchlist,
   onChange,
@@ -508,10 +354,4 @@ function toMessage(err: unknown): string {
     return err.message;
   }
   return 'Đã xảy ra lỗi';
-}
-
-function formatVolume(v: number): string {
-  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
-  if (v >= 1_000) return `${(v / 1_000).toFixed(0)}K`;
-  return v.toFixed(0);
 }

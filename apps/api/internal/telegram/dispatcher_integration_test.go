@@ -103,6 +103,21 @@ func seedUser(t *testing.T, pool *pgxpool.Pool) string {
 	return userID
 }
 
+// seedWatchlist puts symbol on the user's watchlist. watchlists has no FK
+// to user_settings, so the row gets its own cleanup.
+func seedWatchlist(t *testing.T, pool *pgxpool.Pool, userID, symbol string) {
+	t.Helper()
+	if _, err := pool.Exec(context.Background(),
+		`INSERT INTO watchlists (clerk_user_id, symbol) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+		userID, symbol); err != nil {
+		t.Fatalf("seed watchlist: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(),
+			`DELETE FROM watchlists WHERE clerk_user_id = $1 AND symbol = $2`, userID, symbol)
+	})
+}
+
 func TestDispatcher_DeliversToLinkedUser_Integration(t *testing.T) {
 	pool, rdb, cleanup := openTestStack(t)
 	defer cleanup()
@@ -133,8 +148,22 @@ func TestDispatcher_DeliversToLinkedUser_Integration(t *testing.T) {
 		t.Fatalf("consume: ok=%v err=%v", ok, err)
 	}
 
-	// Verify the delivery-targets join returns this user.
+	// Alerts are watchlist-only: a linked user without BTCUSDT on the
+	// watchlist must not be a target.
 	targets, err := tgStore.ListDeliveryTargets(context.Background(), "BTCUSDT", "UP")
+	if err != nil {
+		t.Fatalf("list targets before watchlist: %v", err)
+	}
+	for _, tg := range targets {
+		if tg.UserID == userID {
+			t.Fatal("a user without the symbol on the watchlist must not be a delivery target")
+		}
+	}
+
+	seedWatchlist(t, pool, userID, "BTCUSDT")
+
+	// Verify the delivery-targets join returns this user.
+	targets, err = tgStore.ListDeliveryTargets(context.Background(), "BTCUSDT", "UP")
 	if err != nil {
 		t.Fatalf("list targets: %v", err)
 	}
@@ -152,8 +181,8 @@ func TestDispatcher_DeliversToLinkedUser_Integration(t *testing.T) {
 	if mine.ChatID != chatID {
 		t.Errorf("chat id: got %d want %d", mine.ChatID, chatID)
 	}
-	if mine.Kind != "GENERAL" {
-		t.Errorf("kind: got %q want GENERAL", mine.Kind)
+	if mine.Kind != "WATCHLIST" {
+		t.Errorf("kind: got %q want WATCHLIST", mine.Kind)
 	}
 
 	// Now run a real Dispatcher with a fake Client and a fake Prices
@@ -333,6 +362,7 @@ func TestDispatcher_DeliversAfterRelink_Integration(t *testing.T) {
 	`); err != nil {
 		t.Fatalf("seed symbol: %v", err)
 	}
+	seedWatchlist(t, pool, userID, "BTCUSDT")
 
 	// 1. First link.
 	firstChat := int64(111222333)
