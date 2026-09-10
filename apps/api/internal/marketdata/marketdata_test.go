@@ -131,7 +131,9 @@ type harness struct {
 	store *fakeStore
 }
 
-func newHarness(t *testing.T, store *fakeStore) *harness {
+// newHarness builds the handlers over a stub Binance and the test Redis. configure, when
+// given, adjusts the handler options before they are built.
+func newHarness(t *testing.T, store *fakeStore, configure ...func(*marketdata.Options)) *harness {
 	t.Helper()
 
 	redisClient := testRedis(t)
@@ -155,10 +157,15 @@ func newHarness(t *testing.T, store *fakeStore) *harness {
 		Sleep:   func(context.Context, time.Duration) error { return nil },
 	})
 
-	e := httpx.NewEcho(logger)
-	marketdata.New(marketdata.Options{
+	opts := marketdata.Options{
 		Store: store, Cache: cache, Client: client, Budget: budget, Logger: logger,
-	}).Register(httpx.V1(e))
+	}
+	for _, apply := range configure {
+		apply(&opts)
+	}
+
+	e := httpx.NewEcho(logger)
+	marketdata.New(opts).Register(httpx.V1(e))
 
 	return &harness{echo: e, cache: cache, stub: stub, store: store}
 }

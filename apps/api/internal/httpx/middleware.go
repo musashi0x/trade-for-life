@@ -2,6 +2,7 @@ package httpx
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"runtime/debug"
@@ -125,6 +126,18 @@ func (p panicValue) Error() string { return "panic" }
 
 func errFromPanic(r any) error { return panicValue{value: r} }
 
+// StatusClientClosedRequest is nginx's non-standard 499: the client disconnected before the
+// response was ready. Nothing is written back, so the code only ever reaches the logs.
+const StatusClientClosedRequest = 499
+
+// ClientGone reports whether err is the request's own cancellation, meaning the client
+// disconnected. Such a request is not a server failure: there is nobody to answer and
+// nothing for a human to investigate.
+func ClientGone(c echo.Context, err error) bool {
+	return errors.Is(err, context.Canceled) &&
+		errors.Is(c.Request().Context().Err(), context.Canceled)
+}
+
 // AccessLog emits one line per completed request.
 //
 // Duration is an integer millisecond attribute rather than a formatted string so the
@@ -138,9 +151,12 @@ func AccessLog() echo.MiddlewareFunc {
 			if err != nil {
 				// The error handler has not run yet, so the response status is not final.
 				var apiErr *APIError
-				if ok := asAPIError(err, &apiErr); ok {
+				switch {
+				case ClientGone(c, err):
+					status = StatusClientClosedRequest
+				case asAPIError(err, &apiErr):
 					status = apiErr.Status
-				} else {
+				default:
 					status = http.StatusInternalServerError
 				}
 			}

@@ -125,6 +125,12 @@ func ErrorHandler(err error, c echo.Context) {
 	requestID := RequestIDFromContext(c.Request().Context())
 	logger := LoggerFrom(c)
 
+	if ClientGone(c, err) {
+		logger.Debug("request abandoned by the client", "error", err.Error())
+		c.Response().WriteHeader(StatusClientClosedRequest)
+		return
+	}
+
 	var apiErr *APIError
 	var echoErr *echo.HTTPError
 
