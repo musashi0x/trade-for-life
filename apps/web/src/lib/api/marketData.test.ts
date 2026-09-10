@@ -236,6 +236,28 @@ describe('RequestGate', () => {
     expect(ran).toBe(15);
   });
 
+  // A batch read costs the API one unit per ten symbols. Pacing by request count alone would
+  // let a warm-cache sweep spend five units per request and trip the limit again.
+  it('charges a request its cost against the bucket', async () => {
+    const gate = new RequestGate(100, undefined, 10, 10);
+    let ran = 0;
+
+    for (let i = 0; i < 3; i++) {
+      void gate.schedule(async () => {
+        ran += 1;
+      }, 5);
+    }
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ran).toBe(2);
+
+    await vi.advanceTimersByTimeAsync(499);
+    expect(ran).toBe(2);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ran).toBe(3);
+  });
+
   it('reports pause state so the scan engine can stop outbound work', () => {
     const gate = new RequestGate();
     expect(gate.isPaused()).toBe(false);
@@ -263,6 +285,109 @@ describe('RequestGate', () => {
     gate.resume();
     await vi.advanceTimersByTimeAsync(0);
     expect(ran).toBe(true);
+  });
+});
+
+describe('MarketDataClient batch klines', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  function batchBody(symbols: string[], errors: string[] = []) {
+    return {
+      timeframe: '1h',
+      series: symbols.map((symbol) => ({ symbol, candles: [candle(0)], cached: true })),
+      errors: errors.map((symbol) => ({
+        symbol,
+        code: 'not_found',
+        message: 'unknown or ineligible symbol',
+      })),
+    };
+  }
+
+  // A comma is a legal symbol character to the API, so the list must be repeated params,
+  // and a listed non-ASCII pair has to survive the trip percent-encoded.
+  it('sends one repeated symbol param per symbol, percent-encoding non-ASCII pairs', async () => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      expect(String(input)).toBe(
+        `${BASE}/v1/klines/batch?timeframe=1h&symbol=BTCUSDT` +
+          `&symbol=${encodeURIComponent('币安人生USDT')}`,
+      );
+      return jsonResponse(batchBody(['BTCUSDT', '币安人生USDT']));
+    }) as unknown as typeof fetch;
+
+    const response = await newClient(fetchImpl).fetchKlinesBatch('1h', [
+      'BTCUSDT',
+      '币安人生USDT',
+    ]);
+
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(response!.series.map((s) => s.symbol)).toEqual(['BTCUSDT', '币安人生USDT']);
+  });
+
+  it('surfaces per-item errors alongside the series that were served', async () => {
+    const fetchImpl = vi.fn(async () =>
+      jsonResponse(batchBody(['BTCUSDT'], ['ZZZUSDT'])),
+    ) as unknown as typeof fetch;
+
+    const response = await newClient(fetchImpl).fetchKlinesBatch('1h', ['BTCUSDT', 'ZZZUSDT']);
+
+    expect(response!.series).toHaveLength(1);
+    expect(response!.errors).toEqual([
+      { symbol: 'ZZZUSDT', code: 'not_found', message: 'unknown or ineligible symbol' },
+    ]);
+  });
+
+  it('issues no request for an empty batch', async () => {
+    const fetchImpl = vi.fn() as unknown as typeof fetch;
+
+    const response = await newClient(fetchImpl).fetchKlinesBatch('1h', []);
+
+    expect(response).toEqual({ timeframe: '1h', series: [], errors: [] });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  // An API deployed before this web build has no batch route. Paying a 404 on every sweep
+  // would be a request per sweep for nothing.
+  it('stops asking for batches for the session after a 404', async () => {
+    const fetchImpl = vi.fn(async () =>
+      errorResponse(404, 'not_found', 'route not found'),
+    ) as unknown as typeof fetch;
+    const client = newClient(fetchImpl);
+
+    expect(await client.fetchKlinesBatch('1h', ['BTCUSDT'])).toBeNull();
+    expect(await client.fetchKlinesBatch('1h', ['ETHUSDT'])).toBeNull();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('honours Retry-After on a 429 before retrying the batch', async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    const fetchImpl = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return errorResponse(
+          429,
+          'rate_limited',
+          'too many requests from this address',
+          { retry_after_seconds: 2 },
+          { 'retry-after': '2' },
+        );
+      }
+      return jsonResponse(batchBody(['BTCUSDT']));
+    }) as unknown as typeof fetch;
+    const client = newClient(fetchImpl);
+
+    const pending = client.fetchKlinesBatch('1h', ['BTCUSDT']);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(calls).toBe(1);
+    expect(client.queue.state().backoffUntil).not.toBeNull();
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    const response = await pending;
+    expect(calls).toBe(2);
+    expect(response!.series).toHaveLength(1);
   });
 });
 

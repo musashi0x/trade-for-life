@@ -78,6 +78,16 @@ func newRateLimiter(ratePerMinute, burst int, now func() time.Time) *RateLimiter
 // Allow consumes one token for key, reporting how long the caller must wait when there is
 // none to consume.
 func (l *RateLimiter) Allow(key string) (allowed bool, retryAfter time.Duration) {
+	return l.AllowN(key, 1)
+}
+
+// AllowN consumes n tokens for key, or none at all.
+//
+// A request the caller cannot afford is rejected whole rather than partly paid for, so a
+// rejection never costs allowance. n is clamped to the burst: a cost larger than the bucket
+// could never be paid and would lock the caller out for good. Non-positive n counts as one.
+func (l *RateLimiter) AllowN(key string, n int) (allowed bool, retryAfter time.Duration) {
+	cost := math.Min(float64(max(n, 1)), l.burst)
 	now := l.now()
 
 	l.mu.Lock()
@@ -94,12 +104,12 @@ func (l *RateLimiter) Allow(key string) (allowed bool, retryAfter time.Duration)
 	}
 	entry.lastSeen = now
 
-	if entry.tokens < 1 {
-		wait := time.Duration((1-entry.tokens)/l.refillPerSecond*float64(time.Second)) + time.Second
+	if entry.tokens < cost {
+		wait := time.Duration((cost-entry.tokens)/l.refillPerSecond*float64(time.Second)) + time.Second
 		return false, wait
 	}
 
-	entry.tokens--
+	entry.tokens -= cost
 	return true, 0
 }
 
@@ -130,8 +140,19 @@ func (l *RateLimiter) pruneLocked(now time.Time) {
 // is spoofable by a caller that can forge those headers, which is why this is a containment
 // measure and not an authorization one.
 func RateLimitByAddress(limiter *RateLimiter) echo.MiddlewareFunc {
+	return RateLimitByAddressCost(limiter, nil)
+}
+
+// RateLimitByAddressCost is RateLimitByAddress with a per-request cost, for routes where one
+// request stands in for many: a batch read is charged for the series it asks for, so
+// batching cuts request count without widening what one address may read. A nil cost
+// charges one token per request.
+func RateLimitByAddressCost(
+	limiter *RateLimiter, cost func(echo.Context) int,
+) echo.MiddlewareFunc {
 	return rateLimit(limiter,
 		func(c echo.Context) string { return c.RealIP() },
+		cost,
 		"too many requests from this address")
 }
 
@@ -142,15 +163,20 @@ func RateLimitByAddress(limiter *RateLimiter) echo.MiddlewareFunc {
 // addresses is still limited, and so that many users behind one office NAT are not limited
 // as though they were one caller.
 func RateLimitByKey(limiter *RateLimiter, key func(echo.Context) string) echo.MiddlewareFunc {
-	return rateLimit(limiter, key, "too many requests for this account")
+	return rateLimit(limiter, key, nil, "too many requests for this account")
 }
 
 func rateLimit(
-	limiter *RateLimiter, key func(echo.Context) string, message string,
+	limiter *RateLimiter, key func(echo.Context) string, cost func(echo.Context) int,
+	message string,
 ) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
-			allowed, retryAfter := limiter.Allow(key(c))
+			n := 1
+			if cost != nil {
+				n = cost(c)
+			}
+			allowed, retryAfter := limiter.AllowN(key(c), n)
 			if allowed {
 				return next(c)
 			}

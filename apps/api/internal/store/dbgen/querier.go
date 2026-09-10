@@ -105,6 +105,9 @@ type Querier interface {
 	// borrow the same guarantee and does not add a second thing to fix if alert writing is ever
 	// sharded.
 	ListAlerts(ctx context.Context, arg ListAlertsParams) ([]Alert, error)
+	// The batch kline endpoint checks every missed symbol in one round trip rather than one
+	// GetSymbol per symbol, so a batch of misses costs one query however large it is.
+	ListEligibleAmong(ctx context.Context, symbols []string) ([]string, error)
 	ListEligibleSymbols(ctx context.Context, arg ListEligibleSymbolsParams) ([]Symbol, error)
 	// Returns every symbol the user has muted for GENERAL_CROSSOVER, sorted for stable
 	// UI rendering.

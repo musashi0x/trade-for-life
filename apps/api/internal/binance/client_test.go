@@ -453,6 +453,19 @@ func TestKlineLimitForAppliesTheTwoPointFiveTimesLongestEMARule(t *testing.T) {
 	}
 }
 
+// The default fetch must leave the web enough closed candles to classify its default
+// ribbon: MIN_CANDLES_FOR_ANALYSIS (250) after the still-open final candle is dropped.
+// Sizing for a 50-period default returned 124, and the scanner listed nothing.
+func TestDefaultLongestEMAFetchCoversTheWebAnalysisMinimum(t *testing.T) {
+	const webMinCandlesForAnalysis = 250
+	for _, tf := range []indicators.Timeframe{indicators.TF5m, indicators.TF1h, indicators.TF1d} {
+		if got := binance.KlineLimitFor(tf, binance.DefaultLongestEMA); got-1 < webMinCandlesForAnalysis {
+			t.Errorf("KlineLimitFor(%q, DefaultLongestEMA) = %d, want at least %d closed candles",
+				tf, got, webMinCandlesForAnalysis)
+		}
+	}
+}
+
 // The default KlineLimit constant is preserved as a documented alias for the default
 // longest-EMA setting, so callers that have not migrated still build.
 func TestDefaultKlineLimitMatchesTheTwoPointFiveTimesLongestEMARuleFor50(t *testing.T) {

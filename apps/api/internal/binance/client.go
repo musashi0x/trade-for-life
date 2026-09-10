@@ -42,7 +42,11 @@ const (
 
 	// DefaultLongestEMA is the system-default longest EMA period. Callers that do not
 	// have a per-user setting fall back to this.
-	DefaultLongestEMA = 50
+	//
+	// It must match the web's default ribbon (7·25·50·100·200): the web marks a series
+	// with fewer than MIN_CANDLES_FOR_ANALYSIS (250) closed candles as insufficient
+	// history, so sizing for 50 (125 candles) left every symbol unlisted.
+	DefaultLongestEMA = 200
 
 	// RequestMaxRetries bounds attempts per request.
 	RequestMaxRetries = 3

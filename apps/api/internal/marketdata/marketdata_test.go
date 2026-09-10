@@ -70,11 +70,28 @@ func (s *fakeStore) IsEligible(_ context.Context, symbol string) (bool, error) {
 	return s.eligible[symbol], nil
 }
 
+func (s *fakeStore) EligibleAmong(
+	_ context.Context, symbols []string,
+) (map[string]struct{}, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	eligible := map[string]struct{}{}
+	for _, symbol := range symbols {
+		if s.eligible[symbol] {
+			eligible[symbol] = struct{}{}
+		}
+	}
+	return eligible, nil
+}
+
 // binanceStub serves klines, counting calls so a test can assert on upstream cost.
 type binanceStub struct {
 	calls   atomic.Int64
 	nowMs   int64
 	release chan struct{}
+	// fail names symbols the stub answers with a server error, for per-item failure tests.
+	fail map[string]bool
 }
 
 func (b *binanceStub) server(t *testing.T) *httptest.Server {
@@ -85,6 +102,10 @@ func (b *binanceStub) server(t *testing.T) *httptest.Server {
 		if b.release != nil {
 			// Held open so a test can put several requests in flight at once.
 			<-b.release
+		}
+		if b.fail[r.URL.Query().Get("symbol")] {
+			http.Error(w, "upstream failure", http.StatusServiceUnavailable)
+			return
 		}
 		// The newest candle closes at nowMs-1, so the series is fresh for the rest of the
 		// current candle — which is what makes the cache-hit assertion meaningful.

@@ -15,6 +15,14 @@ WHERE eligible
 ORDER BY quote_volume_24h DESC
 LIMIT $2;
 
+-- name: ListEligibleAmong :many
+-- The batch kline endpoint checks every missed symbol in one round trip rather than one
+-- GetSymbol per symbol, so a batch of misses costs one query however large it is.
+SELECT symbol
+FROM symbols
+WHERE eligible
+  AND symbol = ANY(sqlc.arg(symbols)::TEXT[]);
+
 -- name: CountEligibleSymbols :one
 SELECT COUNT(*) FROM symbols WHERE eligible;
 

@@ -79,6 +79,28 @@ func (s *MarketStore) IsEligible(ctx context.Context, symbol string) (bool, erro
 	return row.Eligible, nil
 }
 
+// EligibleAmong returns which of the given symbols are currently in the tradable universe.
+//
+// It answers the same question as IsEligible for a whole batch in one query, so the batch
+// kline endpoint's miss path costs one round trip rather than one per symbol.
+func (s *MarketStore) EligibleAmong(
+	ctx context.Context, symbols []string,
+) (map[string]struct{}, error) {
+	eligible := make(map[string]struct{}, len(symbols))
+	if len(symbols) == 0 {
+		return eligible, nil
+	}
+
+	rows, err := s.queries.ListEligibleAmong(ctx, symbols)
+	if err != nil {
+		return nil, fmt.Errorf("list eligible among %d symbols: %w", len(symbols), err)
+	}
+	for _, symbol := range rows {
+		eligible[symbol] = struct{}{}
+	}
+	return eligible, nil
+}
+
 // PriceChangePercent24h returns the symbol's 24h change from the universe
 // snapshot. Used by the Telegram dispatcher to populate the "%" line of
 // the alert message; reading from the snapshot avoids an extra Binance

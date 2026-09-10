@@ -68,6 +68,7 @@ not client ones, and must not move when the API version does.
 | `GET /readyz`                           | none   | `503` naming the dependency when Postgres or Redis is down.   |
 | `GET /v1/universe`                      | public | Stored universe snapshot. `minQuoteVolume`, `limit`.          |
 | `GET /v1/klines?symbol=&timeframe=`     | public | Closed candles, cache-first. Ineligible symbol is `404`.      |
+| `GET /v1/klines/batch?timeframe=&symbol=…` | public | Up to 50 series of one timeframe. Per-symbol failures are items in a `200`. |
 | `GET /v1/status`                        | public | Weight budget, backoff state, degraded subsystems.            |
 | `GET /v1/scan?timeframes=`              | public | The shared screener. `timeframes` filters the stored rows and never triggers a rescan. |
 | `GET/PUT /v1/watchlist`                 | Clerk  | The caller's own watchlist. `PUT` replaces the whole list.    |
@@ -97,6 +98,29 @@ the moment a session token is attached.
 `/v1/klines` will only spend upstream weight on a symbol that is in the stored universe, so
 an arbitrary request parameter cannot be turned into a Binance request. Concurrent misses
 for the same series collapse into one upstream call.
+
+`/v1/klines/batch` answers the same question for many symbols at once, which is how a scan
+sweep reads the universe in a few dozen requests rather than one per series. Symbols are
+repeated `symbol` parameters — not a comma-separated list, since a comma is a legal symbol
+character — de-duplicated, at most 50 per request, all for one `timeframe`. Hits come from
+one Redis `MGET`; misses are checked against the universe in one query and fetched through
+the same collapsed path as `/v1/klines`, at most four at a time. The response lists every
+requested symbol exactly once, in `series` or in `errors`:
+
+```json
+{
+  "timeframe": "1h",
+  "series": [{ "symbol": "BTCUSDT", "candles": [], "cached": true }],
+  "errors": [{ "symbol": "ZZZUSDT", "code": "not_found", "message": "unknown or ineligible symbol" }]
+}
+```
+
+An ineligible symbol is a `not_found` item and an upstream failure a `service_unavailable`
+item (with `details.retry_after_seconds` when upstream named one); neither fails the other
+series. A malformed request — no symbols, more than 50, a bad timeframe or symbol — is
+still a `400`. The per-address limit charges a batch one token per ten distinct symbols,
+so batching cuts request count without widening what one address may read. The response
+is gzipped when the client accepts it.
 
 ### Authentication
 

@@ -1,6 +1,7 @@
 import type {
   ApiErrorResponse,
   Candle,
+  KlinesBatchResponse,
   KlinesResponse,
   SymbolInfo,
   Timeframe,
@@ -88,7 +89,7 @@ export type ApiClientListener = (state: ApiClientState) => void;
  */
 export class RequestGate {
   private inFlight = 0;
-  private waiters: Array<() => void> = [];
+  private waiters: Array<{ release: () => void; cost: number }> = [];
   private backoffUntil: number | null = null;
   private paused = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -162,25 +163,30 @@ export class RequestGate {
     this.lastRefill = now;
   }
 
-  private canStart(): boolean {
+  /** A request costing more than the burst could never start, so it is charged the burst. */
+  private clampCost(cost: number): number {
+    return Math.min(Math.max(1, cost), this.burst);
+  }
+
+  private canStart(cost: number): boolean {
     if (this.paused) return false;
     if (this.inFlight >= this.maxConcurrent) return false;
     if (this.backoffUntil !== null && this.now() < this.backoffUntil) return false;
     this.refill();
-    return this.tokens >= 1;
+    return this.tokens >= cost;
   }
 
-  private start(): void {
+  private start(cost: number): void {
     this.inFlight += 1;
-    this.tokens -= 1;
+    this.tokens -= cost;
   }
 
-  /** Milliseconds until the backoff ends and a token is available, whichever is later. */
-  private nextStartDelay(): number {
+  /** Milliseconds until the backoff ends and the next request's tokens are available. */
+  private nextStartDelay(cost: number): number {
     const backoff = this.backoffUntil === null ? 0 : this.backoffUntil - this.now();
     this.refill();
     const token =
-      this.tokens >= 1 ? 0 : Math.ceil(((1 - this.tokens) / this.ratePerSecond) * 1000);
+      this.tokens >= cost ? 0 : Math.ceil(((cost - this.tokens) / this.ratePerSecond) * 1000);
     return Math.max(backoff, token);
   }
 
@@ -195,7 +201,7 @@ export class RequestGate {
     if (this.waiters.length === 0 || this.paused) return;
 
     // Zero means only concurrency is holding the queue, and a finishing request pumps it.
-    const delay = this.nextStartDelay();
+    const delay = this.nextStartDelay(this.waiters[0]!.cost);
     if (delay <= 0) return;
 
     this.clearTimer();
@@ -206,9 +212,9 @@ export class RequestGate {
   }
 
   private pump(): void {
-    while (this.waiters.length > 0 && this.canStart()) {
-      const release = this.waiters.shift()!;
-      this.start();
+    while (this.waiters.length > 0 && this.canStart(this.waiters[0]!.cost)) {
+      const { release, cost } = this.waiters.shift()!;
+      this.start(cost);
       release();
     }
     this.clearTimer();
@@ -222,23 +228,28 @@ export class RequestGate {
     for (const listener of this.listeners) listener(snapshot);
   }
 
-  private acquire(): Promise<void> {
+  private acquire(cost: number): Promise<void> {
     // Queue behind existing waiters even when there is room, so the gate stays FIFO and a
     // steady trickle cannot starve a request that has been waiting.
-    if (this.waiters.length === 0 && this.canStart()) {
-      this.start();
+    if (this.waiters.length === 0 && this.canStart(cost)) {
+      this.start(cost);
       this.emit();
       return Promise.resolve();
     }
     return new Promise<void>((resolve) => {
-      this.waiters.push(resolve);
+      this.waiters.push({ release: resolve, cost });
       this.scheduleWake();
       this.emit();
     });
   }
 
-  async schedule<T>(task: () => Promise<T>): Promise<T> {
-    await this.acquire();
+  /**
+   * Runs `task` once there is room for it. `cost` is how many of the API's rate-limit units
+   * the request spends (a batch read is charged per ten symbols), so the client's pace
+   * tracks what the server counts rather than the number of requests.
+   */
+  async schedule<T>(task: () => Promise<T>, cost = 1): Promise<T> {
+    await this.acquire(this.clampCost(cost));
     try {
       return await task();
     } finally {
@@ -291,6 +302,12 @@ async function withAuthorization(
   return token ? { ...headers, authorization: `Bearer ${token}` } : headers;
 }
 
+/**
+ * Symbols per rate-limit unit on the batch route. Mirrors the API's batch cost
+ * (`ceil(symbols / 10)`), so the gate paces a batch by what the server will charge for it.
+ */
+const BATCH_SYMBOLS_PER_COST_UNIT = 10;
+
 export interface MarketDataClientOptions {
   baseUrl?: string;
   gate?: RequestGate;
@@ -318,6 +335,8 @@ export class MarketDataClient {
   private readonly now: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly getToken?: TokenSource;
+  /** Set once the API answers the batch route with 404, so the session stops asking. */
+  private batchUnsupported = false;
 
   constructor(options: MarketDataClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? API_BASE_URL).replace(/\/$/, '');
@@ -328,7 +347,7 @@ export class MarketDataClient {
     this.getToken = options.getToken;
   }
 
-  private async request<T>(path: string): Promise<T> {
+  private async request<T>(path: string, cost = 1): Promise<T> {
     let lastError: unknown;
 
     for (let attempt = 0; attempt < REQUEST_MAX_RETRIES; attempt++) {
@@ -357,7 +376,7 @@ export class MarketDataClient {
             this.queue.backoff(retryAfterMs);
           }
           throw error;
-        });
+        }, cost);
       } catch (error) {
         lastError = error;
         if (!shouldRetry(error, attempt)) break;
@@ -388,6 +407,41 @@ export class MarketDataClient {
     const query = new URLSearchParams({ symbol, timeframe });
     const response = await this.request<KlinesResponse>(`/v1/klines?${query}`);
     return response.candles;
+  }
+
+  /**
+   * Reads up to `KLINES_BATCH_SIZE` series of one timeframe in a single request.
+   *
+   * Symbols go out as repeated `symbol` params rather than a comma-joined list: the API
+   * treats a comma as a legal symbol character, so a joined list would be ambiguous.
+   *
+   * Resolves to null when the API has no batch route — an API deployed before this web
+   * build — so the caller can fall back to single reads. The 404 is remembered for the
+   * session rather than paid for again on every sweep.
+   */
+  async fetchKlinesBatch(
+    timeframe: Timeframe,
+    symbols: readonly string[],
+  ): Promise<KlinesBatchResponse | null> {
+    timeframeMeta(timeframe);
+    if (this.batchUnsupported) return null;
+    if (symbols.length === 0) return { timeframe, series: [], errors: [] };
+
+    const query = new URLSearchParams({ timeframe });
+    for (const symbol of symbols) query.append('symbol', symbol);
+
+    try {
+      return await this.request<KlinesBatchResponse>(
+        `/v1/klines/batch?${query}`,
+        Math.ceil(symbols.length / BATCH_SYMBOLS_PER_COST_UNIT),
+      );
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) {
+        this.batchUnsupported = true;
+        return null;
+      }
+      throw error;
+    }
   }
 
   /** Upstream health, for the degraded-data notice. Also records it on the gate. */

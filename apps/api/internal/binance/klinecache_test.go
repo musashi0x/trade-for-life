@@ -168,17 +168,17 @@ func TestLegacyJSONEntryIsTreatedAsAMiss(t *testing.T) {
 	}
 }
 
-// A future version byte (any byte != 1) is treated as a cache miss and the bad key is
-// dropped, exactly like the legacy-JSON case. The first byte is the only check.
+// A version byte other than the current one is treated as a cache miss and the bad key
+// is dropped, exactly like the legacy-JSON case. The first byte is the only check.
 func TestUnknownVersionByteIsTreatedAsAMiss(t *testing.T) {
 	client := testRedis(t)
 	clock := &fixedClock{now: time.UnixMilli(1_700_000_000_000)}
 	cache := newCache(t, client, clock)
 	ctx := context.Background()
 
-	// 2 is a plausible "future" version. 9 bytes of header + 1 truncated candle = 65.
+	// 0xFF stays a "future" version across bumps. 9 bytes of header + 1 truncated candle = 65.
 	future := make([]byte, 9+56)
-	future[0] = 2
+	future[0] = 0xFF
 	if err := client.Set(ctx, "binance:klines:BTCUSDT:1h", future, time.Minute).Err(); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
@@ -271,7 +271,7 @@ func TestNilRedisDisablesCachingCleanly(t *testing.T) {
 	cache.Invalidate(ctx, "BTCUSDT", indicators.TF1h)
 }
 
-// The default cap (DefaultKlineCacheMaxEntries = 2048) is reflected in Size/MaxEntries
+// The default cap (DefaultKlineCacheMaxEntries) is reflected in Size/MaxEntries
 // and starts at zero. A failed Get never changes Size.
 func TestCacheSizeStartsAtZeroAndExposesTheCap(t *testing.T) {
 	client := testRedis(t)
@@ -356,6 +356,56 @@ func TestCacheEvictsTheOldestEntryAtTheCap(t *testing.T) {
 	}
 	if _, ok := cache.Get(ctx, "CCCUSDT", indicators.TF1h); !ok {
 		t.Error("CCCUSDT was not served from the cache immediately after write")
+	}
+}
+
+// Refreshing a series that is already cached replaces it in place. It must not take a new
+// slot: when every refresh appended a duplicate name to the order list, a cap-sized working
+// set evicted its own live entries and almost every read missed.
+func TestCacheRewriteOfAListedKeyDoesNotEvictOrGrow(t *testing.T) {
+	client := testRedis(t)
+	lastClose := int64(1_700_000_000_000)
+	clock := &fixedClock{now: time.UnixMilli(lastClose + 60_000)}
+	cache := binance.NewKlineCacheWithOptions(binance.KlineCacheOptions{
+		Redis:      client,
+		Now:        clock.Now,
+		MaxEntries: 2,
+	})
+	ctx := context.Background()
+
+	candles := hourlyCandles(lastClose, 3)
+	cache.Put(ctx, "AAAUSDT", indicators.TF1h, candles)
+	cache.Put(ctx, "BBBUSDT", indicators.TF1h, candles)
+
+	// Rewrite both, twice. The working set never exceeds the cap.
+	for range 2 {
+		cache.Put(ctx, "AAAUSDT", indicators.TF1h, candles)
+		cache.Put(ctx, "BBBUSDT", indicators.TF1h, candles)
+	}
+
+	if got := cache.Size(); got != 2 {
+		t.Errorf("size after rewrites = %d, want 2", got)
+	}
+	if got := cache.Evictions(); got != 0 {
+		t.Errorf("evictions after rewrites = %d, want 0", got)
+	}
+	if got, err := client.LLen(ctx, "binance:klines:order").Result(); err != nil || got != 2 {
+		t.Errorf("order list length = %d (err %v), want 2", got, err)
+	}
+	for _, sym := range []string{"AAAUSDT", "BBBUSDT"} {
+		if _, ok := cache.Get(ctx, sym, indicators.TF1h); !ok {
+			t.Errorf("%s was not served after being rewritten", sym)
+		}
+	}
+
+	// A rewrite also refreshes recency. The last loop wrote AAAUSDT then BBBUSDT, so a new
+	// key at the cap evicts AAAUSDT and keeps BBBUSDT.
+	cache.Put(ctx, "CCCUSDT", indicators.TF1h, candles)
+	if got := cache.Evictions(); got != 1 {
+		t.Errorf("evictions after a new key at the cap = %d, want 1", got)
+	}
+	if _, ok := cache.Get(ctx, "BBBUSDT", indicators.TF1h); !ok {
+		t.Error("BBBUSDT was evicted instead of the older AAAUSDT")
 	}
 }
 

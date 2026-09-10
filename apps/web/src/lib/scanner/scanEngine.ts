@@ -1,5 +1,6 @@
 import type {
   Candle,
+  KlinesBatchResponse,
   MtfConfirmation,
   ScanProgress,
   ScanResult,
@@ -13,6 +14,7 @@ import { classifyTrend, type TrendConfig } from '@/lib/indicators/trend';
 import { evaluateMtf } from '@/lib/indicators/mtf';
 import { byDurationDesc } from '@/lib/timeframes';
 import {
+  KLINES_BATCH_SIZE,
   MAX_CONCURRENT_REQUESTS,
   RESYNC_THRESHOLD_MS,
   SCAN_INTERVAL_MS,
@@ -67,6 +69,15 @@ export interface MarketDataSource {
   };
   fetchUniverse: (options: { minQuoteVolume24h: number }) => Promise<SymbolInfo[]>;
   fetchKlines: (symbol: string, timeframe: Timeframe) => Promise<Candle[]>;
+  /**
+   * Many series of one timeframe per request. Optional: a source without it is swept one
+   * series per request, exactly as before. Resolving to null means the backend has no
+   * batch route and the sweep should read singly.
+   */
+  fetchKlinesBatch?: (
+    timeframe: Timeframe,
+    symbols: readonly string[],
+  ) => Promise<KlinesBatchResponse | null>;
 }
 
 export interface ScanEngineOptions {
@@ -319,6 +330,10 @@ export class ScanEngine {
       const timeframes = [...settings.enabledTimeframes].sort(byDurationDesc);
 
       this.setProgress({ total: universe.length });
+      await this.prefetch(
+        universe.map((s) => s.symbol),
+        timeframes,
+      );
 
       let processed = 0;
       let errored = 0;
@@ -383,6 +398,58 @@ export class ScanEngine {
     } finally {
       this.cycleRunning = false;
     }
+  }
+
+  /**
+   * Fills the local cache with every missing or stale series, in batches, before the
+   * per-symbol workers run.
+   *
+   * Without it a sweep is one request per symbol per timeframe — thousands on a cold start,
+   * several times the per-address rate limit's allowance. A series a batch could not serve
+   * is left uncached, so `analyzeSymbol` falls through to the single read for exactly that
+   * series and a bad symbol is handled the way it always was.
+   */
+  private async prefetch(
+    symbols: readonly string[],
+    timeframes: readonly Timeframe[],
+  ): Promise<void> {
+    const fetchBatch = this.client.fetchKlinesBatch?.bind(this.client);
+    if (!fetchBatch) return;
+
+    const jobs: Array<{ timeframe: Timeframe; symbols: string[] }> = [];
+    for (const timeframe of timeframes) {
+      const needed = symbols.filter(
+        (symbol) => !this.cache.get(symbol, timeframe) || this.cache.isStale(symbol, timeframe),
+      );
+      for (let i = 0; i < needed.length; i += KLINES_BATCH_SIZE) {
+        jobs.push({ timeframe, symbols: needed.slice(i, i + KLINES_BATCH_SIZE) });
+      }
+    }
+
+    let cursor = 0;
+    let unsupported = false;
+    const workers = Array.from(
+      { length: Math.min(MAX_CONCURRENT_REQUESTS, jobs.length) },
+      async () => {
+        while (cursor < jobs.length && !this.paused && !unsupported) {
+          const job = jobs[cursor++]!;
+          try {
+            const response = await fetchBatch(job.timeframe, job.symbols);
+            if (response === null) {
+              unsupported = true;
+              return;
+            }
+            for (const series of response.series) {
+              this.cache.set(series.symbol, job.timeframe, series.candles);
+            }
+          } catch {
+            // A failed batch leaves its series uncached; the per-symbol path reads them
+            // singly and reports any that still fail.
+          }
+        }
+      },
+    );
+    await Promise.all(workers);
   }
 
   private async analyzeSymbol(
