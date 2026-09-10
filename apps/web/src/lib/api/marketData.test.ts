@@ -214,6 +214,28 @@ describe('RequestGate', () => {
     expect(ran).toBe(true);
   });
 
+  // Concurrency alone lets fast responses run hundreds a second, which trips the API's
+  // per-address limit within a second of a cold sweep. The bucket keeps the pace under it.
+  it('paces requests to the sustained rate once the burst is spent', async () => {
+    const gate = new RequestGate(100, undefined, 10, 5);
+    let ran = 0;
+
+    for (let i = 0; i < 15; i++) {
+      void gate.schedule(async () => {
+        ran += 1;
+      });
+    }
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ran).toBe(5);
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(ran).toBe(10);
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(ran).toBe(15);
+  });
+
   it('reports pause state so the scan engine can stop outbound work', () => {
     const gate = new RequestGate();
     expect(gate.isPaused()).toBe(false);

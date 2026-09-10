@@ -7,7 +7,12 @@ import type {
   UniverseResponse,
   UpstreamStatusResponse,
 } from '@/types';
-import { MAX_CONCURRENT_REQUESTS, REQUEST_MAX_RETRIES } from '@/lib/constants';
+import {
+  MAX_CONCURRENT_REQUESTS,
+  REQUEST_BURST,
+  REQUEST_MAX_RETRIES,
+  REQUESTS_PER_SECOND,
+} from '@/lib/constants';
 import { timeframeMeta } from '@/lib/timeframes';
 
 /**
@@ -78,7 +83,8 @@ export type ApiClientListener = (state: ApiClientState) => void;
  * This is deliberately not a weight budget any more. The Binance weight ceiling is enforced
  * server-side across every client, so a browser accounting for it locally would be
  * duplicating a limit it cannot see the whole of. What is left is the client's own share of
- * the per-address rate limit: bounded concurrency, and honouring `Retry-After`.
+ * the per-address rate limit: bounded concurrency, a token bucket paced just under that
+ * limit so a sweep does not trip it, and honouring `Retry-After` when it trips anyway.
  */
 export class RequestGate {
   private inFlight = 0;
@@ -88,11 +94,18 @@ export class RequestGate {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private listeners = new Set<ApiClientListener>();
   private upstream: UpstreamStatusResponse | null = null;
+  private tokens: number;
+  private lastRefill: number;
 
   constructor(
     private readonly maxConcurrent: number = MAX_CONCURRENT_REQUESTS,
     private readonly now: () => number = () => Date.now(),
-  ) {}
+    private readonly ratePerSecond: number = REQUESTS_PER_SECOND,
+    private readonly burst: number = REQUEST_BURST,
+  ) {
+    this.tokens = burst;
+    this.lastRefill = now();
+  }
 
   subscribe(listener: ApiClientListener): () => void {
     this.listeners.add(listener);
@@ -142,10 +155,33 @@ export class RequestGate {
     this.emit();
   }
 
+  private refill(): void {
+    const now = this.now();
+    const elapsedSeconds = Math.max(0, now - this.lastRefill) / 1000;
+    this.tokens = Math.min(this.burst, this.tokens + elapsedSeconds * this.ratePerSecond);
+    this.lastRefill = now;
+  }
+
   private canStart(): boolean {
     if (this.paused) return false;
     if (this.inFlight >= this.maxConcurrent) return false;
-    return this.backoffUntil === null || this.now() >= this.backoffUntil;
+    if (this.backoffUntil !== null && this.now() < this.backoffUntil) return false;
+    this.refill();
+    return this.tokens >= 1;
+  }
+
+  private start(): void {
+    this.inFlight += 1;
+    this.tokens -= 1;
+  }
+
+  /** Milliseconds until the backoff ends and a token is available, whichever is later. */
+  private nextStartDelay(): number {
+    const backoff = this.backoffUntil === null ? 0 : this.backoffUntil - this.now();
+    this.refill();
+    const token =
+      this.tokens >= 1 ? 0 : Math.ceil(((1 - this.tokens) / this.ratePerSecond) * 1000);
+    return Math.max(backoff, token);
   }
 
   private clearTimer(): void {
@@ -157,9 +193,9 @@ export class RequestGate {
 
   private scheduleWake(): void {
     if (this.waiters.length === 0 || this.paused) return;
-    if (this.backoffUntil === null) return;
 
-    const delay = this.backoffUntil - this.now();
+    // Zero means only concurrency is holding the queue, and a finishing request pumps it.
+    const delay = this.nextStartDelay();
     if (delay <= 0) return;
 
     this.clearTimer();
@@ -172,7 +208,7 @@ export class RequestGate {
   private pump(): void {
     while (this.waiters.length > 0 && this.canStart()) {
       const release = this.waiters.shift()!;
-      this.inFlight += 1;
+      this.start();
       release();
     }
     this.clearTimer();
@@ -190,7 +226,7 @@ export class RequestGate {
     // Queue behind existing waiters even when there is room, so the gate stays FIFO and a
     // steady trickle cannot starve a request that has been waiting.
     if (this.waiters.length === 0 && this.canStart()) {
-      this.inFlight += 1;
+      this.start();
       this.emit();
       return Promise.resolve();
     }
