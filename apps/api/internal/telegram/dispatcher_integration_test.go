@@ -238,6 +238,10 @@ func (a *integrationStoreAdapter) ListDeliveryTargets(ctx context.Context, symbo
 	return out, nil
 }
 
+func (a *integrationStoreAdapter) RevokeLinkForChat(ctx context.Context, userID string, chatID int64) error {
+	return a.store.RevokeLinkForChat(ctx, userID, chatID)
+}
+
 // captureClient records SendMessage invocations. Defined here for the
 // captureTransport below. The dispatcher sends from its own goroutines,
 // so the fields are mutex-guarded rather than read directly.

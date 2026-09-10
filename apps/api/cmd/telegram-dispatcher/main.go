@@ -252,6 +252,10 @@ func (a *telegramStoreAdapter) ListDeliveryTargets(ctx context.Context, symbol, 
 	return out, nil
 }
 
+func (a *telegramStoreAdapter) RevokeLinkForChat(ctx context.Context, userID string, chatID int64) error {
+	return a.store.RevokeLinkForChat(ctx, userID, chatID)
+}
+
 // telegramLinkStoreAdapter wraps store.TelegramStore for the bot's
 // link consumption. It implements telegram.LinkStore.
 type telegramLinkStoreAdapter struct {
