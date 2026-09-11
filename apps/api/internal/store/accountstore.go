@@ -185,16 +185,21 @@ func (s *AccountStore) ReplaceWatchlist(ctx context.Context, owner string, symbo
 // telegram_watchlist_direction is deliberately left behind: a re-added symbol is specified
 // to come back with the direction the user last chose, and expiry is defined to behave
 // exactly like the user removing the symbol.
-func (s *AccountStore) PruneWatchlists(ctx context.Context, cutoff time.Time) (int, error) {
-	deleted := 0
+// The swept return distinguishes "I swept and there was nothing expired" from "another
+// replica is sweeping, so I did nothing". Both delete zero rows, and a summary line that
+// could not tell them apart would report an idle sweep as a working one.
+func (s *AccountStore) PruneWatchlists(
+	ctx context.Context, cutoff time.Time,
+) (deleted int, swept bool, err error) {
 	for {
 		batch, held, err := s.pruneWatchlistBatch(ctx, cutoff)
 		if err != nil {
-			return deleted, err
+			return deleted, swept, err
 		}
+		swept = swept || held
 		deleted += batch
 		if !held || batch < WatchlistRetentionBatchSize {
-			return deleted, nil
+			return deleted, swept, nil
 		}
 	}
 }
