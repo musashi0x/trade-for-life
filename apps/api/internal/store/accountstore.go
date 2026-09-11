@@ -4,13 +4,27 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/account"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store/dbgen"
 )
+
+// WatchlistRetentionBatchSize bounds one sweep DELETE.
+//
+// Smaller than the alert sweep's batch because the table is smaller and its rows are read by
+// the worker's subscription reconcile. A few hundred at a time finishes in milliseconds and
+// leaves gaps for that query rather than holding locks across a whole expired set.
+const WatchlistRetentionBatchSize = 500
+
+// watchlistRetentionLockKey is the advisory-lock key the sweep takes. The value is
+// arbitrary; only its being the same in every API replica matters, and its being different
+// from alertRetentionLockKey, so the two sweeps do not block each other.
+const watchlistRetentionLockKey int64 = 4_820_114
 
 // AccountStore is the per-account read and write surface.
 //
@@ -156,6 +170,86 @@ func (s *AccountStore) ReplaceWatchlist(ctx context.Context, owner string, symbo
 		return fmt.Errorf("commit watchlist transaction: %w", err)
 	}
 	return nil
+}
+
+// PruneWatchlists deletes every watchlist row created before the cutoff and returns how
+// many went.
+//
+// It runs across all accounts, in bounded batches, under an advisory lock so that the
+// several API replicas running this on a ticker do not sweep the same rows at once. A
+// replica that loses the lock does nothing this round rather than waiting: the work is
+// already being done, and the next tick will find whatever is left. Same shape as
+// AlertStore.PruneAlerts, for the same reasons.
+//
+// Only watchlist rows go. The per-symbol Telegram direction preference in
+// telegram_watchlist_direction is deliberately left behind: a re-added symbol is specified
+// to come back with the direction the user last chose, and expiry is defined to behave
+// exactly like the user removing the symbol.
+// The swept return distinguishes "I swept and there was nothing expired" from "another
+// replica is sweeping, so I did nothing". Both delete zero rows, and a summary line that
+// could not tell them apart would report an idle sweep as a working one.
+func (s *AccountStore) PruneWatchlists(
+	ctx context.Context, cutoff time.Time,
+) (deleted int, swept bool, err error) {
+	for {
+		batch, held, err := s.pruneWatchlistBatch(ctx, cutoff)
+		if err != nil {
+			return deleted, swept, err
+		}
+		swept = swept || held
+		deleted += batch
+		if !held || batch < WatchlistRetentionBatchSize {
+			return deleted, swept, nil
+		}
+	}
+}
+
+// pruneWatchlistBatch deletes one batch, reporting whether this process held the sweep lock.
+func (s *AccountStore) pruneWatchlistBatch(ctx context.Context, cutoff time.Time) (int, bool, error) {
+	tx, err := s.db.Pool.Begin(ctx)
+	if err != nil {
+		return 0, false, fmt.Errorf("begin watchlist retention transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	queries := s.queries.WithTx(tx)
+
+	// Transaction-scoped, so a replica that dies mid-sweep releases it rather than leaving
+	// retention wedged until someone notices.
+	held, err := queries.TryWatchlistRetentionLock(ctx, watchlistRetentionLockKey)
+	if err != nil {
+		return 0, false, fmt.Errorf("take the watchlist retention lock: %w", err)
+	}
+	if !held {
+		return 0, false, nil
+	}
+
+	deleted, err := queries.DeleteWatchlistRowsOlderThan(ctx, dbgen.DeleteWatchlistRowsOlderThanParams{
+		Cutoff:    pgtype.Timestamptz{Time: cutoff, Valid: true},
+		BatchSize: WatchlistRetentionBatchSize,
+	})
+	if err != nil {
+		return 0, false, fmt.Errorf("delete expired watchlist rows: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return 0, false, fmt.Errorf("commit watchlist retention transaction: %w", err)
+	}
+	return int(deleted), true, nil
+}
+
+// CountExpiredWatchlistRows reports how many rows a sweep would delete, deleting none.
+//
+// It takes no lock: counting is not a mutation, and two replicas both answering the question
+// is not a conflict. This is what the dry-run pass reads to size a first production sweep
+// before anything is removed.
+func (s *AccountStore) CountExpiredWatchlistRows(ctx context.Context, cutoff time.Time) (int, error) {
+	count, err := s.queries.CountWatchlistRowsOlderThan(ctx,
+		pgtype.Timestamptz{Time: cutoff, Valid: true})
+	if err != nil {
+		return 0, fmt.Errorf("count expired watchlist rows: %w", err)
+	}
+	return int(count), nil
 }
 
 // Settings returns the account's saved settings, and false when it has never saved any.

@@ -72,21 +72,10 @@ export default function TelegramSettingsPage() {
     if (!account) return;
     try {
       const w = await account.watchlist();
-      // The account client returns the legacy {symbols, count, max} shape;
-      // the Go API also includes row-level {rows} on GET /v1/watchlist, so
-      // assert that shape here.
-      const wAny = w as unknown as {
-        rows?: Array<{ symbol: string; telegramDirection: WatchlistDirection }>;
-      };
-      setRows(
-        (wAny.rows ?? []).map((r) => ({
-          symbol: r.symbol,
-          telegramDirection: r.telegramDirection,
-          enabledTimeframes: [],
-          createdAt: '',
-          updatedAt: '',
-        })),
-      );
+      // Typed end to end now: the account client's response carries the same WatchlistRow
+      // the API sends, so this no longer casts through unknown and invents empty fields for
+      // the ones the contract declared but the API never returned.
+      setRows(w.rows);
     } catch {
       // The section falls back to its empty state.
       setRows([]);

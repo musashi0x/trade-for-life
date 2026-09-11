@@ -10,8 +10,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/labstack/echo/v4"
+
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/account"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/accountapi"
@@ -33,13 +36,20 @@ type fakeStore struct {
 	watchlists map[string][]string
 	settings   map[string]account.Settings
 	direction  map[string]string
+	// createdAt is when each (owner|symbol) row was added, defaulting to fixedCreatedAt.
+	// The retention window is measured from it, so the expiry assertions need it fixed.
+	createdAt map[string]time.Time
 }
+
+// fixedCreatedAt is the default age of a fake watchlist row.
+var fixedCreatedAt = time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{
 		watchlists: map[string][]string{},
 		settings:   map[string]account.Settings{},
 		direction:  map[string]string{},
+		createdAt:  map[string]time.Time{},
 	}
 }
 
@@ -55,7 +65,15 @@ func (s *fakeStore) WatchlistWithDirection(_ context.Context, owner string) ([]d
 		if dir == "" {
 			dir = "BOTH"
 		}
-		rows = append(rows, dbgen.ListWatchlistRow{Symbol: sym, TelegramDirection: dir})
+		created, ok := s.createdAt[owner+"|"+sym]
+		if !ok {
+			created = fixedCreatedAt
+		}
+		rows = append(rows, dbgen.ListWatchlistRow{
+			Symbol:            sym,
+			TelegramDirection: dir,
+			CreatedAt:         pgtype.Timestamptz{Time: created, Valid: true},
+		})
 	}
 	return rows, nil
 }
@@ -119,6 +137,28 @@ func newServer(t *testing.T, store accountapi.Store, owner string) *echo.Echo {
 		group.Use(authtest.OwnerMiddleware(owner))
 	}
 	accountapi.New(accountapi.Options{Store: store, Logger: logger}).Register(group)
+
+	return e
+}
+
+// newServerWithRetention mounts the endpoints with a watchlist expiry window configured.
+func newServerWithRetention(
+	t *testing.T, store accountapi.Store, owner string, retention time.Duration,
+) *echo.Echo {
+	t.Helper()
+
+	logger := logging.New(logging.Options{
+		Service: "test", Level: slog.LevelError, Writer: io.Discard,
+	})
+	e := httpx.NewEcho(logger)
+
+	group := httpx.V1(e)
+	if owner != "" {
+		group.Use(authtest.OwnerMiddleware(owner))
+	}
+	accountapi.New(accountapi.Options{
+		Store: store, Logger: logger, Retention: retention,
+	}).Register(group)
 
 	return e
 }
@@ -397,5 +437,101 @@ func TestGetWatchlistIncludesTelegramDirection(t *testing.T) {
 	}
 	if dirs["ETHUSDT"] != "BOTH" {
 		t.Errorf("ETHUSDT direction (default): got %q, want BOTH", dirs["ETHUSDT"])
+	}
+}
+
+// The browser renders the countdown from expiresAt rather than deriving it, so the window
+// lives in one place and a client cannot disagree with the sweep that will actually run.
+func TestWatchlistRowsCarryTheirExpiry(t *testing.T) {
+	store := newFakeStore()
+	store.watchlists[callerID] = []string{"BTCUSDT"}
+
+	e := newServerWithRetention(t, store, callerID, 7*24*time.Hour)
+
+	recorder := do(e, http.MethodGet, "/v1/watchlist", "")
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (%s)", recorder.Code, recorder.Body.String())
+	}
+
+	body := decode[accountapi.WatchlistResponse](t, recorder)
+	if len(body.Rows) != 1 {
+		t.Fatalf("rows: got %d, want 1", len(body.Rows))
+	}
+	row := body.Rows[0]
+	if !row.CreatedAt.Equal(fixedCreatedAt) {
+		t.Errorf("createdAt = %s, want %s", row.CreatedAt, fixedCreatedAt)
+	}
+	if row.ExpiresAt == nil {
+		t.Fatal("expiresAt is null while a retention window is configured")
+	}
+	want := fixedCreatedAt.Add(7 * 24 * time.Hour)
+	if !row.ExpiresAt.Equal(want) {
+		t.Errorf("expiresAt = %s, want %s", row.ExpiresAt, want)
+	}
+}
+
+// Null expiry is how the web app knows not to show a countdown. A zero time would render as
+// the year 1, and a far-future date would be a countdown nobody asked for.
+func TestWatchlistRowsHaveNoExpiryWhenRetentionIsOff(t *testing.T) {
+	store := newFakeStore()
+	store.watchlists[callerID] = []string{"BTCUSDT"}
+
+	e := newServer(t, store, callerID)
+
+	recorder := do(e, http.MethodGet, "/v1/watchlist", "")
+	body := decode[accountapi.WatchlistResponse](t, recorder)
+	if len(body.Rows) != 1 {
+		t.Fatalf("rows: got %d, want 1", len(body.Rows))
+	}
+	if body.Rows[0].ExpiresAt != nil {
+		t.Errorf("expiresAt = %s, want null when nothing expires", body.Rows[0].ExpiresAt)
+	}
+}
+
+// Re-adding a symbol is how a user keeps it, so the response to that request has to carry the
+// refreshed expiry. The writes used to answer with an empty Rows.
+func TestWatchlistWritesAnswerWithRows(t *testing.T) {
+	tests := []struct {
+		name   string
+		method string
+		target string
+		body   string
+	}{
+		{name: "add", method: http.MethodPut, target: "/v1/watchlist/ETHUSDT"},
+		{name: "remove", method: http.MethodDelete, target: "/v1/watchlist/SOLUSDT"},
+		{
+			name:   "replace",
+			method: http.MethodPut,
+			target: "/v1/watchlist",
+			body:   `{"symbols":["BTCUSDT","ETHUSDT"]}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := newFakeStore()
+			store.watchlists[callerID] = []string{"BTCUSDT", "SOLUSDT"}
+
+			e := newServerWithRetention(t, store, callerID, 7*24*time.Hour)
+
+			recorder := do(e, tt.method, tt.target, tt.body)
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (%s)", recorder.Code, recorder.Body.String())
+			}
+
+			body := decode[accountapi.WatchlistResponse](t, recorder)
+			if len(body.Rows) != len(body.Symbols) {
+				t.Fatalf("rows = %d, symbols = %d; the two shapes disagree",
+					len(body.Rows), len(body.Symbols))
+			}
+			if len(body.Rows) == 0 {
+				t.Fatal("rows is empty; a client cannot refresh an expiry from this response")
+			}
+			for _, row := range body.Rows {
+				if row.ExpiresAt == nil {
+					t.Errorf("%s: expiresAt is null while retention is configured", row.Symbol)
+				}
+			}
+		})
 	}
 }

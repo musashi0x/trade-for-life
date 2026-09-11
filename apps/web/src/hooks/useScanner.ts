@@ -23,6 +23,7 @@ import {
 } from '@/lib/alerts/delivery';
 import { permissionStore } from '@/lib/alerts/permissionStore';
 import { accountStore, type StorageMode } from '@/lib/storage/accountStore';
+import type { ExpiryMap } from '@/lib/watchlist/expiry';
 import { useAccountSync } from './useAccountSync';
 import { useServerScan } from './useServerScan';
 import { useSessionToken } from './useSessionToken';
@@ -67,11 +68,22 @@ export interface UseScannerValue {
   /** Client-side request state plus the backend's own view of upstream health. */
   api: ApiClientState | null;
   /** Where the watchlist and settings are being read from and written to. */
-  storage: { mode: StorageMode; loading: boolean; accountEmpty: boolean };
+  storage: {
+    mode: StorageMode;
+    loading: boolean;
+    accountEmpty: boolean;
+    /** The watchlist went empty while its rows were expiring, rather than being emptied by hand. */
+    emptiedByExpiry: boolean;
+  };
   /** Freshness of the backend's shared scan results, or null when it is not being read. */
   serverScan: ScanFreshness | null;
   connection: ConnectionStatus;
   watchlist: string[];
+  /**
+   * When each watched symbol will be swept, for the rows that expire at all. Empty when
+   * retention is off on the server or the watchlist is local to this browser.
+   */
+  watchlistExpiries: ExpiryMap;
   settings: ScannerSettings;
   alerts: Alert[];
   banner: ScannerBanner | null;
@@ -82,6 +94,8 @@ export interface UseScannerValue {
   pause: () => void;
   resume: () => void;
   toggleWatch: (symbol: string) => void;
+  /** Resets a watched symbol's retention clock, which is how a user keeps it. */
+  keepWatch: (symbol: string) => void;
   updateSettings: (patch: Partial<ScannerSettings>) => void;
   enableNotifications: () => Promise<void>;
   clearAlerts: () => void;
@@ -146,8 +160,13 @@ export function useScanner(): UseScannerValue {
   const serverScan = useServerScan(persisted.settings.enabledTimeframes);
 
   const storage = useMemo(
-    () => ({ mode: store.mode, loading: store.loading, accountEmpty: store.accountEmpty }),
-    [store.mode, store.loading, store.accountEmpty],
+    () => ({
+      mode: store.mode,
+      loading: store.loading,
+      accountEmpty: store.accountEmpty,
+      emptiedByExpiry: store.emptiedByExpiry,
+    }),
+    [store.mode, store.loading, store.accountEmpty, store.emptiedByExpiry],
   );
 
   const engineRef = useRef<ScanEngine | null>(null);
@@ -379,6 +398,12 @@ export function useScanner(): UseScannerValue {
     }
   }, [updateSettings]);
 
+  // Re-adding a watched symbol is the request that moves its retention clock. It is a
+  // separate action from toggleWatch, which on a watched symbol would remove it.
+  const keepWatch = useCallback((symbol: string) => {
+    void accountStore.keepSymbol(symbol.trim().toUpperCase());
+  }, []);
+
   const toggleWatch = useCallback(
     (symbol: string) => {
       const normalized = symbol.trim().toUpperCase();
@@ -436,6 +461,7 @@ export function useScanner(): UseScannerValue {
       serverScan,
       connection,
       watchlist: persisted.symbols,
+      watchlistExpiries: store.expiries,
       settings: persisted.settings,
       alerts,
       banner,
@@ -445,6 +471,7 @@ export function useScanner(): UseScannerValue {
       pause,
       resume,
       toggleWatch,
+      keepWatch,
       updateSettings,
       enableNotifications,
       clearAlerts,
@@ -465,6 +492,7 @@ export function useScanner(): UseScannerValue {
       serverScan,
       connection,
       persisted.symbols,
+      store.expiries,
       persisted.settings,
       alerts,
       banner,
@@ -474,6 +502,7 @@ export function useScanner(): UseScannerValue {
       pause,
       resume,
       toggleWatch,
+      keepWatch,
       updateSettings,
       enableNotifications,
       clearAlerts,

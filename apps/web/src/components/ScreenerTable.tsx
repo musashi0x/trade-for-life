@@ -7,6 +7,7 @@ import { filterResults, sortResults, type SortKey } from '@/lib/scanner/results'
 import { TrendBadge } from './TrendBadge';
 import { ChartLinks } from './ChartLinks';
 import { Select, type SelectOption } from './ui/Select';
+import { Skeleton } from './ui/Skeleton';
 
 type DirectionFilter = 'UP' | 'DOWN' | '';
 
@@ -46,14 +47,55 @@ function formatVolume(value: number): string {
 const controlClass =
   'rounded border border-[var(--color-border-subtle)] bg-[var(--color-surface-raised)] px-2 py-1 text-sm';
 
+/** One placeholder row, cell-for-cell with a real one so the header stays aligned. */
+function ScreenerRowSkeleton() {
+  return (
+    <tr aria-hidden="true" className="border-t border-[var(--color-border-subtle)]">
+      <td className="px-3 py-2">
+        <Skeleton className="h-4 w-4" />
+      </td>
+      <td className="px-3 py-2">
+        <Skeleton className="h-4 w-20" />
+      </td>
+      <td className="px-3 py-2">
+        <Skeleton className="ml-auto h-4 w-16" />
+      </td>
+      <td className="px-3 py-2">
+        <Skeleton className="ml-auto h-4 w-12" />
+      </td>
+      <td className="px-3 py-2">
+        <Skeleton className="ml-auto h-4 w-14" />
+      </td>
+      <td className="px-3 py-2">
+        <Skeleton className="h-5 w-28" />
+      </td>
+      <td className="px-3 py-2">
+        <Skeleton className="h-5 w-20" />
+      </td>
+      <td className="px-3 py-2">
+        <Skeleton className="h-4 w-16" />
+      </td>
+    </tr>
+  );
+}
+
+/** Placeholder rows drawn before the first scan cycle lands. */
+const SKELETON_ROWS = 8;
+
 export function ScreenerTable({
   results,
   watchlist,
   onToggleWatch,
+  loading = false,
 }: {
   results: ScanResult[];
   watchlist: string[];
   onToggleWatch: (symbol: string) => void;
+  /**
+   * No cycle has completed yet. Only gates the placeholder — any result already in
+   * `results` is real data and is shown instead.
+   */
+  loading?: boolean;
 }) {
   const [timeframe, setTimeframe] = useState<Timeframe | ''>('');
   const [direction, setDirection] = useState<DirectionFilter>('');
@@ -70,6 +112,10 @@ export function ScreenerTable({
     });
     return sortResults(filtered, sortKey);
   }, [results, timeframe, direction, mtfOnly, search, sortKey]);
+
+  // A filter that legitimately matches nothing still gets the "no pairs" copy — the
+  // skeleton is only for the window where there is nothing to filter yet.
+  const showSkeleton = loading && results.length === 0;
 
   return (
     // `min-w-0` stops the grid/flex track from growing to the table's min-content width,
@@ -105,15 +151,11 @@ export function ScreenerTable({
           label="Sort results"
         />
         <label className="flex items-center gap-2 text-sm text-[var(--color-text-muted)]">
-          <input
-            type="checkbox"
-            checked={mtfOnly}
-            onChange={(e) => setMtfOnly(e.target.checked)}
-          />
+          <input type="checkbox" checked={mtfOnly} onChange={(e) => setMtfOnly(e.target.checked)} />
           Multi-timeframe only
         </label>
         <span className="ml-auto text-sm text-[var(--color-text-muted)]">
-          {rows.length} of {results.length} forming
+          {showSkeleton ? 'scanning…' : `${rows.length} of ${results.length} forming`}
         </span>
       </div>
 
@@ -131,98 +173,101 @@ export function ScreenerTable({
               <th className="px-3 py-2 font-medium">Chart</th>
             </tr>
           </thead>
-          <tbody>
-            {rows.length === 0 && (
+          <tbody aria-busy={showSkeleton}>
+            {showSkeleton &&
+              Array.from({ length: SKELETON_ROWS }, (_, i) => <ScreenerRowSkeleton key={i} />)}
+            {!showSkeleton && rows.length === 0 && (
               <tr>
                 <td colSpan={8} className="px-3 py-8 text-center text-[var(--color-text-muted)]">
                   No pairs are forming a trend under the current filters.
                 </td>
               </tr>
             )}
-            {rows.map((row) => {
-              const watched = watchlist.includes(row.symbol);
-              const primary = row.formingTimeframes[0] ?? '1h';
+            {!showSkeleton &&
+              rows.map((row) => {
+                const watched = watchlist.includes(row.symbol);
+                const primary = row.formingTimeframes[0] ?? '1h';
 
-              return (
-                <tr
-                  key={row.symbol}
-                  className="border-t border-[var(--color-border-subtle)] hover:bg-[var(--color-surface-hover)]"
-                >
-                  <td className="px-3 py-2">
-                    <button
-                      type="button"
-                      onClick={() => onToggleWatch(row.symbol)}
-                      aria-pressed={watched}
-                      aria-label={watched ? `Unwatch ${row.symbol}` : `Watch ${row.symbol}`}
-                      className={
-                        watched
-                          ? 'text-[var(--color-warn)]'
-                          : 'text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)]'
-                      }
-                    >
-                      {watched ? '★' : '☆'}
-                    </button>
-                  </td>
-                  <td className="px-3 py-2 font-medium">{row.symbol}</td>
-                  <td className="px-3 py-2 text-right tabular">{formatPrice(row.lastPrice)}</td>
-                  <td
-                    className={[
-                      'px-3 py-2 text-right tabular',
-                      row.priceChangePercent24h >= 0
-                        ? 'text-[var(--color-up)]'
-                        : 'text-[var(--color-down)]',
-                    ].join(' ')}
+                return (
+                  <tr
+                    key={row.symbol}
+                    className="border-t border-[var(--color-border-subtle)] hover:bg-[var(--color-surface-hover)]"
                   >
-                    {row.priceChangePercent24h >= 0 ? '+' : ''}
-                    {row.priceChangePercent24h.toFixed(2)}%
-                  </td>
-                  <td className="px-3 py-2 text-right tabular text-[var(--color-text-muted)]">
-                    {formatVolume(row.quoteVolume24h)}
-                  </td>
-                  <td className="px-3 py-2">
-                    <span className="flex flex-wrap gap-1">
-                      {row.formingTimeframes.map((tf) => {
-                        const analysis = row.analyses[tf];
-                        return analysis ? <TrendBadge key={tf} analysis={analysis} /> : null;
-                      })}
-                    </span>
-                  </td>
-                  <td className="px-3 py-2">
-                    {row.mtf ? (
-                      <span
-                        className={[
-                          'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-xs font-medium',
-                          row.mtf.direction === 'UP'
-                            ? 'border-[var(--color-up)] text-[var(--color-up)]'
-                            : 'border-[var(--color-down)] text-[var(--color-down)]',
-                        ].join(' ')}
-                        title={`Confirmed ${row.mtf.direction === 'UP' ? 'up' : 'down'} on ${row.mtf.timeframes.join(', ')} — this row alerted`}
+                    <td className="px-3 py-2">
+                      <button
+                        type="button"
+                        onClick={() => onToggleWatch(row.symbol)}
+                        aria-pressed={watched}
+                        aria-label={watched ? `Unwatch ${row.symbol}` : `Watch ${row.symbol}`}
+                        className={
+                          watched
+                            ? 'text-[var(--color-warn)]'
+                            : 'text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)]'
+                        }
                       >
-                        <span aria-hidden="true">{row.mtf.direction === 'UP' ? '▲' : '▼'}</span>
-                        {row.mtf.timeframes.join('+')}
+                        {watched ? '★' : '☆'}
+                      </button>
+                    </td>
+                    <td className="px-3 py-2 font-medium">{row.symbol}</td>
+                    <td className="px-3 py-2 text-right tabular">{formatPrice(row.lastPrice)}</td>
+                    <td
+                      className={[
+                        'px-3 py-2 text-right tabular',
+                        row.priceChangePercent24h >= 0
+                          ? 'text-[var(--color-up)]'
+                          : 'text-[var(--color-down)]',
+                      ].join(' ')}
+                    >
+                      {row.priceChangePercent24h >= 0 ? '+' : ''}
+                      {row.priceChangePercent24h.toFixed(2)}%
+                    </td>
+                    <td className="px-3 py-2 text-right tabular text-[var(--color-text-muted)]">
+                      {formatVolume(row.quoteVolume24h)}
+                    </td>
+                    <td className="px-3 py-2">
+                      <span className="flex flex-wrap gap-1">
+                        {row.formingTimeframes.map((tf) => {
+                          const analysis = row.analyses[tf];
+                          return analysis ? <TrendBadge key={tf} analysis={analysis} /> : null;
+                        })}
                       </span>
-                    ) : (
-                      // Listed but unconfirmed: the row is informational only, and saying
-                      // so is what stops "why didn't this notify me?".
-                      <span
-                        className="text-xs text-[var(--color-text-muted)]"
-                        title="Forming on one timeframe only — no alert was raised"
-                      >
-                        no alert
-                      </span>
-                    )}
-                  </td>
-                  <td className="px-3 py-2">
-                    <ChartLinks
-                      symbol={row.symbol}
-                      baseAsset={row.baseAsset}
-                      quoteAsset={row.quoteAsset}
-                      timeframe={primary}
-                    />
-                  </td>
-                </tr>
-              );
-            })}
+                    </td>
+                    <td className="px-3 py-2">
+                      {row.mtf ? (
+                        <span
+                          className={[
+                            'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-xs font-medium',
+                            row.mtf.direction === 'UP'
+                              ? 'border-[var(--color-up)] text-[var(--color-up)]'
+                              : 'border-[var(--color-down)] text-[var(--color-down)]',
+                          ].join(' ')}
+                          title={`Confirmed ${row.mtf.direction === 'UP' ? 'up' : 'down'} on ${row.mtf.timeframes.join(', ')} — this row alerted`}
+                        >
+                          <span aria-hidden="true">{row.mtf.direction === 'UP' ? '▲' : '▼'}</span>
+                          {row.mtf.timeframes.join('+')}
+                        </span>
+                      ) : (
+                        // Listed but unconfirmed: the row is informational only, and saying
+                        // so is what stops "why didn't this notify me?".
+                        <span
+                          className="text-xs text-[var(--color-text-muted)]"
+                          title="Forming on one timeframe only — no alert was raised"
+                        >
+                          no alert
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-3 py-2">
+                      <ChartLinks
+                        symbol={row.symbol}
+                        baseAsset={row.baseAsset}
+                        quoteAsset={row.quoteAsset}
+                        timeframe={primary}
+                      />
+                    </td>
+                  </tr>
+                );
+              })}
           </tbody>
         </table>
       </div>

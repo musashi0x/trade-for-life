@@ -13,6 +13,12 @@ import (
 type Querier interface {
 	// Single-symbol add, used by the diff in the API's PUT /v1/telegram/opt-out handler.
 	AddOptOut(ctx context.Context, arg AddOptOutParams) error
+	// Adding a symbol already on the watchlist keeps the row and moves its clock.
+	//
+	// DO UPDATE rather than DO NOTHING because created_at is what the retention sweep measures,
+	// so re-adding a symbol is how a user keeps it. The list content, its ordering, and the row
+	// itself are unchanged either way; only the timestamp moves, which is why the add stays a
+	// no-op from the caller's point of view.
 	AddWatchlistSymbol(ctx context.Context, arg AddWatchlistSymbolParams) error
 	// Atomic claim-and-update: the bot's /start handler runs this to swap the token for
 	// the chat_id in a single statement. WHERE link_token = $2 keeps a stale or stolen
@@ -33,6 +39,9 @@ type Querier interface {
 	// shown, and counting it as unread would put a badge on something muting was meant to
 	// withhold.
 	CountUnreadAlerts(ctx context.Context, clerkUserID string) (int64, error)
+	// Counts what a sweep would delete without deleting it, for the dry-run pass that sizes the
+	// first production run.
+	CountWatchlistRowsOlderThan(ctx context.Context, cutoff pgtype.Timestamptz) (int64, error)
 	CountWatchlistSymbols(ctx context.Context, clerkUserID string) (int64, error)
 	// The retention sweep, one bounded batch at a time.
 	//
@@ -43,6 +52,15 @@ type Querier interface {
 	// Drops rows for symbols no longer in the scan set, so a delisted pair stops appearing in
 	// the screener rather than sitting there frozen at its last computed state.
 	DeleteScanResultsOutsideSet(ctx context.Context, dollar_1 []string) error
+	// The retention sweep, one bounded batch at a time.
+	//
+	// An unbounded DELETE over an expired set would hold row locks across all of it while ingest
+	// is reading the same table to reconcile subscriptions. Oldest first so each batch stays
+	// contiguous in watchlists_created_at_idx.
+	//
+	// The row-value IN keeps the batch limit meaningful: watchlists is keyed by
+	// (clerk_user_id, symbol) and has no surrogate id, so the subquery selects the pair.
+	DeleteWatchlistRowsOlderThan(ctx context.Context, arg DeleteWatchlistRowsOlderThanParams) (int64, error)
 	GetScanResult(ctx context.Context, symbol string) (ScanResult, error)
 	// Queries for the shared symbol universe.
 	//
@@ -167,6 +185,9 @@ type Querier interface {
 	// Taken by the sweep so that several API replicas running the same ticker do not delete the
 	// same rows at once. Transaction-scoped, so a replica that dies mid-sweep releases it.
 	TryAlertRetentionLock(ctx context.Context, lockKey int64) (bool, error)
+	// Taken by the sweep so that several API replicas running the same ticker do not delete the
+	// same rows at once. Transaction-scoped, so a replica that dies mid-sweep releases it.
+	TryWatchlistRetentionLock(ctx context.Context, lockKey int64) (bool, error)
 	// Queries backing server-side scanning.
 	//
 	// Results are shared: one row per symbol, with each account's enabled timeframes applied as

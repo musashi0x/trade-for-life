@@ -1,4 +1,7 @@
+import type { WatchlistRow } from '@trade-for-life/contracts';
+
 import type { PersistedState, ScannerSettings } from '@/types';
+import { expiryMapFromRows, noExpiries, type ExpiryMap } from '@/lib/watchlist/expiry';
 import { defaultState, loadState, saveState } from './persistence';
 
 /**
@@ -11,12 +14,23 @@ export type StorageMode = 'anonymous' | 'account';
 
 /** The backend surface the account mode needs. `AccountClient` satisfies it. */
 export interface RemoteBackend {
-  watchlist(): Promise<{ symbols: string[] }>;
+  watchlist(): Promise<WatchlistPayload>;
   settings(): Promise<{ settings: ScannerSettings; saved: boolean }>;
-  addWatchlistSymbol(symbol: string): Promise<{ symbols: string[] }>;
-  removeWatchlistSymbol(symbol: string): Promise<{ symbols: string[] }>;
-  replaceWatchlist(symbols: string[]): Promise<{ symbols: string[] }>;
+  addWatchlistSymbol(symbol: string): Promise<WatchlistPayload>;
+  removeWatchlistSymbol(symbol: string): Promise<WatchlistPayload>;
+  replaceWatchlist(symbols: string[]): Promise<WatchlistPayload>;
   saveSettings(settings: ScannerSettings): Promise<{ settings: ScannerSettings }>;
+}
+
+/**
+ * What every watchlist endpoint answers with.
+ *
+ * `rows` is optional so a backend that predates it still satisfies the interface; an absent
+ * rows means no expiries, which is also what retention being off looks like.
+ */
+export interface WatchlistPayload {
+  symbols: string[];
+  rows?: WatchlistRow[];
 }
 
 export interface AccountSnapshot {
@@ -31,6 +45,22 @@ export interface AccountSnapshot {
    * migration prompt keys off. Meaningless in anonymous mode.
    */
   accountEmpty: boolean;
+  /**
+   * When each watched symbol will be swept, for the rows that expire at all.
+   *
+   * Account-only, and deliberately not part of PersistedState: an anonymous watchlist lives
+   * in localStorage where no sweep can reach it, and export/import must not carry one
+   * device's expiries onto another account.
+   */
+  expiries: ExpiryMap;
+  /**
+   * True when this account's watchlist went empty while rows were expiring, so the empty
+   * state can say the symbols expired rather than that none were ever added.
+   *
+   * Local to the device, because the server keeps no record of a row it deleted. False is
+   * the honest answer when this device has not watched the list go empty.
+   */
+  emptiedByExpiry: boolean;
 }
 
 type Listener = () => void;
@@ -54,6 +84,8 @@ class AccountStore {
     mode: 'anonymous',
     loading: false,
     accountEmpty: false,
+    expiries: noExpiries,
+    emptiedByExpiry: false,
   };
 
   private readonly serverSnapshot: AccountSnapshot = { ...this.snapshot };
@@ -132,6 +164,10 @@ class AccountStore {
       loading: false,
       accountEmpty: false,
       problem: null,
+      // Anonymous rows live in localStorage, where no sweep can reach them. Keeping the
+      // account's expiries here would put a countdown on rows that will never be deleted.
+      expiries: noExpiries,
+      emptiedByExpiry: false,
     });
   }
 
@@ -159,6 +195,10 @@ class AccountStore {
         // worth offering to upload.
         accountEmpty: !settings.saved && watchlist.symbols.length === 0,
         problem: null,
+        expiries: expiryMapFromRows(watchlist.rows),
+        // A first load cannot tell an expired list from one that was never filled: this
+        // device was not here when the rows went. It claims nothing.
+        emptiedByExpiry: false,
       });
     } catch (error) {
       if (generation !== this.generation) return;
@@ -200,9 +240,13 @@ class AccountStore {
     if (!remote) return;
 
     try {
-      await writeDiff(remote, previous, next);
+      const payload = await writeDiff(remote, previous, next);
       if (generation !== this.generation) return;
       this.pending = null;
+      // A newly added row carries a fresh expiry, and the row the user just kept carries the
+      // one the re-add moved. Reading them from the write's own response is what makes the
+      // countdown reset the moment the user acts, rather than at the next refresh.
+      if (payload?.rows) this.set({ expiries: expiryMapFromRows(payload.rows) });
     } catch (error) {
       if (generation !== this.generation) return;
 
@@ -230,10 +274,14 @@ class AccountStore {
 
     const generation = this.generation;
     try {
-      await writeDiff(remote, this.snapshot.state, pending);
+      const payload = await writeDiff(remote, this.snapshot.state, pending);
       if (generation !== this.generation) return;
       this.pending = null;
-      this.set({ state: pending, problem: null });
+      this.set({
+        state: pending,
+        problem: null,
+        ...(payload?.rows ? { expiries: expiryMapFromRows(payload.rows) } : {}),
+      });
     } catch {
       // Still failing. Left pending for the next attempt rather than surfaced again, which
       // would repeat a message the user has already seen.
@@ -259,6 +307,14 @@ class AccountStore {
     try {
       const [watchlist, settings] = await Promise.all([remote.watchlist(), remote.settings()]);
       if (generation !== this.generation) return;
+      // The one moment a device can tell an expired list from an empty one: it held symbols
+      // that all expire, the refresh came back with none, and nothing on this device removed
+      // them. The server keeps no record of a row it deleted, so this is the only place the
+      // distinction exists.
+      const had = this.snapshot.state.symbols;
+      const wentEmpty = had.length > 0 && watchlist.symbols.length === 0;
+      const allExpired = had.every((symbol) => this.snapshot.expiries[symbol] !== undefined);
+
       this.set({
         state: {
           version: this.snapshot.state.version,
@@ -266,6 +322,8 @@ class AccountStore {
           settings: settings.settings,
         },
         problem: null,
+        expiries: expiryMapFromRows(watchlist.rows),
+        emptiedByExpiry: wentEmpty && allExpired,
       });
     } catch {
       // A failed refresh leaves the last known state in place; it is stale, not wrong.
@@ -295,10 +353,41 @@ class AccountStore {
         },
         accountEmpty: false,
         problem: null,
+        expiries: expiryMapFromRows(watchlist.rows),
+        // An import sets every row's clock to this moment, so the whole list shares one
+        // expiry. Nothing has been emptied.
+        emptiedByExpiry: false,
       });
       return { ok: true };
     } catch (error) {
       return { ok: false, message: message(error) };
+    }
+  }
+
+  /**
+   * Resets a watched symbol's retention clock.
+   *
+   * Keeping a symbol is the same request as adding one — the server's insert moves
+   * created_at on conflict — but it cannot go through `update`, because the symbol list does
+   * not change and an unchanged state is correctly a no-op there.
+   *
+   * Anonymous mode has nothing to keep: those rows never expire.
+   */
+  async keepSymbol(symbol: string): Promise<void> {
+    const remote = this.remote;
+    if (!remote || this.snapshot.mode !== 'account') return;
+    if (!this.snapshot.state.symbols.includes(symbol)) return;
+
+    const generation = this.generation;
+    try {
+      const payload = await remote.addWatchlistSymbol(symbol);
+      if (generation !== this.generation) return;
+      if (payload.rows) this.set({ expiries: expiryMapFromRows(payload.rows), problem: null });
+    } catch (error) {
+      if (generation !== this.generation) return;
+      // The row is still there and still expiring; saying so is better than a silent
+      // no-op that leaves the user believing they kept it.
+      this.set({ problem: `That symbol was not kept: ${message(error)}` });
     }
   }
 
@@ -319,6 +408,8 @@ class AccountStore {
       mode: 'anonymous',
       loading: false,
       accountEmpty: false,
+      expiries: noExpiries,
+      emptiedByExpiry: false,
     };
     for (const listener of this.listeners) listener();
   }
@@ -340,12 +431,12 @@ async function writeDiff(
   remote: RemoteBackend,
   previous: PersistedState,
   next: PersistedState,
-): Promise<void> {
+): Promise<WatchlistPayload | null> {
   if (previous.settings !== next.settings) {
     await remote.saveSettings(next.settings);
   }
 
-  if (previous.symbols === next.symbols) return;
+  if (previous.symbols === next.symbols) return null;
 
   const before = new Set(previous.symbols);
   const after = new Set(next.symbols);
@@ -353,16 +444,15 @@ async function writeDiff(
   const removed = previous.symbols.filter((s) => !after.has(s));
 
   if (added.length === 1 && removed.length === 0) {
-    await remote.addWatchlistSymbol(added[0]!);
-    return;
+    return remote.addWatchlistSymbol(added[0]!);
   }
   if (removed.length === 1 && added.length === 0) {
-    await remote.removeWatchlistSymbol(removed[0]!);
-    return;
+    return remote.removeWatchlistSymbol(removed[0]!);
   }
   if (added.length > 0 || removed.length > 0) {
-    await remote.replaceWatchlist(next.symbols);
+    return remote.replaceWatchlist(next.symbols);
   }
+  return null;
 }
 
 function message(error: unknown): string {

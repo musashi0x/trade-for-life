@@ -10,6 +10,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/labstack/echo/v4"
 
@@ -38,12 +39,17 @@ type Store interface {
 type Options struct {
 	Store  Store
 	Logger *slog.Logger
+	// Retention is the watchlist expiry window, zero when rows never expire. The handlers
+	// turn it into a per-row expiresAt so the web app does not need its own copy of the
+	// window: one number configured in one place cannot drift from what the sweep uses.
+	Retention time.Duration
 }
 
 // Handlers serves the authenticated endpoints.
 type Handlers struct {
-	store  Store
-	logger *slog.Logger
+	store     Store
+	logger    *slog.Logger
+	retention time.Duration
 }
 
 // New builds the handlers.
@@ -51,7 +57,7 @@ func New(opts Options) *Handlers {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
-	return &Handlers{store: opts.Store, logger: opts.Logger}
+	return &Handlers{store: opts.Store, logger: opts.Logger, retention: opts.Retention}
 }
 
 // Register mounts the endpoints. The group is expected to already carry the auth
@@ -83,8 +89,14 @@ type WatchlistResponse struct {
 // direction. The web app's watchlist table renders an inline direction
 // select; the settings page also uses this shape for its direction table.
 type WatchlistResponseRow struct {
-	Symbol            string `json:"symbol"`
-	TelegramDirection string `json:"telegramDirection"`
+	Symbol            string    `json:"symbol"`
+	TelegramDirection string    `json:"telegramDirection"`
+	CreatedAt         time.Time `json:"createdAt"`
+	// ExpiresAt is when the retention sweep will delete this row, and null when retention is
+	// off. Computed here rather than in the browser so the window lives in one place: a
+	// client deriving it from its own copy would show a countdown that disagrees with the
+	// sweep the moment the two configurations differ.
+	ExpiresAt *time.Time `json:"expiresAt"`
 }
 
 // SettingsResponse is the shape of the settings endpoints.
@@ -101,20 +113,11 @@ func (h *Handlers) GetWatchlist(c echo.Context) error {
 		return err
 	}
 
-	rows, err := h.store.WatchlistWithDirection(c.Request().Context(), owner)
+	resp, err := h.watchlistResponse(c.Request().Context(), owner)
 	if err != nil {
 		return httpx.Internal(err)
 	}
-	symbols := make([]string, 0, len(rows))
-	respRows := make([]WatchlistResponseRow, 0, len(rows))
-	for _, r := range rows {
-		symbols = append(symbols, r.Symbol)
-		respRows = append(respRows, WatchlistResponseRow{
-			Symbol:            r.Symbol,
-			TelegramDirection: r.TelegramDirection,
-		})
-	}
-	return c.JSON(http.StatusOK, watchlistResponseFull(symbols, respRows))
+	return c.JSON(http.StatusOK, resp)
 }
 
 type replaceWatchlistRequest struct {
@@ -149,7 +152,12 @@ func (h *Handlers) ReplaceWatchlist(c echo.Context) error {
 	if err := h.store.ReplaceWatchlist(c.Request().Context(), owner, symbols); err != nil {
 		return httpx.Internal(err)
 	}
-	return c.JSON(http.StatusOK, watchlistResponse(symbols))
+
+	resp, err := h.watchlistResponse(c.Request().Context(), owner)
+	if err != nil {
+		return httpx.Internal(err)
+	}
+	return c.JSON(http.StatusOK, resp)
 }
 
 func (h *Handlers) AddWatchlistSymbol(c echo.Context) error {
@@ -176,11 +184,11 @@ func (h *Handlers) AddWatchlistSymbol(c echo.Context) error {
 			WithDetail("max", account.WatchlistMaxSymbols)
 	}
 
-	symbols, err := h.store.Watchlist(c.Request().Context(), owner)
+	resp, err := h.watchlistResponse(c.Request().Context(), owner)
 	if err != nil {
 		return httpx.Internal(err)
 	}
-	return c.JSON(http.StatusOK, watchlistResponse(symbols))
+	return c.JSON(http.StatusOK, resp)
 }
 
 // RemoveWatchlistSymbol deletes a symbol from the caller's own watchlist.
@@ -203,11 +211,11 @@ func (h *Handlers) RemoveWatchlistSymbol(c echo.Context) error {
 		return httpx.Internal(err)
 	}
 
-	symbols, err := h.store.Watchlist(c.Request().Context(), owner)
+	resp, err := h.watchlistResponse(c.Request().Context(), owner)
 	if err != nil {
 		return httpx.Internal(err)
 	}
-	return c.JSON(http.StatusOK, watchlistResponse(symbols))
+	return c.JSON(http.StatusOK, resp)
 }
 
 func (h *Handlers) GetSettings(c echo.Context) error {
@@ -254,35 +262,49 @@ func (h *Handlers) SaveSettings(c echo.Context) error {
 	return c.JSON(http.StatusOK, SettingsResponse{Settings: saved, Saved: true})
 }
 
-func watchlistResponse(symbols []string) WatchlistResponse {
-	if symbols == nil {
-		symbols = []string{}
+// watchlistResponse reads the caller's watchlist and renders it.
+//
+// Every watchlist endpoint answers with this, including the writes. They used to return the
+// symbol list alone with an empty Rows, which was cheaper by one query and meant a client
+// could not refresh a row's expiry from the response to the request that just changed it —
+// re-adding a symbol is how a user keeps it, so the write is exactly when the new expiry
+// matters.
+//
+// Symbols is the legacy flat list, kept in sync with Rows so a UI that only reads it keeps
+// working.
+func (h *Handlers) watchlistResponse(ctx context.Context, owner string) (WatchlistResponse, error) {
+	rows, err := h.store.WatchlistWithDirection(ctx, owner)
+	if err != nil {
+		return WatchlistResponse{}, err
 	}
+
+	symbols := make([]string, 0, len(rows))
+	respRows := make([]WatchlistResponseRow, 0, len(rows))
+	for _, r := range rows {
+		symbols = append(symbols, r.Symbol)
+		respRows = append(respRows, WatchlistResponseRow{
+			Symbol:            r.Symbol,
+			TelegramDirection: r.TelegramDirection,
+			CreatedAt:         r.CreatedAt.Time,
+			ExpiresAt:         h.expiresAt(r.CreatedAt.Time),
+		})
+	}
+
 	return WatchlistResponse{
 		Symbols: symbols,
-		Rows:    []WatchlistResponseRow{},
+		Rows:    respRows,
 		Count:   len(symbols),
 		Max:     account.WatchlistMaxSymbols,
-	}
+	}, nil
 }
 
-// watchlistResponseFull is the GetWatchlist response shape: the legacy
-// Symbols slice for the list renderer plus the per-symbol Rows with
-// Telegram direction for the settings page. The two are kept in sync so
-// a UI that only reads Symbols keeps working.
-func watchlistResponseFull(symbols []string, rows []WatchlistResponseRow) WatchlistResponse {
-	if symbols == nil {
-		symbols = []string{}
+// expiresAt is when a row added at created will be swept, or nil when nothing expires.
+func (h *Handlers) expiresAt(created time.Time) *time.Time {
+	if h.retention <= 0 {
+		return nil
 	}
-	if rows == nil {
-		rows = []WatchlistResponseRow{}
-	}
-	return WatchlistResponse{
-		Symbols: symbols,
-		Rows:    rows,
-		Count:   len(symbols),
-		Max:     account.WatchlistMaxSymbols,
-	}
+	expires := created.Add(h.retention)
+	return &expires
 }
 
 // validationError renders a field-level rejection through the envelope, naming the field so

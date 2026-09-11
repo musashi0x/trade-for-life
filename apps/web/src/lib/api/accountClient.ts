@@ -1,3 +1,5 @@
+import type { WatchlistRow } from '@trade-for-life/contracts';
+
 import type { ScannerSettings } from '@/types';
 import { ApiError, API_BASE_URL, retryDelayMs, type TokenSource } from './marketData';
 
@@ -8,6 +10,13 @@ export type { TokenSource };
 /** `GET /v1/watchlist` and every write that returns the resulting list. */
 export interface WatchlistResponse {
   symbols: string[];
+  /**
+   * The same symbols with their per-row detail: Telegram direction, when the row was added,
+   * and when the retention sweep will delete it. Every watchlist endpoint answers with this,
+   * including the writes, so a client can refresh a row's expiry from the response to the
+   * request that just changed it.
+   */
+  rows: WatchlistRow[];
   count: number;
   /** The server's cap. Read from the response rather than hardcoded, so the two cannot drift. */
   max: number;

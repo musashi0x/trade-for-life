@@ -13,7 +13,7 @@ import (
 
 const addWatchlistSymbol = `-- name: AddWatchlistSymbol :exec
 INSERT INTO watchlists (clerk_user_id, symbol) VALUES ($1, $2)
-ON CONFLICT (clerk_user_id, symbol) DO NOTHING
+ON CONFLICT (clerk_user_id, symbol) DO UPDATE SET created_at = NOW()
 `
 
 type AddWatchlistSymbolParams struct {
@@ -21,9 +21,28 @@ type AddWatchlistSymbolParams struct {
 	Symbol      string
 }
 
+// Adding a symbol already on the watchlist keeps the row and moves its clock.
+//
+// DO UPDATE rather than DO NOTHING because created_at is what the retention sweep measures,
+// so re-adding a symbol is how a user keeps it. The list content, its ordering, and the row
+// itself are unchanged either way; only the timestamp moves, which is why the add stays a
+// no-op from the caller's point of view.
 func (q *Queries) AddWatchlistSymbol(ctx context.Context, arg AddWatchlistSymbolParams) error {
 	_, err := q.db.Exec(ctx, addWatchlistSymbol, arg.ClerkUserID, arg.Symbol)
 	return err
+}
+
+const countWatchlistRowsOlderThan = `-- name: CountWatchlistRowsOlderThan :one
+SELECT COUNT(*) FROM watchlists WHERE created_at < $1
+`
+
+// Counts what a sweep would delete without deleting it, for the dry-run pass that sizes the
+// first production run.
+func (q *Queries) CountWatchlistRowsOlderThan(ctx context.Context, cutoff pgtype.Timestamptz) (int64, error) {
+	row := q.db.QueryRow(ctx, countWatchlistRowsOlderThan, cutoff)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
 }
 
 const countWatchlistSymbols = `-- name: CountWatchlistSymbols :one
@@ -35,6 +54,37 @@ func (q *Queries) CountWatchlistSymbols(ctx context.Context, clerkUserID string)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
+}
+
+const deleteWatchlistRowsOlderThan = `-- name: DeleteWatchlistRowsOlderThan :execrows
+DELETE FROM watchlists
+WHERE (clerk_user_id, symbol) IN (
+    SELECT expired.clerk_user_id, expired.symbol FROM watchlists AS expired
+    WHERE expired.created_at < $1
+    ORDER BY expired.created_at
+    LIMIT $2
+)
+`
+
+type DeleteWatchlistRowsOlderThanParams struct {
+	Cutoff    pgtype.Timestamptz
+	BatchSize int32
+}
+
+// The retention sweep, one bounded batch at a time.
+//
+// An unbounded DELETE over an expired set would hold row locks across all of it while ingest
+// is reading the same table to reconcile subscriptions. Oldest first so each batch stays
+// contiguous in watchlists_created_at_idx.
+//
+// The row-value IN keeps the batch limit meaningful: watchlists is keyed by
+// (clerk_user_id, symbol) and has no surrogate id, so the subquery selects the pair.
+func (q *Queries) DeleteWatchlistRowsOlderThan(ctx context.Context, arg DeleteWatchlistRowsOlderThanParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteWatchlistRowsOlderThan, arg.Cutoff, arg.BatchSize)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const isWatchlistSymbol = `-- name: IsWatchlistSymbol :one
@@ -155,4 +205,17 @@ type RemoveWatchlistSymbolParams struct {
 func (q *Queries) RemoveWatchlistSymbol(ctx context.Context, arg RemoveWatchlistSymbolParams) error {
 	_, err := q.db.Exec(ctx, removeWatchlistSymbol, arg.ClerkUserID, arg.Symbol)
 	return err
+}
+
+const tryWatchlistRetentionLock = `-- name: TryWatchlistRetentionLock :one
+SELECT pg_try_advisory_xact_lock($1::BIGINT)
+`
+
+// Taken by the sweep so that several API replicas running the same ticker do not delete the
+// same rows at once. Transaction-scoped, so a replica that dies mid-sweep releases it.
+func (q *Queries) TryWatchlistRetentionLock(ctx context.Context, lockKey int64) (bool, error) {
+	row := q.db.QueryRow(ctx, tryWatchlistRetentionLock, lockKey)
+	var pg_try_advisory_xact_lock bool
+	err := row.Scan(&pg_try_advisory_xact_lock)
+	return pg_try_advisory_xact_lock, err
 }

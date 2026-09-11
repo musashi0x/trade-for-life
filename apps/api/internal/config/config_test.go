@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/config"
 )
@@ -206,5 +207,79 @@ func TestRequireAuthNeedsClerkConfigured(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "CLERK_SECRET_KEY") {
 		t.Errorf("error does not mention CLERK_SECRET_KEY: %v", err)
+	}
+}
+
+// Unset is the off switch, and it is what an upgrade gets. The rest of the table is the
+// blast radius of a typo: everything that is not a valid non-negative duration must be
+// refused rather than rounded down to "delete everything".
+func TestWatchlistRetentionParsing(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		want    time.Duration
+		wantErr bool
+	}{
+		{name: "unset means no expiry", raw: "", want: 0},
+		{name: "the recommended production window", raw: "168h", want: 7 * 24 * time.Hour},
+		{name: "a compressed window for staging", raw: "2h", want: 2 * time.Hour},
+		{name: "explicit zero is disabled, not an error", raw: "0s", want: 0},
+		{name: "a negative window would delete everything", raw: "-1h", wantErr: true},
+		{name: "a bare number is not a duration", raw: "7", wantErr: true},
+		{name: "days are not a Go duration unit", raw: "7d", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setValid(t)
+			t.Setenv("WATCHLIST_RETENTION", tt.raw)
+
+			cfg, err := config.Load("api")
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("Load() = nil error for %q, want a refusal", tt.raw)
+				}
+				if !strings.Contains(err.Error(), "WATCHLIST_RETENTION") {
+					t.Errorf("error does not name the variable: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() = %v, want no error", err)
+			}
+			if cfg.WatchlistRetention != tt.want {
+				t.Errorf("WatchlistRetention = %v, want %v", cfg.WatchlistRetention, tt.want)
+			}
+		})
+	}
+}
+
+func TestWatchlistRetentionDryRun(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{name: "unset is a real sweep", raw: "", want: false},
+		{name: "true counts without deleting", raw: "true", want: true},
+		{name: "case does not matter", raw: "TRUE", want: true},
+		{name: "anything else is a real sweep", raw: "yes", want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setValid(t)
+			t.Setenv("WATCHLIST_RETENTION", "168h")
+			t.Setenv("WATCHLIST_RETENTION_DRY_RUN", tt.raw)
+
+			cfg, err := config.Load("api")
+			if err != nil {
+				t.Fatalf("Load() = %v, want no error", err)
+			}
+			if cfg.WatchlistRetentionDryRun != tt.want {
+				t.Errorf("WatchlistRetentionDryRun = %v, want %v",
+					cfg.WatchlistRetentionDryRun, tt.want)
+			}
+		})
 	}
 }

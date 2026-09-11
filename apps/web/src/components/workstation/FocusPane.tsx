@@ -6,12 +6,7 @@ import { TIMEFRAMES, compareTimeframes } from '@/lib/timeframes';
 import { useKlineHistory } from '@/hooks/useKlineHistory';
 import { ribbonLineColor } from '@/lib/ui/ribbonHistory';
 import { binanceUrl, tradingViewUrl } from '@/lib/scanner/results';
-import {
-  ageColor,
-  formatAge,
-  formatChange,
-  formatPrice,
-} from '@/lib/ui/format';
+import { ageColor, formatAge, formatChange, formatPrice } from '@/lib/ui/format';
 import {
   buildVerdict,
   confirmationTag,
@@ -20,6 +15,7 @@ import {
   stateColor,
   stateLabel,
 } from '@/lib/ui/ladder';
+import { Skeleton } from '../ui/Skeleton';
 import { RibbonChart } from './RibbonChart';
 import { TimeframeLadder } from './TimeframeLadder';
 
@@ -35,14 +31,20 @@ export interface FocusPaneProps {
   pendingSymbol?: string | null;
   /** Cache-first candle reader, used for the ribbon chart. */
   loadCandles: (symbol: string, timeframe: Timeframe) => Promise<Candle[]>;
+  /** First sweep still running with nothing to focus yet. */
+  loading?: boolean;
 }
 
 /**
  * Right column: answers “is this real?” for the focused symbol without leaving
  * the workstation — ribbon chart, agreement ladder, verdict, and chart links.
  */
-export function FocusPane({ row, pendingSymbol = null, ...rest }: FocusPaneProps) {
+export function FocusPane({ row, pendingSymbol = null, loading = false, ...rest }: FocusPaneProps) {
   if (!row) {
+    // Nothing to focus during the first sweep is a wait, not a prompt — telling the user
+    // to "select a row" before any row exists asks for something they cannot do yet.
+    if (loading && !pendingSymbol) return <FocusPaneSkeleton />;
+
     return (
       <aside className="flex h-full min-h-0 flex-col border-l border-[var(--color-border-subtle)] bg-[var(--color-panel)]">
         <div className="flex flex-1 items-center justify-center px-6 text-center text-[12px] leading-relaxed text-[var(--color-text-faint)]">
@@ -65,13 +67,49 @@ export function FocusPane({ row, pendingSymbol = null, ...rest }: FocusPaneProps
   return <FocusBody key={row.symbol} row={row} {...rest} />;
 }
 
+/** Header, ladder, and chart boxes at their real sizes while the first sweep runs. */
+function FocusPaneSkeleton() {
+  return (
+    <aside
+      role="status"
+      aria-busy="true"
+      aria-label="Loading focus pane"
+      className="flex h-full min-h-0 flex-col border-l border-[var(--color-border-subtle)] bg-[var(--color-panel)]"
+    >
+      <header className="shrink-0 border-b border-[var(--color-border-subtle)] px-4 py-3">
+        <div className="flex items-baseline gap-2">
+          <Skeleton className="h-5 w-20" />
+          <Skeleton className="h-3 w-10" />
+        </div>
+        <div className="mt-2 flex items-baseline gap-2">
+          <Skeleton className="h-4 w-24" />
+          <Skeleton className="h-3 w-14" />
+          <Skeleton className="h-4 w-16" />
+        </div>
+        <div className="mt-3 flex gap-1">
+          {TIMEFRAMES.map((tf) => (
+            <Skeleton key={tf} className="h-8 flex-1" />
+          ))}
+        </div>
+        <Skeleton className="mt-3 h-3 w-40" />
+      </header>
+
+      <div className="flex-1 px-4 py-3">
+        <Skeleton className="h-37 w-full" />
+        <Skeleton className="mt-3 h-3 w-3/4" />
+        <Skeleton className="mt-2 h-3 w-1/2" />
+      </div>
+    </aside>
+  );
+}
+
 function FocusBody({
   row,
   settings,
   watched,
   onToggleWatch,
   loadCandles,
-}: Omit<FocusPaneProps, 'row' | 'pendingSymbol'> & { row: ScanResult }) {
+}: Omit<FocusPaneProps, 'row' | 'pendingSymbol' | 'loading'> & { row: ScanResult }) {
   const tag = confirmationTag(row.mtf);
   const dirColor = rowDirectionColor(row);
   const analysis = primaryAnalysis(row, settings.anchorTimeframe);
@@ -95,8 +133,7 @@ function FocusBody({
       ? `${(chartAnalysis.emaDistance * 100).toFixed(2)}%`
       : null;
 
-  const age =
-    row.mtf?.freshestCandlesSinceAlignment ?? row.freshestCandlesSinceAlignment ?? null;
+  const age = row.mtf?.freshestCandlesSinceAlignment ?? row.freshestCandlesSinceAlignment ?? null;
   const spreadPct =
     analysis && Number.isFinite(analysis.emaDistance)
       ? (analysis.emaDistance * 100).toFixed(2)
@@ -118,10 +155,7 @@ function FocusBody({
               <span
                 className="mono text-[12px] tabular"
                 style={{
-                  color:
-                    row.priceChangePercent24h >= 0
-                      ? 'var(--color-up)'
-                      : 'var(--color-down)',
+                  color: row.priceChangePercent24h >= 0 ? 'var(--color-up)' : 'var(--color-down)',
                 }}
               >
                 {formatChange(row.priceChangePercent24h)}
@@ -179,9 +213,7 @@ function FocusBody({
                       active
                         ? undefined
                         : {
-                            color: enabled
-                              ? 'var(--color-text-dim)'
-                              : 'var(--color-text-ghost)',
+                            color: enabled ? 'var(--color-text-dim)' : 'var(--color-text-ghost)',
                           }
                     }
                   >
@@ -248,9 +280,7 @@ function FocusBody({
               const candles = a?.alignment.candlesSinceAlignment;
               const saturated = a?.alignment.saturated ?? false;
               const spread =
-                a && !a.insufficientHistory
-                  ? `${(a.emaDistance * 100).toFixed(2)}%`
-                  : '—';
+                a && !a.insufficientHistory ? `${(a.emaDistance * 100).toFixed(2)}%` : '—';
 
               return (
                 <li
@@ -260,9 +290,7 @@ function FocusBody({
                   <span
                     className="mono text-[11px] font-semibold"
                     style={{
-                      color: atOrAbove
-                        ? 'var(--color-text-strong)'
-                        : 'var(--color-text-ghost)',
+                      color: atOrAbove ? 'var(--color-text-strong)' : 'var(--color-text-ghost)',
                     }}
                   >
                     {tf}
@@ -273,9 +301,7 @@ function FocusBody({
                   <span
                     className="mono text-right text-[10.5px]"
                     style={{
-                      color: a?.inTouchBand
-                        ? 'var(--color-warn)'
-                        : 'var(--color-text-dim)',
+                      color: a?.inTouchBand ? 'var(--color-warn)' : 'var(--color-text-dim)',
                     }}
                   >
                     {spread}
@@ -284,9 +310,7 @@ function FocusBody({
                     className="mono text-right text-[10.5px]"
                     style={{ color: ageColor(candles) }}
                   >
-                    {a && !a.insufficientHistory
-                      ? formatAge(candles, saturated)
-                      : '—'}
+                    {a && !a.insufficientHistory ? formatAge(candles, saturated) : '—'}
                   </span>
                 </li>
               );

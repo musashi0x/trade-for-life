@@ -1,12 +1,16 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useMemo, useState, useSyncExternalStore } from 'react';
 import type { Candle, ScanResult, ScannerSettings, Timeframe } from '@/types';
 import { sortResults } from '@/lib/scanner/results';
 import { formatChange, formatPrice, formatVolume } from '@/lib/ui/format';
 import { primaryAnalysis, rowDirectionColor } from '@/lib/ui/ladder';
+import { expiringSoon, noExpiries, remainingLabel, type ExpiryMap } from '@/lib/watchlist/expiry';
+
+const MINUTE_MS = 60 * 1000;
 import { TrendBadge } from '../TrendBadge';
 import { Select, type SelectOption } from '../ui/Select';
+import { Skeleton } from '../ui/Skeleton';
 import { RibbonChart } from './RibbonChart';
 import { RibbonSpark } from './RibbonSpark';
 
@@ -26,6 +30,15 @@ const directionOptions: readonly SelectOption<DirectionFilter>[] = [
  */
 const ROW_CANDLES = 60;
 
+/**
+ * Shared by the header, the rows, and the loading skeleton — they are one table, and a
+ * column list that drifts between them is a misaligned header.
+ */
+const ROW_GRID = '18px 88px 82px 58px 58px 80px minmax(200px,1.5fr) minmax(140px,1fr)';
+
+/** Placeholder rows drawn during the first sweep. Enough to fill a short viewport. */
+const SKELETON_ROWS = 8;
+
 export type ListTab = 'confirmed' | 'forming' | 'watch' | 'all';
 
 const TABS: { id: ListTab; label: string }[] = [
@@ -43,12 +56,16 @@ export function ResultList({
   results,
   knownResults,
   watchlist,
+  watchlistExpiries = noExpiries,
+  emptiedByExpiry = false,
   settings,
   selectedSymbol,
   onSelect,
   onToggleWatch,
+  onKeepWatch,
   peekCandles,
   progressNote,
+  loading = false,
 }: {
   /** Forming screener rows (confirmed + unconfirmed). */
   results: ScanResult[];
@@ -58,15 +75,34 @@ export function ResultList({
    */
   knownResults: ScanResult[];
   watchlist: string[];
+  /**
+   * When each watched symbol will be swept, for the rows that expire at all. Empty when
+   * nothing expires, which is both the default server configuration and every anonymous
+   * watchlist, so the countdown simply does not render.
+   */
+  watchlistExpiries?: ExpiryMap;
+  /**
+   * True when this account's watchlist went empty while its rows were expiring, so the empty
+   * state can say what happened instead of implying nothing was ever added.
+   */
+  emptiedByExpiry?: boolean;
   settings: ScannerSettings;
   selectedSymbol: string | null;
   onSelect: (symbol: string) => void;
   onToggleWatch: (symbol: string) => void;
+  /** Resets a row's retention clock. Absent when nothing expires. */
+  onKeepWatch?: (symbol: string) => void;
   /** Cached candles for a row's sparkline. Never fetches — see `useScanner.peekCandles`. */
   peekCandles: (symbol: string, timeframe: Timeframe) => Candle[] | null;
   /** Footer counts from the latest scan cycle. */
   progressNote?: string;
+  /**
+   * First sweep still running with nothing classified yet. Only gates the placeholder —
+   * once any row exists the list shows it, because a partial sweep is real data.
+   */
+  loading?: boolean;
 }) {
+  const now = useMinuteClock();
   const [tab, setTab] = useState<ListTab>('confirmed');
   const [freshMax, setFreshMax] = useState<number | null>(null);
   const [search, setSearch] = useState('');
@@ -132,8 +168,7 @@ export function ResultList({
 
     if (freshMax !== null) {
       list = list.filter((r) => {
-        const age =
-          r.mtf?.freshestCandlesSinceAlignment ?? r.freshestCandlesSinceAlignment;
+        const age = r.mtf?.freshestCandlesSinceAlignment ?? r.freshestCandlesSinceAlignment;
         return age !== null && age !== undefined && age <= freshMax;
       });
     }
@@ -201,10 +236,7 @@ export function ResultList({
 
       <div
         className="grid shrink-0 items-center gap-2 border-b border-[var(--color-border-subtle)] bg-[var(--color-panel)] px-3 py-1.5 text-[9px] font-semibold tracking-[0.1em] text-[var(--color-text-dim)]"
-        style={{
-          gridTemplateColumns:
-            '18px 88px 82px 58px 58px 80px minmax(200px,1.5fr) minmax(140px,1fr)',
-        }}
+        style={{ gridTemplateColumns: ROW_GRID }}
       >
         <span />
         <span>SYMBOL</span>
@@ -216,10 +248,16 @@ export function ResultList({
         <span>MULTI-TF</span>
       </div>
 
-      <ul className="min-h-0 flex-1 overflow-y-auto">
-        {rows.length === 0 ? (
+      <ul className="min-h-0 flex-1 overflow-y-auto" aria-busy={loading && rows.length === 0}>
+        {rows.length === 0 && loading ? (
+          // "No pairs match" during the first sweep reads as a verdict on an empty market
+          // rather than on an unfinished scan. Skeleton rows say "not yet" instead.
+          Array.from({ length: SKELETON_ROWS }, (_, i) => <ResultRowSkeleton key={i} />)
+        ) : rows.length === 0 ? (
           <li className="px-4 py-10 text-center text-[12px] text-[var(--color-text-faint)]">
-            No pairs match. {progressNote ?? 'Try another tab or clear filters.'}
+            {tab === 'watch' && watchlist.length === 0 && emptiedByExpiry
+              ? 'Your watched symbols expired and were removed. Add them again from the screener; re-adding a symbol resets its clock.'
+              : `No pairs match. ${progressNote ?? 'Try another tab or clear filters.'}`}
           </li>
         ) : (
           rows.map((row) => (
@@ -231,6 +269,11 @@ export function ResultList({
               selected={selectedSymbol === row.symbol}
               onSelect={() => onSelect(row.symbol)}
               onToggleWatch={() => onToggleWatch(row.symbol)}
+              // Only on the watchlist tab: a countdown next to a screener row the user has
+              // not watched would be reporting on someone else's clock.
+              expiresAt={tab === 'watch' ? (watchlistExpiries[row.symbol] ?? null) : null}
+              now={now}
+              onKeep={onKeepWatch ? () => onKeepWatch(row.symbol) : undefined}
               peekCandles={peekCandles}
             />
           ))
@@ -246,6 +289,34 @@ export function ResultList({
   );
 }
 
+/**
+ * One placeholder row on the real row's grid.
+ *
+ * Heights are the rendered heights of the cells they stand for (a 20px sparkline, an 11px
+ * numeric line), so the list does not resize when the first cycle lands.
+ */
+function ResultRowSkeleton() {
+  return (
+    <li
+      aria-hidden="true"
+      className="grid items-center gap-2 border-b border-[var(--color-hairline)] px-3 py-1.5"
+      style={{ gridTemplateColumns: ROW_GRID }}
+    >
+      <Skeleton className="h-3 w-3" />
+      <span className="flex flex-col gap-1">
+        <Skeleton className="h-3 w-14" />
+        <Skeleton className="h-2 w-8" />
+      </span>
+      <Skeleton className="ml-auto h-3 w-14" />
+      <Skeleton className="ml-auto h-3 w-10" />
+      <Skeleton className="ml-auto h-3 w-10" />
+      <Skeleton className="h-5 w-18" />
+      <Skeleton className="h-4 w-28" />
+      <Skeleton className="h-4 w-20" />
+    </li>
+  );
+}
+
 function ResultRow({
   row,
   settings,
@@ -253,6 +324,9 @@ function ResultRow({
   selected,
   onSelect,
   onToggleWatch,
+  expiresAt,
+  now = 0,
+  onKeep,
   peekCandles,
 }: {
   row: ScanResult;
@@ -261,6 +335,11 @@ function ResultRow({
   selected: boolean;
   onSelect: () => void;
   onToggleWatch: () => void;
+  /** When this row will be swept, or null when it does not expire. */
+  expiresAt?: string | null;
+  /** Wall clock from the list's shared ticker; 0 before the first client tick. */
+  now?: number;
+  onKeep?: () => void;
   peekCandles: (symbol: string, timeframe: Timeframe) => Candle[] | null;
 }) {
   const analysis = primaryAnalysis(row, settings.anchorTimeframe);
@@ -276,10 +355,7 @@ function ResultRow({
         'grid items-center gap-2 border-b border-[var(--color-hairline)] px-3 py-1.5 transition-colors',
         selected ? 'bg-[var(--color-row-sel)]' : 'hover:bg-[var(--color-row-hover)]',
       ].join(' ')}
-      style={{
-        gridTemplateColumns:
-          '18px 88px 82px 58px 58px 80px minmax(200px,1.5fr) minmax(140px,1fr)',
-      }}
+      style={{ gridTemplateColumns: ROW_GRID }}
     >
       <button
         type="button"
@@ -296,17 +372,24 @@ function ResultRow({
         {watched ? '★' : '☆'}
       </button>
 
-      <button
-        type="button"
-        onClick={onSelect}
-        className="min-w-0 text-left"
-        aria-current={selected ? 'true' : undefined}
-      >
-        <span className="mono block truncate text-[12px] font-semibold text-[var(--color-text-primary)]">
-          {row.baseAsset}
-        </span>
-        <span className="mono text-[9px] text-[var(--color-text-faint)]">{row.quoteAsset}</span>
-      </button>
+      {/* One grid cell: the badge sits beside the symbol rather than in a column of its own,
+          so a row without an expiry keeps the same column alignment as every other row. */}
+      <span className="flex min-w-0 items-center gap-1.5">
+        <button
+          type="button"
+          onClick={onSelect}
+          className="min-w-0 text-left"
+          aria-current={selected ? 'true' : undefined}
+        >
+          <span className="mono block truncate text-[12px] font-semibold text-[var(--color-text-primary)]">
+            {row.baseAsset}
+          </span>
+          <span className="mono text-[9px] text-[var(--color-text-faint)]">{row.quoteAsset}</span>
+        </button>
+        {expiresAt ? (
+          <ExpiryBadge expiresAt={expiresAt} symbol={row.symbol} now={now} onKeep={onKeep} />
+        ) : null}
+      </span>
 
       <button
         type="button"
@@ -321,8 +404,7 @@ function ResultRow({
         onClick={onSelect}
         className="mono text-right text-[11px] tabular"
         style={{
-          color:
-            row.priceChangePercent24h >= 0 ? 'var(--color-up)' : 'var(--color-down)',
+          color: row.priceChangePercent24h >= 0 ? 'var(--color-up)' : 'var(--color-down)',
         }}
       >
         {formatChange(row.priceChangePercent24h)}
@@ -404,5 +486,86 @@ function ResultRow({
         )}
       </button>
     </li>
+  );
+}
+
+/**
+ * How long a watched row has before the retention sweep deletes it, and the one click that
+ * resets that clock.
+ *
+ * Rendered only on the watchlist tab and only while the server says the row expires, so a
+ * deployment with retention off shows nothing at all rather than an empty column.
+ */
+function ExpiryBadge({
+  expiresAt,
+  symbol,
+  now,
+  onKeep,
+}: {
+  expiresAt: string;
+  symbol: string;
+  now: number;
+  onKeep?: () => void;
+}) {
+  // Zero until the list's clock has ticked on the client. Rendering nothing for that first
+  // frame keeps the server and client markup identical, which a wall clock read during
+  // render would not.
+  if (now === 0) return null;
+
+  const label = remainingLabel(expiresAt, now);
+  if (!label) return null;
+
+  const soon = expiringSoon(expiresAt, now);
+  const title = `Expires ${new Date(expiresAt).toLocaleString()}`;
+
+  if (!onKeep) {
+    return (
+      <span
+        title={title}
+        className="mono text-[9px] text-[var(--color-text-faint)]"
+        style={soon ? { color: 'var(--color-warn)' } : undefined}
+      >
+        {label}
+      </span>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={onKeep}
+      title={`${title}. Click to keep ${symbol}.`}
+      aria-label={`Keep ${symbol}; expires in ${label}`}
+      className="mono rounded border border-[var(--color-border-subtle)] px-1 py-0.5 text-[9px] text-[var(--color-text-faint)] hover:text-[var(--color-text-primary)]"
+      style={soon ? { color: 'var(--color-warn)' } : undefined}
+    >
+      {label}
+    </button>
+  );
+}
+
+/**
+ * Wall clock for the expiry labels, ticking once a minute.
+ *
+ * A minute rather than a second because the sweep runs hourly and the labels are coarse: a
+ * faster tick would re-render the list to show the same text. Read through
+ * useSyncExternalStore because a clock is external state — the snapshot is floored to the
+ * minute so it is stable between ticks, and the server snapshot is zero so the first client
+ * render matches the markup that was sent.
+ */
+const minuteClock = {
+  subscribe(onChange: () => void): () => void {
+    const id = setInterval(onChange, MINUTE_MS);
+    return () => clearInterval(id);
+  },
+  getSnapshot: (): number => Math.floor(Date.now() / MINUTE_MS) * MINUTE_MS,
+  getServerSnapshot: (): number => 0,
+};
+
+function useMinuteClock(): number {
+  return useSyncExternalStore(
+    minuteClock.subscribe,
+    minuteClock.getSnapshot,
+    minuteClock.getServerSnapshot,
   );
 }
