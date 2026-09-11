@@ -29,9 +29,15 @@ LEFT JOIN telegram_watchlist_direction d
 WHERE w.clerk_user_id = $1
 ORDER BY w.symbol;
 
+-- Adding a symbol already on the watchlist keeps the row and moves its clock.
+--
+-- DO UPDATE rather than DO NOTHING because created_at is what the retention sweep measures,
+-- so re-adding a symbol is how a user keeps it. The list content, its ordering, and the row
+-- itself are unchanged either way; only the timestamp moves, which is why the add stays a
+-- no-op from the caller's point of view.
 -- name: AddWatchlistSymbol :exec
 INSERT INTO watchlists (clerk_user_id, symbol) VALUES ($1, $2)
-ON CONFLICT (clerk_user_id, symbol) DO NOTHING;
+ON CONFLICT (clerk_user_id, symbol) DO UPDATE SET created_at = NOW();
 
 -- name: RemoveWatchlistSymbol :exec
 DELETE FROM watchlists WHERE clerk_user_id = $1 AND symbol = $2;
@@ -46,3 +52,30 @@ SELECT COUNT(*) FROM watchlists WHERE clerk_user_id = $1;
 -- symbol would silently never fire, so the API refuses the request.
 SELECT symbol FROM watchlists
 WHERE clerk_user_id = $1 AND symbol = $2;
+
+-- The retention sweep, one bounded batch at a time.
+--
+-- An unbounded DELETE over an expired set would hold row locks across all of it while ingest
+-- is reading the same table to reconcile subscriptions. Oldest first so each batch stays
+-- contiguous in watchlists_created_at_idx.
+--
+-- The row-value IN keeps the batch limit meaningful: watchlists is keyed by
+-- (clerk_user_id, symbol) and has no surrogate id, so the subquery selects the pair.
+-- name: DeleteWatchlistRowsOlderThan :execrows
+DELETE FROM watchlists
+WHERE (clerk_user_id, symbol) IN (
+    SELECT expired.clerk_user_id, expired.symbol FROM watchlists AS expired
+    WHERE expired.created_at < sqlc.arg(cutoff)
+    ORDER BY expired.created_at
+    LIMIT sqlc.arg(batch_size)
+);
+
+-- Counts what a sweep would delete without deleting it, for the dry-run pass that sizes the
+-- first production run.
+-- name: CountWatchlistRowsOlderThan :one
+SELECT COUNT(*) FROM watchlists WHERE created_at < sqlc.arg(cutoff);
+
+-- Taken by the sweep so that several API replicas running the same ticker do not delete the
+-- same rows at once. Transaction-scoped, so a replica that dies mid-sweep releases it.
+-- name: TryWatchlistRetentionLock :one
+SELECT pg_try_advisory_xact_lock(sqlc.arg(lock_key)::BIGINT);
