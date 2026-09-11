@@ -53,6 +53,8 @@ Redis container is the quickest way to see readiness degrade while liveness stay
 | `ACCOUNT_RATE_LIMIT_PER_MINUTE`| no      | `120`         | Sustained authenticated request rate per account.                                            |
 | `ACCOUNT_RATE_LIMIT_BURST`    | no       | `40`          | Burst capacity per account.                                                                  |
 | `ALERT_RETENTION_DAYS`        | no       | `30`          | How long a raised alert stays in history before the sweep deletes it.                        |
+| `WATCHLIST_RETENTION`         | no       | —             | How long a watchlist row stays before the sweep deletes it, as a Go duration (`168h`). Unset means rows never expire. |
+| `WATCHLIST_RETENTION_DRY_RUN` | no       | `false`       | Count what a watchlist sweep would delete without deleting it.                               |
 
 Missing or invalid variables are all reported together at startup, so a misconfigured
 deployment fails once with a complete message rather than one variable at a time.
@@ -177,6 +179,36 @@ nothing is lost and nothing breaks** — history is still served correctly and e
 still works; the `alerts` table simply grows without bound until reads slow and the disk
 fills. That is why a failed pass is a warning rather than an error, and why the next tick just
 tries again.
+
+### Watchlist retention
+
+Watchlist rows expire `WATCHLIST_RETENTION` after they were added, and the recommended
+production value is `168h` — seven days. It is **unset by default, and unset means no expiry**:
+these are rows a user added by hand, so an upgrade must not start deleting them. Setting the
+variable is the feature flag, which is why there is no separate boolean to keep consistent
+with it, and why a typo fails towards deleting nothing.
+
+The window is per row, measured from that row's `created_at`. A symbol added today survives a
+sweep that removes one added eight days ago. **Re-adding a symbol is how a user keeps it**:
+the insert is `ON CONFLICT DO UPDATE SET created_at = NOW()`, so the add stays a no-op for the
+list's content and ordering while moving the clock.
+
+Only watchlist rows are deleted. The per-symbol Telegram direction in
+`telegram_watchlist_direction` deliberately survives, because a re-added symbol is specified to
+come back with the direction the user last chose — expiry behaves exactly like the user
+removing the symbol, not like the account being erased.
+
+The sweep runs in the API on an hourly ticker beside the alert sweep, in bounded batches under
+its own transaction-scoped advisory lock, for the same reasons. Its summary line is logged on
+every pass, including one that deleted nothing, so a sweep that is running with nothing to do
+can be told apart from one that was never constructed; `swept=false` on that line means another
+replica held the lock, not that the table was empty. A swept row stops costing a kline
+subscription on the worker's next reconcile, with no extra wiring.
+
+Before enabling it against real data, set `WATCHLIST_RETENTION_DRY_RUN=true` alongside the
+window. The sweep then counts what it would delete and deletes nothing, which is how the blast
+radius of a first pass is known before anything is removed. Rolling back is unsetting
+`WATCHLIST_RETENTION`; rows already deleted are recoverable only from a database restore.
 
 ### Degraded modes
 
