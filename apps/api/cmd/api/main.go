@@ -36,6 +36,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store/dbgen"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/telegram"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/telegramapi"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/watchlistapi"
 )
 
 const serviceName = "api"
@@ -285,6 +286,38 @@ func run() error {
 			logger.Warn("alert retention stopped", slog.String("error", err.Error()))
 		}
 	}()
+
+	// Watchlist retention, beside the alert sweep and for the same reasons. Unlike it, this
+	// one is conditional: it deletes rows a user added by hand, so a deployment that has not
+	// asked for expiry keeps every row forever, which is what it does today.
+	if cfg.WatchlistRetention > 0 {
+		watchlistStore := store.NewAccountStore(db)
+		watchlistSweeper, err := watchlistapi.NewSweeper(watchlistapi.SweeperOptions{
+			Pruner:    watchlistStore,
+			Counter:   watchlistStore,
+			Retention: cfg.WatchlistRetention,
+			DryRun:    cfg.WatchlistRetentionDryRun,
+			Logger:    logger,
+		})
+		if err != nil {
+			return err
+		}
+		logger.Info("watchlist retention enabled",
+			slog.Int64("retention_hours", int64(cfg.WatchlistRetention/time.Hour)),
+			slog.Bool("dry_run", cfg.WatchlistRetentionDryRun),
+		)
+		go func() {
+			if err := watchlistSweeper.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				logger.Warn("watchlist retention stopped", slog.String("error", err.Error()))
+			}
+		}()
+	} else {
+		// Said out loud because the failure it guards against is silent: a deployment that
+		// believes expiry is on and never sees a sweep line has no other way to tell that the
+		// variable never reached the process.
+		logger.Info("watchlist retention is off; watchlist rows never expire",
+			slog.String("enable_with", "WATCHLIST_RETENTION"))
+	}
 
 	server := &http.Server{
 		Addr:    fmt.Sprintf(":%d", cfg.Port),
