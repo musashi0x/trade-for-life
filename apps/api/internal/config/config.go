@@ -55,6 +55,15 @@ const (
 // worse thing to have to explain than one rule for everybody.
 const DefaultAlertRetentionDays = 30
 
+// RecommendedWatchlistRetention is the production value for WATCHLIST_RETENTION.
+//
+// It is not a default. Watchlist rows are data the user put there deliberately, so a
+// deployment that upgrades without setting the variable must keep every row forever, which
+// is what it does today. Seven days is the window the feature was asked for: long enough
+// that a list curated last weekend is still there, short enough that a symbol added once and
+// forgotten stops costing a stream subscription.
+const RecommendedWatchlistRetention = 7 * 24 * time.Hour
+
 // Config is the fully validated configuration for either binary.
 type Config struct {
 	// Service names the running binary in every log line.
@@ -105,6 +114,23 @@ type Config struct {
 	// working default: an unset retention would mean unbounded growth, which is not a
 	// sensible thing to fall back to.
 	AlertRetention time.Duration
+
+	// WatchlistRetention is how long a watchlist row stays before the sweep deletes it.
+	//
+	// Zero means no expiry, and zero is the default: this deletes data a user put there by
+	// hand, so upgrading must not start removing it. Setting the variable is the feature
+	// flag, which is why there is no separate boolean to keep consistent with it — and why a
+	// typo fails towards deleting nothing.
+	//
+	// A duration rather than the day count ALERT_RETENTION_DAYS uses, because the rollout
+	// wants a compressed window in staging (`2h`) to watch a sweep actually happen, and a
+	// window measured in days cannot express that. RecommendedWatchlistRetention is the
+	// production value.
+	WatchlistRetention time.Duration
+
+	// WatchlistRetentionDryRun makes the sweep count what it would delete and delete
+	// nothing. It is how the first production pass is sized before any row is removed.
+	WatchlistRetentionDryRun bool
 
 	// Telegram delivery channel. TelegramEnabled is the feature flag — when false the
 	// dispatcher binary is a no-op and the API returns 503 on link endpoints, which lets us
@@ -170,6 +196,8 @@ func (c *Config) LogValue() slog.Value {
 		slog.Int("clerk_authorized_parties", len(c.ClerkAuthorizedParties)),
 		slog.Int("account_rate_limit_per_minute", c.AccountRateLimitPerMinute),
 		slog.Int64("alert_retention_hours", int64(c.AlertRetention/time.Hour)),
+		slog.Int64("watchlist_retention_hours", int64(c.WatchlistRetention/time.Hour)),
+		slog.Bool("watchlist_retention_dry_run", c.WatchlistRetentionDryRun),
 		slog.Bool("telegram_enabled", c.TelegramEnabled),
 		// The token is intentionally not logged: the slog handler in package logging
 		// would also redact it under the `telegram_bot_token` key, but emitting the key at
@@ -264,6 +292,24 @@ func Load(service string) (*Config, error) {
 		problems = append(problems, err.Error())
 	} else {
 		cfg.AlertRetention = time.Duration(retentionDays) * 24 * time.Hour
+	}
+
+	// Watchlist retention. Unset is the off switch and the default, so a deployment that
+	// upgrades without opting in keeps every watchlist row exactly as it does today.
+	cfg.WatchlistRetention, err = optionalDuration("WATCHLIST_RETENTION")
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+	cfg.WatchlistRetentionDryRun = strings.EqualFold(
+		os.Getenv("WATCHLIST_RETENTION_DRY_RUN"), "true")
+
+	// Dry-run without a window is the misconfiguration worth naming: someone meant to size a
+	// first sweep and will read "0 rows would be deleted" as good news, when in fact no sweep
+	// was ever constructed. We warn rather than refuse, because the safe thing is still what
+	// happens.
+	if cfg.WatchlistRetentionDryRun && cfg.WatchlistRetention <= 0 {
+		fmt.Fprintf(os.Stderr,
+			"WARN: WATCHLIST_RETENTION_DRY_RUN=true but WATCHLIST_RETENTION is unset; no sweep will run\n")
 	}
 
 	// Telegram delivery. All four settings are optional: an unset bot token is a
@@ -432,6 +478,26 @@ func positiveInt(key string, fallback int) (int, error) {
 	value, err := strconv.Atoi(raw)
 	if err != nil || value < 1 {
 		return 0, fmt.Errorf("%s must be a positive integer, got %q", key, raw)
+	}
+	return value, nil
+}
+
+// optionalDuration reads a Go duration, treating unset as zero rather than as an error.
+//
+// Zero is a meaningful value for the settings that use this — it is how a window is turned
+// off — so only an unparseable or negative value is a problem. A negative window would mean
+// a cutoff in the future, which is "delete everything".
+func optionalDuration(key string) (time.Duration, error) {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return 0, nil
+	}
+	value, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a Go duration such as 168h, got %q", key, raw)
+	}
+	if value < 0 {
+		return 0, fmt.Errorf("%s must not be negative, got %q", key, raw)
 	}
 	return value, nil
 }
