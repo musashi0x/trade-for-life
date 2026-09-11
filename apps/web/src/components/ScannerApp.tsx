@@ -121,9 +121,7 @@ export function ScannerApp() {
         return b.quoteVolume24h - a.quoteVolume24h;
       });
 
-      const idx = activeSymbol
-        ? sorted.findIndex((r) => r.symbol === activeSymbol)
-        : -1;
+      const idx = activeSymbol ? sorted.findIndex((r) => r.symbol === activeSymbol) : -1;
       const delta = e.key === 'j' || e.key === 'J' ? 1 : -1;
       const next = sorted[(idx + delta + sorted.length) % sorted.length];
       if (next) setSelectedSymbol(next.symbol);
@@ -145,7 +143,17 @@ export function ScannerApp() {
     return parts.join(' · ');
   }, [scanner.progress, scanner.results]);
 
+  /**
+   * First sweep, nothing classified yet. `lastCompletedAt` rather than the phase: the
+   * engine sits at `idle` between the mount and the first cycle, and a blank "no pairs
+   * match" in that gap reads as a finished scan that found nothing.
+   */
   const paused = scanner.progress.phase === 'paused';
+
+  // Paused before the first cycle is a deliberate stop, not a wait — a skeleton that
+  // shimmers until the user hits Resume would be lying about work in flight.
+  const initialLoading =
+    !paused && scanner.progress.lastCompletedAt === null && scanner.results.length === 0;
   const apiOnline = scanner.api !== null;
   const weight = scanner.api?.upstream?.budget;
 
@@ -284,6 +292,7 @@ export function ScannerApp() {
             onToggleWatch={scanner.toggleWatch}
             peekCandles={scanner.peekCandles}
             progressNote={progressNote}
+            loading={initialLoading}
           />
         </div>
         <div className="relative min-h-0 overflow-hidden max-lg:max-h-[40vh] lg:max-h-none">
@@ -302,12 +311,11 @@ export function ScannerApp() {
           <FocusPane
             row={selectedRow}
             settings={scanner.settings}
-            watched={
-              activeSymbol !== null && scanner.watchlist.includes(activeSymbol)
-            }
+            watched={activeSymbol !== null && scanner.watchlist.includes(activeSymbol)}
             onToggleWatch={scanner.toggleWatch}
             pendingSymbol={selectedRow ? null : activeSymbol}
             loadCandles={scanner.loadCandles}
+            loading={initialLoading}
           />
         </div>
       </div>

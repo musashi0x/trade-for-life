@@ -124,3 +124,39 @@ body {
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
+
+/*
+ * Loading placeholder (components/ui/Skeleton.tsx).
+ *
+ * The sweep runs over `--color-surface-raised` rather than a literal grey so the block
+ * sits at panel elevation in both themes. Reduced motion keeps the block — it is holding
+ * layout — and drops only the travelling highlight.
+ */
+.skeleton {
+  background-color: var(--color-surface-raised);
+  background-image: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--color-surface-hover) 50%,
+    transparent 100%
+  );
+  background-size: 200% 100%;
+  background-repeat: no-repeat;
+  animation: tfl-skeleton-sweep 1.4s ease-in-out infinite;
+}
+
+@keyframes tfl-skeleton-sweep {
+  from {
+    background-position: -100% 0;
+  }
+  to {
+    background-position: 100% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton {
+    background-image: none;
+    animation: none;
+  }
+}

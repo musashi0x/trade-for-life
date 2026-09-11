@@ -7,6 +7,7 @@ import { formatChange, formatPrice, formatVolume } from '@/lib/ui/format';
 import { primaryAnalysis, rowDirectionColor } from '@/lib/ui/ladder';
 import { TrendBadge } from '../TrendBadge';
 import { Select, type SelectOption } from '../ui/Select';
+import { Skeleton } from '../ui/Skeleton';
 import { RibbonChart } from './RibbonChart';
 import { RibbonSpark } from './RibbonSpark';
 
@@ -25,6 +26,15 @@ const directionOptions: readonly SelectOption<DirectionFilter>[] = [
  * and a longer window would only flatten it.
  */
 const ROW_CANDLES = 60;
+
+/**
+ * Shared by the header, the rows, and the loading skeleton — they are one table, and a
+ * column list that drifts between them is a misaligned header.
+ */
+const ROW_GRID = '18px 88px 82px 58px 58px 80px minmax(200px,1.5fr) minmax(140px,1fr)';
+
+/** Placeholder rows drawn during the first sweep. Enough to fill a short viewport. */
+const SKELETON_ROWS = 8;
 
 export type ListTab = 'confirmed' | 'forming' | 'watch' | 'all';
 
@@ -49,6 +59,7 @@ export function ResultList({
   onToggleWatch,
   peekCandles,
   progressNote,
+  loading = false,
 }: {
   /** Forming screener rows (confirmed + unconfirmed). */
   results: ScanResult[];
@@ -66,6 +77,11 @@ export function ResultList({
   peekCandles: (symbol: string, timeframe: Timeframe) => Candle[] | null;
   /** Footer counts from the latest scan cycle. */
   progressNote?: string;
+  /**
+   * First sweep still running with nothing classified yet. Only gates the placeholder —
+   * once any row exists the list shows it, because a partial sweep is real data.
+   */
+  loading?: boolean;
 }) {
   const [tab, setTab] = useState<ListTab>('confirmed');
   const [freshMax, setFreshMax] = useState<number | null>(null);
@@ -132,8 +148,7 @@ export function ResultList({
 
     if (freshMax !== null) {
       list = list.filter((r) => {
-        const age =
-          r.mtf?.freshestCandlesSinceAlignment ?? r.freshestCandlesSinceAlignment;
+        const age = r.mtf?.freshestCandlesSinceAlignment ?? r.freshestCandlesSinceAlignment;
         return age !== null && age !== undefined && age <= freshMax;
       });
     }
@@ -201,10 +216,7 @@ export function ResultList({
 
       <div
         className="grid shrink-0 items-center gap-2 border-b border-[var(--color-border-subtle)] bg-[var(--color-panel)] px-3 py-1.5 text-[9px] font-semibold tracking-[0.1em] text-[var(--color-text-dim)]"
-        style={{
-          gridTemplateColumns:
-            '18px 88px 82px 58px 58px 80px minmax(200px,1.5fr) minmax(140px,1fr)',
-        }}
+        style={{ gridTemplateColumns: ROW_GRID }}
       >
         <span />
         <span>SYMBOL</span>
@@ -216,8 +228,12 @@ export function ResultList({
         <span>MULTI-TF</span>
       </div>
 
-      <ul className="min-h-0 flex-1 overflow-y-auto">
-        {rows.length === 0 ? (
+      <ul className="min-h-0 flex-1 overflow-y-auto" aria-busy={loading && rows.length === 0}>
+        {rows.length === 0 && loading ? (
+          // "No pairs match" during the first sweep reads as a verdict on an empty market
+          // rather than on an unfinished scan. Skeleton rows say "not yet" instead.
+          Array.from({ length: SKELETON_ROWS }, (_, i) => <ResultRowSkeleton key={i} />)
+        ) : rows.length === 0 ? (
           <li className="px-4 py-10 text-center text-[12px] text-[var(--color-text-faint)]">
             No pairs match. {progressNote ?? 'Try another tab or clear filters.'}
           </li>
@@ -243,6 +259,34 @@ export function ResultList({
         </footer>
       )}
     </section>
+  );
+}
+
+/**
+ * One placeholder row on the real row's grid.
+ *
+ * Heights are the rendered heights of the cells they stand for (a 20px sparkline, an 11px
+ * numeric line), so the list does not resize when the first cycle lands.
+ */
+function ResultRowSkeleton() {
+  return (
+    <li
+      aria-hidden="true"
+      className="grid items-center gap-2 border-b border-[var(--color-hairline)] px-3 py-1.5"
+      style={{ gridTemplateColumns: ROW_GRID }}
+    >
+      <Skeleton className="h-3 w-3" />
+      <span className="flex flex-col gap-1">
+        <Skeleton className="h-3 w-14" />
+        <Skeleton className="h-2 w-8" />
+      </span>
+      <Skeleton className="ml-auto h-3 w-14" />
+      <Skeleton className="ml-auto h-3 w-10" />
+      <Skeleton className="ml-auto h-3 w-10" />
+      <Skeleton className="h-5 w-18" />
+      <Skeleton className="h-4 w-28" />
+      <Skeleton className="h-4 w-20" />
+    </li>
   );
 }
 
@@ -276,10 +320,7 @@ function ResultRow({
         'grid items-center gap-2 border-b border-[var(--color-hairline)] px-3 py-1.5 transition-colors',
         selected ? 'bg-[var(--color-row-sel)]' : 'hover:bg-[var(--color-row-hover)]',
       ].join(' ')}
-      style={{
-        gridTemplateColumns:
-          '18px 88px 82px 58px 58px 80px minmax(200px,1.5fr) minmax(140px,1fr)',
-      }}
+      style={{ gridTemplateColumns: ROW_GRID }}
     >
       <button
         type="button"
@@ -321,8 +362,7 @@ function ResultRow({
         onClick={onSelect}
         className="mono text-right text-[11px] tabular"
         style={{
-          color:
-            row.priceChangePercent24h >= 0 ? 'var(--color-up)' : 'var(--color-down)',
+          color: row.priceChangePercent24h >= 0 ? 'var(--color-up)' : 'var(--color-down)',
         }}
       >
         {formatChange(row.priceChangePercent24h)}
