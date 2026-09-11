@@ -225,6 +225,9 @@ func run() error {
 		accountapi.New(accountapi.Options{
 			Store:  store.NewAccountStore(db),
 			Logger: logger,
+			// The same window the sweeper runs on, so the expiry a row reports is the one
+			// that will actually delete it.
+			Retention: cfg.WatchlistRetention,
 		}).Register(authenticated)
 
 		alertapi.New(alertapi.Options{

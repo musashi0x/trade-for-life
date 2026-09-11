@@ -286,10 +286,13 @@ export function ScannerApp() {
             results={scanner.results}
             knownResults={scanner.knownResults}
             watchlist={scanner.watchlist}
+            watchlistExpiries={scanner.watchlistExpiries}
+            emptiedByExpiry={scanner.storage.emptiedByExpiry}
             settings={scanner.settings}
             selectedSymbol={activeSymbol}
             onSelect={focusSymbol}
             onToggleWatch={scanner.toggleWatch}
+            onKeepWatch={scanner.keepWatch}
             peekCandles={scanner.peekCandles}
             progressNote={progressNote}
             loading={initialLoading}

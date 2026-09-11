@@ -16,6 +16,20 @@ class FakeBackend {
   saved = false;
   failNextWrite: string | null = null;
   calls: string[] = [];
+  /**
+   * What the server says each row expires at. Null means retention is off, which is the
+   * default and makes every existing test behave exactly as it did.
+   */
+  expiresAt: string | null = null;
+
+  private rows() {
+    return this.symbols.map((symbol) => ({
+      symbol,
+      telegramDirection: 'BOTH' as const,
+      createdAt: '2026-03-01T00:00:00.000Z',
+      expiresAt: this.expiresAt,
+    }));
+  }
 
   private reject(): never {
     const message = this.failNextWrite!;
@@ -25,7 +39,7 @@ class FakeBackend {
 
   async watchlist() {
     this.calls.push('watchlist');
-    return { symbols: [...this.symbols] };
+    return { symbols: [...this.symbols], rows: this.rows() };
   }
 
   async settings_() {
@@ -41,21 +55,21 @@ class FakeBackend {
     this.calls.push(`add:${symbol}`);
     if (this.failNextWrite) this.reject();
     if (!this.symbols.includes(symbol)) this.symbols.push(symbol);
-    return { symbols: [...this.symbols] };
+    return { symbols: [...this.symbols], rows: this.rows() };
   }
 
   async removeWatchlistSymbol(symbol: string) {
     this.calls.push(`remove:${symbol}`);
     if (this.failNextWrite) this.reject();
     this.symbols = this.symbols.filter((s) => s !== symbol);
-    return { symbols: [...this.symbols] };
+    return { symbols: [...this.symbols], rows: this.rows() };
   }
 
   async replaceWatchlist(symbols: string[]) {
     this.calls.push(`replace:${symbols.join(',')}`);
     if (this.failNextWrite) this.reject();
     this.symbols = [...symbols];
-    return { symbols: [...this.symbols] };
+    return { symbols: [...this.symbols], rows: this.rows() };
   }
 
   async saveSettings(settings: ScannerSettings) {
@@ -312,5 +326,106 @@ describe('accountStore', () => {
 
     expect(accountStore.getSnapshot().mode).toBe('anonymous');
     expect(accountStore.getSnapshot().state.symbols).not.toContain('ACCOUNTUSDT');
+  });
+
+  describe('watchlist retention', () => {
+    const expiresAt = '2026-03-08T00:00:00.000Z';
+
+    it('has no expiries when the server says nothing expires', async () => {
+      const fake = new FakeBackend();
+      fake.symbols = ['BTCUSDT'];
+
+      await accountStore.useAccount(backendFor(fake));
+
+      expect(accountStore.getSnapshot().expiries).toEqual({});
+    });
+
+    it('reads each row\u2019s expiry from the account', async () => {
+      const fake = new FakeBackend();
+      fake.symbols = ['BTCUSDT'];
+      fake.expiresAt = expiresAt;
+
+      await accountStore.useAccount(backendFor(fake));
+
+      expect(accountStore.getSnapshot().expiries.BTCUSDT).toBe(expiresAt);
+    });
+
+    // A local watchlist is not swept by anything, so carrying the account's countdown into
+    // anonymous mode would put a deadline on rows that never expire.
+    it('drops the expiries on sign-out', async () => {
+      const fake = new FakeBackend();
+      fake.symbols = ['BTCUSDT'];
+      fake.expiresAt = expiresAt;
+      await accountStore.useAccount(backendFor(fake));
+
+      accountStore.useAnonymous();
+
+      expect(accountStore.getSnapshot().expiries).toEqual({});
+    });
+
+    // Keeping a symbol is a re-add. It cannot go through update(), where an unchanged symbol
+    // list is correctly a no-op.
+    it('keeps a symbol by re-adding it and takes the new expiry', async () => {
+      const fake = new FakeBackend();
+      fake.symbols = ['BTCUSDT'];
+      fake.expiresAt = expiresAt;
+      await accountStore.useAccount(backendFor(fake));
+
+      fake.expiresAt = '2026-03-15T00:00:00.000Z';
+      await accountStore.keepSymbol('BTCUSDT');
+
+      expect(fake.calls).toContain('add:BTCUSDT');
+      expect(accountStore.getSnapshot().expiries.BTCUSDT).toBe('2026-03-15T00:00:00.000Z');
+      expect(accountStore.getSnapshot().state.symbols).toEqual(['BTCUSDT']);
+    });
+
+    it('does not keep a symbol that is not watched', async () => {
+      const fake = new FakeBackend();
+      fake.symbols = ['BTCUSDT'];
+      await accountStore.useAccount(backendFor(fake));
+
+      await accountStore.keepSymbol('ETHUSDT');
+
+      expect(fake.calls).not.toContain('add:ETHUSDT');
+      expect(accountStore.getSnapshot().state.symbols).toEqual(['BTCUSDT']);
+    });
+
+    it('reports a failed keep rather than looking like it worked', async () => {
+      const fake = new FakeBackend();
+      fake.symbols = ['BTCUSDT'];
+      fake.expiresAt = expiresAt;
+      await accountStore.useAccount(backendFor(fake));
+
+      fake.failNextWrite = 'network down';
+      await accountStore.keepSymbol('BTCUSDT');
+
+      expect(accountStore.getSnapshot().problem).toContain('not kept');
+      expect(accountStore.getSnapshot().expiries.BTCUSDT).toBe(expiresAt);
+    });
+
+    // The only place the distinction exists: the server keeps no record of a row it deleted.
+    it('notices when a list of expiring rows is swept away', async () => {
+      const fake = new FakeBackend();
+      fake.symbols = ['BTCUSDT', 'ETHUSDT'];
+      fake.expiresAt = expiresAt;
+      await accountStore.useAccount(backendFor(fake));
+
+      fake.symbols = [];
+      await accountStore.refreshFromAccount();
+
+      expect(accountStore.getSnapshot().state.symbols).toEqual([]);
+      expect(accountStore.getSnapshot().emptiedByExpiry).toBe(true);
+    });
+
+    it('does not blame expiry for a list that never expired', async () => {
+      const fake = new FakeBackend();
+      fake.symbols = ['BTCUSDT'];
+      await accountStore.useAccount(backendFor(fake));
+
+      fake.symbols = [];
+      await accountStore.refreshFromAccount();
+
+      expect(accountStore.getSnapshot().emptiedByExpiry).toBe(false);
+    });
   });
 });

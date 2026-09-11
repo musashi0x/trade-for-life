@@ -410,12 +410,17 @@ export interface UpdateWatchlistDirectionRequest {
 /** A single row of the watchlist, including the Telegram direction switch. */
 export interface WatchlistRow {
   symbol: string;
-  /** Timeframes the user has enabled for this symbol. */
-  enabledTimeframes: Timeframe[];
   /** Telegram direction preference; `BOTH` is the default for a newly added row. */
   telegramDirection: WatchlistDirection;
+  /** When the symbol was added. Re-adding a watched symbol moves this forward. */
   createdAt: string;
-  updatedAt: string;
+  /**
+   * When the retention sweep will delete this row, or null when rows never expire.
+   *
+   * Computed by the server from its own window rather than by the client, so a countdown
+   * cannot disagree with the sweep that will actually run.
+   */
+  expiresAt: string | null;
 }
 
 /** `GET /v1/watchlist` — the user's current watchlist. */
