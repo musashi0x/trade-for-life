@@ -2,6 +2,8 @@ import type {
   ApiErrorResponse,
   PaperAccount,
   PaperActivityResponse,
+  PaperDeposit,
+  PaperDepositRequest,
   PaperEquityResponse,
   PaperFillsResponse,
   PaperOrder,
@@ -19,7 +21,7 @@ export interface PaperClientOptions {
   baseUrl?: string;
   fetchImpl?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
-  /** Source of `clientOrderId`s. Defaults to `crypto.randomUUID`; injectable for tests. */
+  /** Source of `clientOrderId`s and deposit `clientRef`s. Defaults to `crypto.randomUUID`; injectable for tests. */
   idGenerator?: () => string;
 }
 
@@ -79,6 +81,26 @@ export class PaperClient {
   /** `POST /v1/paper/account/reset` — cancels open orders and restores the starting balance. */
   resetAccount(): Promise<PaperAccount> {
     return this.request<PaperAccount>('/v1/paper/account/reset', { method: 'POST' });
+  }
+
+  /**
+   * `POST /v1/paper/account/deposit` — add virtual USDT to the free balance.
+   *
+   * A `clientRef` is generated when the caller omits one, before the first request goes out, so
+   * any retry of this call (including the 429 retry inside `request`) credits at most once. A
+   * deposit over the per-request or account limit is a 400 `PAPER_DEPOSIT_LIMIT` whose message
+   * names the figures. The response is the deposit, whether it was just created (201) or an
+   * earlier one replayed (200); refetch the account for the new balances.
+   */
+  deposit(request: PaperDepositRequest): Promise<PaperDeposit> {
+    const body: PaperDepositRequest = {
+      ...request,
+      clientRef: request.clientRef || this.idGenerator(),
+    };
+    return this.request<PaperDeposit>('/v1/paper/account/deposit', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
   }
 
   /**

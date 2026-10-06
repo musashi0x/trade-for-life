@@ -8,7 +8,14 @@ import {
 } from './activityPoller';
 
 function entry(seq: number): PaperActivityEntry {
-  return { seq, type: 'ORDER_CREATED', order: null, fill: null, createdAt: '2026-10-06T08:00:00Z' };
+  return {
+    seq,
+    type: 'ORDER_CREATED',
+    order: null,
+    fill: null,
+    deposit: null,
+    createdAt: '2026-10-06T08:00:00Z',
+  };
 }
 
 function page(...seqs: number[]): PaperActivityResponse {

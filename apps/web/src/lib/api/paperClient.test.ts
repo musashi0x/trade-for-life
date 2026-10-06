@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import type {
   PaperAccount,
+  PaperDeposit,
   PaperFill,
   PaperOrder,
   PaperSymbolRules,
@@ -59,8 +60,18 @@ const account: PaperAccount = {
   equityStale: false,
   netDeposits: '0',
   totalPnl: '0',
+  topupMax: '100000',
+  depositRemaining: '990000',
   openOrderCount: 0,
   createdAt: '2026-10-06T08:00:00Z',
+};
+
+const deposit: PaperDeposit = {
+  simulated: true,
+  id: 'dep_1',
+  clientRef: 'topup-1',
+  amount: '5000',
+  createdAt: '2026-10-06T10:00:00Z',
 };
 
 function make(
@@ -93,6 +104,70 @@ describe('PaperClient', () => {
     const c = call(fetchImpl);
     expect(c.url).toBe(`${BASE}/v1/paper/account/reset`);
     expect(c.init.method).toBe('POST');
+  });
+
+  it('POST /v1/paper/account/deposit sends the amount and returns the deposit', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(201, deposit));
+    const out = await make(fetchImpl).deposit({ amount: '5000', clientRef: 'topup-1' });
+    expect(out).toEqual(deposit);
+    const c = call(fetchImpl);
+    expect(c.url).toBe(`${BASE}/v1/paper/account/deposit`);
+    expect(c.init.method).toBe('POST');
+    expect(c.headers.get('authorization')).toBe('Bearer tok');
+    expect(c.headers.get('content-type')).toBe('application/json');
+    expect(JSON.parse(c.init.body as string)).toEqual({ amount: '5000', clientRef: 'topup-1' });
+  });
+
+  it('treats a replayed deposit (200) like a created one', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(200, deposit));
+    const out = await make(fetchImpl).deposit({ amount: '5000', clientRef: 'topup-1' });
+    expect(out.id).toBe('dep_1');
+  });
+
+  it('generates a deposit clientRef when the caller omits one', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(201, deposit));
+    await make(fetchImpl, { idGenerator: () => 'generated-ref' }).deposit({ amount: '25.5' });
+    expect(JSON.parse(call(fetchImpl).init.body as string)).toEqual({
+      amount: '25.5',
+      clientRef: 'generated-ref',
+    });
+  });
+
+  it('reuses the same deposit clientRef when a 429 forces a retry', async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse(
+          429,
+          { error: { code: 'rate_limited', message: 'slow down' } },
+          { 'retry-after': '1' },
+        ),
+      )
+      .mockResolvedValueOnce(jsonResponse(201, deposit));
+    const sleep = vi.fn().mockResolvedValue(undefined);
+    const idGenerator = vi.fn().mockReturnValueOnce('ref-1').mockReturnValueOnce('ref-2');
+    await make(fetchImpl, { sleep, idGenerator }).deposit({ amount: '100' });
+    expect(sleep).toHaveBeenCalledWith(1000);
+    expect(idGenerator).toHaveBeenCalledOnce();
+    const first = JSON.parse(call(fetchImpl, 0).init.body as string) as { clientRef: string };
+    const second = JSON.parse(call(fetchImpl, 1).init.body as string) as { clientRef: string };
+    expect(first.clientRef).toBe('ref-1');
+    expect(second.clientRef).toBe('ref-1');
+  });
+
+  it('surfaces a deposit over the limit as PAPER_DEPOSIT_LIMIT with the server message', async () => {
+    const message =
+      'deposit 20000 USDT would take the starting balance plus top-ups to 1010000 USDT, above the limit of 1000000 USDT; at most 10000 USDT can be added';
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(jsonResponse(400, { error: { code: 'PAPER_DEPOSIT_LIMIT', message } }));
+    const err = await make(fetchImpl)
+      .deposit({ amount: '20000' })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(400);
+    expect((err as ApiError).code).toBe('PAPER_DEPOSIT_LIMIT');
+    expect((err as ApiError).message).toBe(message);
   });
 
   it('POST /v1/paper/orders generates a clientOrderId when the caller omits one', async () => {

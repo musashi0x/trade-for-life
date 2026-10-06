@@ -47,10 +47,15 @@ type accountDTO struct {
 	EquityStale     bool          `json:"equityStale"`
 	// NetDeposits is the virtual USDT topped up this epoch; TotalPnl is equity minus the
 	// starting balance minus NetDeposits, computed here so the browser does no money math.
-	NetDeposits    string    `json:"netDeposits"`
-	TotalPnl       string    `json:"totalPnl"`
-	OpenOrderCount int       `json:"openOrderCount"`
-	CreatedAt      time.Time `json:"createdAt"`
+	NetDeposits string `json:"netDeposits"`
+	TotalPnl    string `json:"totalPnl"`
+	// TopupMax is the most one deposit may add; DepositRemaining is the room left under the
+	// account cap this epoch (cap minus starting balance minus netDeposits, never below zero).
+	// A client offers the smaller of the two as "you can add up to".
+	TopupMax         string    `json:"topupMax"`
+	DepositRemaining string    `json:"depositRemaining"`
+	OpenOrderCount   int       `json:"openOrderCount"`
+	CreatedAt        time.Time `json:"createdAt"`
 }
 
 type orderDTO struct {
@@ -86,10 +91,21 @@ type fillDTO struct {
 }
 
 type activityEntryDTO struct {
-	Seq       int64     `json:"seq"`
-	Type      string    `json:"type"`
-	Order     *orderDTO `json:"order"`
-	Fill      *fillDTO  `json:"fill"`
+	Seq       int64       `json:"seq"`
+	Type      string      `json:"type"`
+	Order     *orderDTO   `json:"order"`
+	Fill      *fillDTO    `json:"fill"`
+	Deposit   *depositDTO `json:"deposit"`
+	CreatedAt time.Time   `json:"createdAt"`
+}
+
+// depositDTO is POST /account/deposit and the `deposit` of an ACCOUNT_DEPOSIT activity entry
+// (PaperDeposit).
+type depositDTO struct {
+	Simulated bool      `json:"simulated"`
+	ID        string    `json:"id"`
+	ClientRef string    `json:"clientRef"`
+	Amount    string    `json:"amount"`
 	CreatedAt time.Time `json:"createdAt"`
 }
 
@@ -262,7 +278,27 @@ func toActivityDTO(a store.PaperActivity) activityEntryDTO {
 		entry.Order = &o
 	}
 	entry.Fill = toFillDTOPtr(a.Fill)
+	if a.Deposit != nil {
+		d := toDepositDTO(*a.Deposit)
+		entry.Deposit = &d
+	}
 	return entry
+}
+
+func toDepositDTO(d store.PaperDeposit) depositDTO {
+	return depositDTO{
+		Simulated: true,
+		ID:        d.ID.String(),
+		ClientRef: d.ClientRef,
+		Amount:    decStr(d.Amount),
+		CreatedAt: d.CreatedAt.UTC(),
+	}
+}
+
+// setDepositAllowance fills the top-up fields the account view carries beside the equity.
+func (d *accountDTO) setDepositAllowance(acct store.PaperAccount, limits papertrade.DepositLimits) {
+	d.TopupMax = decStr(limits.TopupMax)
+	d.DepositRemaining = decStr(limits.Remaining(acct.StartingBalance, acct.NetDeposits))
 }
 
 // heldAssets lists every non-USDT asset with a nonzero total, sorted so output and the Redis

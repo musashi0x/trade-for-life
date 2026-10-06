@@ -66,10 +66,11 @@ func (c *fakeClock) next(t *testing.T, want time.Duration) {
 }
 
 type snapshotWrite struct {
-	accountID uuid.UUID
-	epoch     int32
-	takenAt   time.Time
-	equity    decimal.Decimal
+	accountID   uuid.UUID
+	epoch       int32
+	takenAt     time.Time
+	equity      decimal.Decimal
+	netDeposits decimal.Decimal
 }
 
 type fakeJobStore struct {
@@ -104,7 +105,7 @@ func (f *fakeJobStore) ActiveAccountBalances(
 }
 
 func (f *fakeJobStore) InsertEquitySnapshot(
-	_ context.Context, accountID uuid.UUID, epoch int32, takenAt time.Time, equity decimal.Decimal,
+	_ context.Context, accountID uuid.UUID, epoch int32, takenAt time.Time, equity, netDeposits decimal.Decimal,
 ) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -113,7 +114,7 @@ func (f *fakeJobStore) InsertEquitySnapshot(
 			return err
 		}
 	}
-	f.writes = append(f.writes, snapshotWrite{accountID, epoch, takenAt, equity})
+	f.writes = append(f.writes, snapshotWrite{accountID, epoch, takenAt, equity, netDeposits})
 	if f.written != nil {
 		f.written <- struct{}{}
 	}
@@ -165,7 +166,8 @@ var jobNow = time.Date(2026, 10, 6, 14, 37, 12, 0, time.UTC)
 func TestSnapshotEquityPagesAndWritesEverySnapshot(t *testing.T) {
 	st := &fakeJobStore{accounts: []store.AccountBalances{
 		// Fresh price: 100 USDT + 1 BTC at 50000.
-		{AccountID: accountID(1), Epoch: 0, Balances: papertrade.Balances{
+		// Topped up 40 this epoch: the snapshot must carry it alongside the equity.
+		{AccountID: accountID(1), Epoch: 0, NetDeposits: dec("40"), Balances: papertrade.Balances{
 			"USDT": bal("90", "10"), "BTC": bal("1", "0"),
 		}},
 		// Stale price: still marked, at its last value: 2 ETH at 1000.
@@ -173,7 +175,7 @@ func TestSnapshotEquityPagesAndWritesEverySnapshot(t *testing.T) {
 			"USDT": bal("0", "0"), "ETH": bal("1.5", "0.5"),
 		}},
 		// No price at all: valued at its USDT only. Also holds BTC, already requested.
-		{AccountID: accountID(3), Epoch: 1, Balances: papertrade.Balances{
+		{AccountID: accountID(3), Epoch: 1, NetDeposits: dec("0.5"), Balances: papertrade.Balances{
 			"USDT": bal("5", "0"), "DOGE": bal("100", "0"), "BTC": bal("0", "0"),
 		}},
 	}}
@@ -213,16 +215,17 @@ func TestSnapshotEquityPagesAndWritesEverySnapshot(t *testing.T) {
 
 	takenAt := time.Date(2026, 10, 6, 14, 0, 0, 0, time.UTC)
 	want := []snapshotWrite{
-		{accountID(1), 0, takenAt, dec("50100")},
-		{accountID(2), 3, takenAt, dec("2000")},
-		{accountID(3), 1, takenAt, dec("5")},
+		{accountID(1), 0, takenAt, dec("50100"), dec("40")},
+		{accountID(2), 3, takenAt, dec("2000"), dec("0")},
+		{accountID(3), 1, takenAt, dec("5"), dec("0.5")},
 	}
 	if len(st.writes) != len(want) {
 		t.Fatalf("wrote %d snapshots, want %d", len(st.writes), len(want))
 	}
 	for i, w := range want {
 		got := st.writes[i]
-		if got.accountID != w.accountID || got.epoch != w.epoch || !got.takenAt.Equal(w.takenAt) || !got.equity.Equal(w.equity) {
+		if got.accountID != w.accountID || got.epoch != w.epoch || !got.takenAt.Equal(w.takenAt) ||
+			!got.equity.Equal(w.equity) || !got.netDeposits.Equal(w.netDeposits) {
 			t.Fatalf("write %d = %+v, want %+v", i, got, w)
 		}
 	}

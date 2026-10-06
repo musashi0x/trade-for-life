@@ -15,6 +15,8 @@ import type {
   PaperActivityEntry,
   PaperActivityResponse,
   PaperBalance,
+  PaperDeposit,
+  PaperDepositRequest,
   PaperEquityPoint,
   PaperErrorCode,
   PaperFill,
@@ -190,6 +192,8 @@ describe('paper trading contract types', () => {
       equityStale: true,
       netDeposits: '0',
       totalPnl: '0',
+      topupMax: '100000',
+      depositRemaining: '990000',
       openOrderCount: 1,
       createdAt: '2026-10-06T08:00:00Z',
     };
@@ -208,11 +212,29 @@ describe('paper trading contract types', () => {
       equityStale: false,
       netDeposits: '5000',
       totalPnl: '0',
+      topupMax: '100000',
+      depositRemaining: '985000',
       openOrderCount: 0,
       createdAt: '2026-10-06T08:00:00Z',
     };
     expect(typeof toppedUp.netDeposits).toBe('string');
     expect(toppedUp.totalPnl).toBe('0');
+  });
+
+  it('PaperAccount reports the top-up allowance as decimal strings', () => {
+    const atCap: Pick<PaperAccount, 'topupMax' | 'depositRemaining'> = {
+      topupMax: '100000',
+      depositRemaining: '0',
+    };
+    expect(typeof atCap.topupMax).toBe('string');
+    expect(atCap.depositRemaining).toBe('0');
+  });
+
+  it('PaperDepositRequest needs only an amount; the clientRef is optional', () => {
+    const bare: PaperDepositRequest = { amount: '5000' };
+    const keyed: PaperDepositRequest = { amount: '5000.25', clientRef: 'topup-1' };
+    expect(bare.clientRef).toBeUndefined();
+    expect(keyed.clientRef).toBe('topup-1');
   });
 
   it('PlacePaperOrderRequest allows a quote-amount market buy and an idempotency key', () => {
@@ -236,6 +258,7 @@ describe('paper trading contract types', () => {
       type: 'ORDER_FILLED',
       order,
       fill,
+      deposit: null,
       createdAt: '2026-10-06T08:00:05Z',
     };
     const reset: PaperActivityEntry = {
@@ -243,10 +266,32 @@ describe('paper trading contract types', () => {
       type: 'ACCOUNT_RESET',
       order: null,
       fill: null,
+      deposit: null,
       createdAt: '2026-10-06T09:00:00Z',
     };
     const resp: PaperActivityResponse = { entries: [entry, reset], nextCursor: 8 };
     expect(resp.nextCursor).toBe(resp.entries.at(-1)?.seq);
+  });
+
+  it('an ACCOUNT_DEPOSIT activity entry carries the deposit and no order or fill', () => {
+    const deposit: PaperDeposit = {
+      simulated: true,
+      id: 'dep-1',
+      clientRef: 'topup-1',
+      amount: '5000',
+      createdAt: '2026-10-06T10:00:00Z',
+    };
+    const entry: PaperActivityEntry = {
+      seq: 9,
+      type: 'ACCOUNT_DEPOSIT',
+      order: null,
+      fill: null,
+      deposit,
+      createdAt: deposit.createdAt,
+    };
+    expect(entry.deposit?.amount).toBe('5000');
+    expect(entry.order).toBeNull();
+    expect(entry.fill).toBeNull();
   });
 
   it('PaperEquityPoint pairs a timestamp with equity, net deposits and PnL', () => {

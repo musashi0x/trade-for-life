@@ -90,6 +90,8 @@ go run ./cmd/telegram-dispatcher  # only with TELEGRAM_ENABLED=true and a bot to
 | `PAPER_SLIPPAGE_BPS`          | no       | `5`           | Slippage on taker fills (market orders and limits that cross on placement), in basis points (0–1000). |
 | `PAPER_PRICE_STALE_AFTER`     | no       | `10s`         | How old a sampled price may be before an order refuses it, as a Go duration.                 |
 | `PAPER_MAX_OPEN_ORDERS`       | no       | `50`          | Open limit orders allowed per paper account.                                                 |
+| `PAPER_TOPUP_MAX`             | no       | `100000`      | Most one virtual top-up may add, in USDT. Must not exceed `PAPER_BALANCE_CAP`.               |
+| `PAPER_BALANCE_CAP`           | no       | `1000000`     | Ceiling on starting balance plus top-ups since the last reset, in USDT. Must exceed `PAPER_STARTING_BALANCE`. |
 
 A Telegram message reaches a user only when both `TELEGRAM_ENABLED` and `CROSSOVER_ENABLED`
 are on: the first gates the consumer, the second the producer. Running the producer alone is
@@ -129,6 +131,7 @@ not client ones, and must not move when the API version does.
 | `PUT /v1/watchlist/:symbol/telegram-direction` | Clerk | Set one watchlist row's alert direction.               |
 | `GET /v1/paper/account`                 | Clerk  | Balances and equity marked to the latest prices.              |
 | `POST /v1/paper/account/reset`          | Clerk  | Back to the starting balance. Starts a new epoch; history is kept. |
+| `POST /v1/paper/account/deposit`        | Clerk  | Add capped virtual USDT; never counted as profit. `201`, or `200` when `clientRef` replays an earlier deposit. |
 | `POST /v1/paper/orders`                 | Clerk  | Place a market or limit order. `201`, or `200` when `clientOrderId` replays an earlier one. |
 | `GET /v1/paper/orders?status=&limit=&cursor=` | Clerk | The current epoch's orders, newest first. `status` is `open` or `all`. |
 | `DELETE /v1/paper/orders/:id`           | Clerk  | Cancel one open order. Already filled or cancelled is `409`.  |

@@ -2,6 +2,7 @@
 //
 //	GET    /account          balances, positions with PnL, equity (creates the account)
 //	POST   /account/reset    back to the starting balance under a new epoch
+//	POST   /account/deposit  add capped virtual USDT; never counted as profit
 //	POST   /orders           place a MARKET or LIMIT order
 //	GET    /orders           list the current epoch's orders (?status=open|all&cursor=)
 //	DELETE /orders/:id       cancel an open order
@@ -74,6 +75,7 @@ type Store interface {
 	PlaceOrder(ctx context.Context, owner string, p store.PlaceParams) (store.PlaceResult, error)
 	CancelOrder(ctx context.Context, owner string, orderID uuid.UUID, reason string) (store.PaperOrder, error)
 	ResetAccount(ctx context.Context, owner string, startingBalance decimal.Decimal) (store.PaperAccountState, error)
+	Deposit(ctx context.Context, owner string, p store.DepositParams) (store.DepositResult, error)
 	ListOrders(ctx context.Context, owner string, openOnly bool, cursor string, limit int) ([]store.PaperOrder, string, error)
 	ListFills(ctx context.Context, owner string, cursor string, limit int) ([]store.PaperFill, string, error)
 	ListActivity(ctx context.Context, owner string, after int64, limit int) ([]store.PaperActivity, int64, error)
@@ -110,6 +112,9 @@ type Config struct {
 	PriceStaleAfter time.Duration
 	// MaxOpenOrders caps NEW orders per account; zero or negative disables the cap.
 	MaxOpenOrders int
+	// Deposit holds the virtual top-up limits. Both must be positive: the engine treats
+	// anything else as a deployment fault, and config.Load refuses such values.
+	Deposit papertrade.DepositLimits
 }
 
 // ConfigFrom extracts the paper settings from the process configuration.
@@ -121,6 +126,7 @@ func ConfigFrom(c *config.Config) Config {
 		SlippageBps:     c.PaperSlippageBps,
 		PriceStaleAfter: c.PaperPriceStaleAfter,
 		MaxOpenOrders:   c.PaperMaxOpenOrders,
+		Deposit:         papertrade.DepositLimits{TopupMax: c.PaperTopupMax, BalanceCap: c.PaperBalanceCap},
 	}
 }
 
@@ -175,6 +181,7 @@ func New(opts Options) *Handlers {
 func (h *Handlers) Register(g *echo.Group) {
 	g.GET("/paper/account", h.GetAccount)
 	g.POST("/paper/account/reset", h.ResetAccount)
+	g.POST("/paper/account/deposit", h.Deposit)
 	g.POST("/paper/orders", h.PlaceOrder)
 	g.GET("/paper/orders", h.ListOrders)
 	g.DELETE("/paper/orders/:id", h.CancelOrder)
@@ -242,7 +249,9 @@ func (h *Handlers) accountView(c echo.Context, state store.PaperAccountState) ac
 		h.log(c).Warn("paper account marked without prices", slog.String("error", err.Error()))
 		px = nil
 	}
-	return toAccountDTO(state, px, h.now(), h.cfg.PriceStaleAfter)
+	dto := toAccountDTO(state, px, h.now(), h.cfg.PriceStaleAfter)
+	dto.setDepositAllowance(state.Account, h.cfg.Deposit)
+	return dto
 }
 
 // ListOrders returns one page of the current epoch's orders, newest first.

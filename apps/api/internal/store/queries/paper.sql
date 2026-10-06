@@ -224,10 +224,12 @@ WHERE a.clerk_user_id = sqlc.arg(clerk_user_id)
 ORDER BY act.seq
 LIMIT sqlc.arg(row_limit);
 
--- Accounts the hourly equity job should value: touched recently (created or reset) or with
--- recent activity. Paged by id so one run never holds a huge result set.
+-- Accounts the hourly equity job should value: touched recently (created, reset or topped up)
+-- or with recent activity. Paged by id so one run never holds a huge result set. net_deposits
+-- comes from the same statement as epoch, and the caller reads balances in the same
+-- transaction, so a snapshot's equity and its net deposits describe one moment.
 -- name: ListActivePaperAccounts :many
-SELECT a.id, a.epoch
+SELECT a.id, a.epoch, a.net_deposits
 FROM paper_accounts a
 WHERE a.id > sqlc.arg(after_id)::UUID
   AND (
@@ -245,10 +247,11 @@ SELECT * FROM paper_balances
 WHERE account_id = ANY(sqlc.arg(account_ids)::UUID[])
 ORDER BY account_id, asset;
 
--- A rerun of the same hour (worker restart) is a no-op rather than an error.
+-- A rerun of the same hour (worker restart) is a no-op rather than an error. net_deposits is
+-- the value read together with the balances the equity was computed from, never a fresh read.
 -- name: InsertPaperEquitySnapshot :execrows
-INSERT INTO paper_equity_snapshots (account_id, epoch, taken_at, equity)
-VALUES ($1, $2, $3, $4)
+INSERT INTO paper_equity_snapshots (account_id, epoch, taken_at, equity, net_deposits)
+VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT (account_id, taken_at) DO NOTHING;
 
 -- starting_balance is the account's current one, which is the baseline of every snapshot the
@@ -283,3 +286,46 @@ WHERE f.account_id = a.id AND f.epoch < a.epoch AND f.filled_at < $1;
 DELETE FROM paper_orders o
 USING paper_accounts a
 WHERE o.account_id = a.id AND o.epoch < a.epoch AND o.updated_at < $1;
+
+-- Virtual USDT top-ups. Like every mutation above, these run only under the account lock.
+
+-- Deliberately not filtered on epoch, like GetPaperOrderByClientID: client_ref is unique per
+-- account across epochs, so the idempotency check has to see an old-epoch row to tell a replay
+-- from a reuse that would violate the constraint.
+-- name: GetPaperDepositByClientRef :one
+SELECT * FROM paper_deposits WHERE account_id = $1 AND client_ref = $2;
+
+-- name: InsertPaperDeposit :one
+INSERT INTO paper_deposits (account_id, epoch, client_ref, amount)
+VALUES ($1, $2, $3, $4)
+RETURNING *;
+
+-- Written whole, as BumpPaperAccountEpoch writes its columns: the store adds the deposit to the
+-- net_deposits it read under the lock, so a retried statement cannot double-apply.
+-- name: SetPaperAccountNetDeposits :one
+UPDATE paper_accounts
+SET net_deposits = $2, updated_at = NOW()
+WHERE id = $1
+RETURNING *;
+
+-- A separate statement from InsertPaperActivity, which every order path shares: a deposit entry
+-- has no order or fill, and its type is fixed.
+-- name: InsertPaperDepositActivity :one
+INSERT INTO paper_activity (account_id, epoch, type, deposit_id)
+VALUES ($1, $2, 'ACCOUNT_DEPOSIT', $3)
+RETURNING *;
+
+-- Deposits referenced by a page of activity; owner-scoped like ListPaperOrdersByIDs.
+-- name: ListPaperDepositsByIDs :many
+SELECT d.*
+FROM paper_deposits d
+JOIN paper_accounts a ON a.id = d.account_id
+WHERE a.clerk_user_id = sqlc.arg(clerk_user_id)
+  AND d.id = ANY(sqlc.arg(ids)::UUID[]);
+
+-- Old-epoch deposits, like the other stale rows, are invisible to every read; the activity
+-- entries that reference them go first in the prune order.
+-- name: DeleteStalePaperDeposits :execrows
+DELETE FROM paper_deposits d
+USING paper_accounts a
+WHERE d.account_id = a.id AND d.epoch < a.epoch AND d.created_at < $1;

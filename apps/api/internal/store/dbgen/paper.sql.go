@@ -121,6 +121,22 @@ func (q *Queries) DeleteStalePaperActivity(ctx context.Context, createdAt pgtype
 	return result.RowsAffected(), nil
 }
 
+const deleteStalePaperDeposits = `-- name: DeleteStalePaperDeposits :execrows
+DELETE FROM paper_deposits d
+USING paper_accounts a
+WHERE d.account_id = a.id AND d.epoch < a.epoch AND d.created_at < $1
+`
+
+// Old-epoch deposits, like the other stale rows, are invisible to every read; the activity
+// entries that reference them go first in the prune order.
+func (q *Queries) DeleteStalePaperDeposits(ctx context.Context, createdAt pgtype.Timestamptz) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteStalePaperDeposits, createdAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const deleteStalePaperFills = `-- name: DeleteStalePaperFills :execrows
 DELETE FROM paper_fills f
 USING paper_accounts a
@@ -164,6 +180,34 @@ func (q *Queries) GetPaperAccountByUser(ctx context.Context, clerkUserID string)
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.NetDeposits,
+	)
+	return i, err
+}
+
+const getPaperDepositByClientRef = `-- name: GetPaperDepositByClientRef :one
+
+SELECT id, account_id, epoch, client_ref, amount, created_at FROM paper_deposits WHERE account_id = $1 AND client_ref = $2
+`
+
+type GetPaperDepositByClientRefParams struct {
+	AccountID pgtype.UUID
+	ClientRef string
+}
+
+// Virtual USDT top-ups. Like every mutation above, these run only under the account lock.
+// Deliberately not filtered on epoch, like GetPaperOrderByClientID: client_ref is unique per
+// account across epochs, so the idempotency check has to see an old-epoch row to tell a replay
+// from a reuse that would violate the constraint.
+func (q *Queries) GetPaperDepositByClientRef(ctx context.Context, arg GetPaperDepositByClientRefParams) (PaperDeposit, error) {
+	row := q.db.QueryRow(ctx, getPaperDepositByClientRef, arg.AccountID, arg.ClientRef)
+	var i PaperDeposit
+	err := row.Scan(
+		&i.ID,
+		&i.AccountID,
+		&i.Epoch,
+		&i.ClientRef,
+		&i.Amount,
+		&i.CreatedAt,
 	)
 	return i, err
 }
@@ -395,26 +439,92 @@ func (q *Queries) InsertPaperActivity(ctx context.Context, arg InsertPaperActivi
 	return i, err
 }
 
-const insertPaperEquitySnapshot = `-- name: InsertPaperEquitySnapshot :execrows
-INSERT INTO paper_equity_snapshots (account_id, epoch, taken_at, equity)
+const insertPaperDeposit = `-- name: InsertPaperDeposit :one
+INSERT INTO paper_deposits (account_id, epoch, client_ref, amount)
 VALUES ($1, $2, $3, $4)
+RETURNING id, account_id, epoch, client_ref, amount, created_at
+`
+
+type InsertPaperDepositParams struct {
+	AccountID pgtype.UUID
+	Epoch     int32
+	ClientRef string
+	Amount    decimal.Decimal
+}
+
+func (q *Queries) InsertPaperDeposit(ctx context.Context, arg InsertPaperDepositParams) (PaperDeposit, error) {
+	row := q.db.QueryRow(ctx, insertPaperDeposit,
+		arg.AccountID,
+		arg.Epoch,
+		arg.ClientRef,
+		arg.Amount,
+	)
+	var i PaperDeposit
+	err := row.Scan(
+		&i.ID,
+		&i.AccountID,
+		&i.Epoch,
+		&i.ClientRef,
+		&i.Amount,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const insertPaperDepositActivity = `-- name: InsertPaperDepositActivity :one
+INSERT INTO paper_activity (account_id, epoch, type, deposit_id)
+VALUES ($1, $2, 'ACCOUNT_DEPOSIT', $3)
+RETURNING seq, account_id, epoch, type, order_id, fill_id, created_at, deposit_id, order_list_id
+`
+
+type InsertPaperDepositActivityParams struct {
+	AccountID pgtype.UUID
+	Epoch     int32
+	DepositID pgtype.UUID
+}
+
+// A separate statement from InsertPaperActivity, which every order path shares: a deposit entry
+// has no order or fill, and its type is fixed.
+func (q *Queries) InsertPaperDepositActivity(ctx context.Context, arg InsertPaperDepositActivityParams) (PaperActivity, error) {
+	row := q.db.QueryRow(ctx, insertPaperDepositActivity, arg.AccountID, arg.Epoch, arg.DepositID)
+	var i PaperActivity
+	err := row.Scan(
+		&i.Seq,
+		&i.AccountID,
+		&i.Epoch,
+		&i.Type,
+		&i.OrderID,
+		&i.FillID,
+		&i.CreatedAt,
+		&i.DepositID,
+		&i.OrderListID,
+	)
+	return i, err
+}
+
+const insertPaperEquitySnapshot = `-- name: InsertPaperEquitySnapshot :execrows
+INSERT INTO paper_equity_snapshots (account_id, epoch, taken_at, equity, net_deposits)
+VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT (account_id, taken_at) DO NOTHING
 `
 
 type InsertPaperEquitySnapshotParams struct {
-	AccountID pgtype.UUID
-	Epoch     int32
-	TakenAt   pgtype.Timestamptz
-	Equity    decimal.Decimal
+	AccountID   pgtype.UUID
+	Epoch       int32
+	TakenAt     pgtype.Timestamptz
+	Equity      decimal.Decimal
+	NetDeposits decimal.Decimal
 }
 
-// A rerun of the same hour (worker restart) is a no-op rather than an error.
+// A rerun of the same hour (worker restart) is a no-op rather than an error. net_deposits is
+// the value read together with the balances the equity was computed from, never a fresh read.
 func (q *Queries) InsertPaperEquitySnapshot(ctx context.Context, arg InsertPaperEquitySnapshotParams) (int64, error) {
 	result, err := q.db.Exec(ctx, insertPaperEquitySnapshot,
 		arg.AccountID,
 		arg.Epoch,
 		arg.TakenAt,
 		arg.Equity,
+		arg.NetDeposits,
 	)
 	if err != nil {
 		return 0, err
@@ -567,7 +677,7 @@ func (q *Queries) InsertPaperOrder(ctx context.Context, arg InsertPaperOrderPara
 }
 
 const listActivePaperAccounts = `-- name: ListActivePaperAccounts :many
-SELECT a.id, a.epoch
+SELECT a.id, a.epoch, a.net_deposits
 FROM paper_accounts a
 WHERE a.id > $1::UUID
   AND (
@@ -588,12 +698,15 @@ type ListActivePaperAccountsParams struct {
 }
 
 type ListActivePaperAccountsRow struct {
-	ID    pgtype.UUID
-	Epoch int32
+	ID          pgtype.UUID
+	Epoch       int32
+	NetDeposits decimal.Decimal
 }
 
-// Accounts the hourly equity job should value: touched recently (created or reset) or with
-// recent activity. Paged by id so one run never holds a huge result set.
+// Accounts the hourly equity job should value: touched recently (created, reset or topped up)
+// or with recent activity. Paged by id so one run never holds a huge result set. net_deposits
+// comes from the same statement as epoch, and the caller reads balances in the same
+// transaction, so a snapshot's equity and its net deposits describe one moment.
 func (q *Queries) ListActivePaperAccounts(ctx context.Context, arg ListActivePaperAccountsParams) ([]ListActivePaperAccountsRow, error) {
 	rows, err := q.db.Query(ctx, listActivePaperAccounts, arg.AfterID, arg.Since, arg.RowLimit)
 	if err != nil {
@@ -603,7 +716,7 @@ func (q *Queries) ListActivePaperAccounts(ctx context.Context, arg ListActivePap
 	items := []ListActivePaperAccountsRow{}
 	for rows.Next() {
 		var i ListActivePaperAccountsRow
-		if err := rows.Scan(&i.ID, &i.Epoch); err != nil {
+		if err := rows.Scan(&i.ID, &i.Epoch, &i.NetDeposits); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -842,6 +955,47 @@ func (q *Queries) ListPaperBalancesForAccounts(ctx context.Context, accountIds [
 			&i.Asset,
 			&i.Free,
 			&i.Locked,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listPaperDepositsByIDs = `-- name: ListPaperDepositsByIDs :many
+SELECT d.id, d.account_id, d.epoch, d.client_ref, d.amount, d.created_at
+FROM paper_deposits d
+JOIN paper_accounts a ON a.id = d.account_id
+WHERE a.clerk_user_id = $1
+  AND d.id = ANY($2::UUID[])
+`
+
+type ListPaperDepositsByIDsParams struct {
+	ClerkUserID string
+	Ids         []pgtype.UUID
+}
+
+// Deposits referenced by a page of activity; owner-scoped like ListPaperOrdersByIDs.
+func (q *Queries) ListPaperDepositsByIDs(ctx context.Context, arg ListPaperDepositsByIDsParams) ([]PaperDeposit, error) {
+	rows, err := q.db.Query(ctx, listPaperDepositsByIDs, arg.ClerkUserID, arg.Ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []PaperDeposit{}
+	for rows.Next() {
+		var i PaperDeposit
+		if err := rows.Scan(
+			&i.ID,
+			&i.AccountID,
+			&i.Epoch,
+			&i.ClientRef,
+			&i.Amount,
+			&i.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1343,6 +1497,35 @@ func (q *Queries) MarkPaperOrderFilled(ctx context.Context, id pgtype.UUID) (Pap
 		&i.TrailingExtreme,
 		&i.TrailingExtremeTime,
 		&i.OrderListID,
+	)
+	return i, err
+}
+
+const setPaperAccountNetDeposits = `-- name: SetPaperAccountNetDeposits :one
+UPDATE paper_accounts
+SET net_deposits = $2, updated_at = NOW()
+WHERE id = $1
+RETURNING id, clerk_user_id, epoch, starting_balance, created_at, updated_at, net_deposits
+`
+
+type SetPaperAccountNetDepositsParams struct {
+	ID          pgtype.UUID
+	NetDeposits decimal.Decimal
+}
+
+// Written whole, as BumpPaperAccountEpoch writes its columns: the store adds the deposit to the
+// net_deposits it read under the lock, so a retried statement cannot double-apply.
+func (q *Queries) SetPaperAccountNetDeposits(ctx context.Context, arg SetPaperAccountNetDepositsParams) (PaperAccount, error) {
+	row := q.db.QueryRow(ctx, setPaperAccountNetDeposits, arg.ID, arg.NetDeposits)
+	var i PaperAccount
+	err := row.Scan(
+		&i.ID,
+		&i.ClerkUserID,
+		&i.Epoch,
+		&i.StartingBalance,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.NetDeposits,
 	)
 	return i, err
 }

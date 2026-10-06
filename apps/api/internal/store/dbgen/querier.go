@@ -72,6 +72,9 @@ type Querier interface {
 	// references fills and orders; the FKs cascade anyway, but explicit deletes keep the counts
 	// honest. An order's updated_at is its last state change, which is never earlier than its fill.
 	DeleteStalePaperActivity(ctx context.Context, createdAt pgtype.Timestamptz) (int64, error)
+	// Old-epoch deposits, like the other stale rows, are invisible to every read; the activity
+	// entries that reference them go first in the prune order.
+	DeleteStalePaperDeposits(ctx context.Context, createdAt pgtype.Timestamptz) (int64, error)
 	DeleteStalePaperFills(ctx context.Context, filledAt pgtype.Timestamptz) (int64, error)
 	DeleteStalePaperOrders(ctx context.Context, updatedAt pgtype.Timestamptz) (int64, error)
 	// The retention sweep, one bounded batch at a time.
@@ -84,6 +87,11 @@ type Querier interface {
 	// (clerk_user_id, symbol) and has no surrogate id, so the subquery selects the pair.
 	DeleteWatchlistRowsOlderThan(ctx context.Context, arg DeleteWatchlistRowsOlderThanParams) (int64, error)
 	GetPaperAccountByUser(ctx context.Context, clerkUserID string) (PaperAccount, error)
+	// Virtual USDT top-ups. Like every mutation above, these run only under the account lock.
+	// Deliberately not filtered on epoch, like GetPaperOrderByClientID: client_ref is unique per
+	// account across epochs, so the idempotency check has to see an old-epoch row to tell a replay
+	// from a reuse that would violate the constraint.
+	GetPaperDepositByClientRef(ctx context.Context, arg GetPaperDepositByClientRefParams) (PaperDeposit, error)
 	// Orders fill in full, so there is at most one fill per order. Used by the idempotent replay.
 	GetPaperFillByOrder(ctx context.Context, orderID pgtype.UUID) (PaperFill, error)
 	// Advisory only: the worker learns which account to lock from it, then re-reads the order
@@ -168,7 +176,12 @@ type Querier interface {
 	InsertPaperAccount(ctx context.Context, arg InsertPaperAccountParams) (PaperAccount, error)
 	// Only ever called under the account lock; that is what makes the per-account seq gap-free.
 	InsertPaperActivity(ctx context.Context, arg InsertPaperActivityParams) (PaperActivity, error)
-	// A rerun of the same hour (worker restart) is a no-op rather than an error.
+	InsertPaperDeposit(ctx context.Context, arg InsertPaperDepositParams) (PaperDeposit, error)
+	// A separate statement from InsertPaperActivity, which every order path shares: a deposit entry
+	// has no order or fill, and its type is fixed.
+	InsertPaperDepositActivity(ctx context.Context, arg InsertPaperDepositActivityParams) (PaperActivity, error)
+	// A rerun of the same hour (worker restart) is a no-op rather than an error. net_deposits is
+	// the value read together with the balances the equity was computed from, never a fresh read.
 	InsertPaperEquitySnapshot(ctx context.Context, arg InsertPaperEquitySnapshotParams) (int64, error)
 	InsertPaperFill(ctx context.Context, arg InsertPaperFillParams) (PaperFill, error)
 	// The trigger columns are NULL for MARKET, LIMIT and LIMIT_MAKER. working_time is not here: an
@@ -180,8 +193,10 @@ type Querier interface {
 	// /v1/watchlist/:symbol/telegram-direction: a direction set on a non-watchlist
 	// symbol would silently never fire, so the API refuses the request.
 	IsWatchlistSymbol(ctx context.Context, arg IsWatchlistSymbolParams) (string, error)
-	// Accounts the hourly equity job should value: touched recently (created or reset) or with
-	// recent activity. Paged by id so one run never holds a huge result set.
+	// Accounts the hourly equity job should value: touched recently (created, reset or topped up)
+	// or with recent activity. Paged by id so one run never holds a huge result set. net_deposits
+	// comes from the same statement as epoch, and the caller reads balances in the same
+	// transaction, so a snapshot's equity and its net deposits describe one moment.
 	ListActivePaperAccounts(ctx context.Context, arg ListActivePaperAccountsParams) ([]ListActivePaperAccountsRow, error)
 	// One page of history, newest first.
 	//
@@ -222,6 +237,8 @@ type Querier interface {
 	ListPaperActivityAfter(ctx context.Context, arg ListPaperActivityAfterParams) ([]PaperActivity, error)
 	ListPaperBalances(ctx context.Context, accountID pgtype.UUID) ([]PaperBalance, error)
 	ListPaperBalancesForAccounts(ctx context.Context, accountIds []pgtype.UUID) ([]PaperBalance, error)
+	// Deposits referenced by a page of activity; owner-scoped like ListPaperOrdersByIDs.
+	ListPaperDepositsByIDs(ctx context.Context, arg ListPaperDepositsByIDsParams) ([]PaperDeposit, error)
 	// starting_balance is the account's current one, which is the baseline of every snapshot the
 	// epoch join lets through: a reset is the only thing that changes it, and it bumps the epoch.
 	ListPaperEquity(ctx context.Context, arg ListPaperEquityParams) ([]ListPaperEquityRow, error)
@@ -303,6 +320,9 @@ type Querier interface {
 	// chat_id guard keeps a stale failure from revoking a re-link to a different chat that
 	// landed between the dispatcher's target lookup and the failed send.
 	RevokeTelegramLinkForChat(ctx context.Context, arg RevokeTelegramLinkForChatParams) error
+	// Written whole, as BumpPaperAccountEpoch writes its columns: the store adds the deposit to the
+	// net_deposits it read under the lock, so a retried statement cannot double-apply.
+	SetPaperAccountNetDeposits(ctx context.Context, arg SetPaperAccountNetDepositsParams) (PaperAccount, error)
 	// Taken by the sweep so that several API replicas running the same ticker do not delete the
 	// same rows at once. Transaction-scoped, so a replica that dies mid-sweep releases it.
 	TryAlertRetentionLock(ctx context.Context, lockKey int64) (bool, error)

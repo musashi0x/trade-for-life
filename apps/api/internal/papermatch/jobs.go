@@ -226,7 +226,9 @@ func (j *Jobs) SnapshotEquity(ctx context.Context, now time.Time) (SnapshotStats
 				stats.StaleAccounts++
 			}
 			writeCtx, cancel := context.WithTimeout(ctx, jobStepTimeout)
-			err := j.store.InsertEquitySnapshot(writeCtx, acct.AccountID, acct.Epoch, takenAt, equity)
+			// NetDeposits is the value read with these balances, so the snapshot's equity and
+			// its PnL baseline describe the same moment even if a deposit lands before the write.
+			err := j.store.InsertEquitySnapshot(writeCtx, acct.AccountID, acct.Epoch, takenAt, equity, acct.NetDeposits)
 			cancel()
 			if err != nil {
 				if ctx.Err() != nil {
@@ -289,7 +291,8 @@ func (j *Jobs) runPrune(ctx context.Context, now time.Time) bool {
 	return true
 }
 
-// Prune deletes snapshots and old-epoch history older than the retention window.
+// Prune deletes snapshots and old-epoch history (orders, fills, deposits, activity) older than
+// the retention window.
 func (j *Jobs) Prune(ctx context.Context, now time.Time) (int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, pruneTimeout)
 	defer cancel()

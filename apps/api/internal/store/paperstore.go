@@ -26,6 +26,8 @@ const (
 	PaperActivityOrderFilled   = "ORDER_FILLED"
 	PaperActivityOrderCanceled = "ORDER_CANCELED"
 	PaperActivityAccountReset  = "ACCOUNT_RESET"
+
+	PaperActivityAccountDeposit = "ACCOUNT_DEPOSIT"
 )
 
 // PaperCancelReasonReset is recorded on the open orders a reset closes, so a pruned-later
@@ -119,13 +121,16 @@ type PaperFill struct {
 	FilledAt       time.Time
 }
 
-// PaperActivity is one feed entry. Order is nil only for ACCOUNT_RESET; Fill is set only for
-// ORDER_FILLED. Both carry the row's current state, not its state when the entry was written.
+// PaperActivity is one feed entry. Order is nil for the entries that are not about an order
+// (ACCOUNT_RESET and ACCOUNT_DEPOSIT); Fill is set only for ORDER_FILLED and Deposit only for
+// ACCOUNT_DEPOSIT. Order and Fill carry the row's current state, not its state when the entry
+// was written.
 type PaperActivity struct {
 	Seq       int64
 	Type      string
 	Order     *PaperOrder
 	Fill      *PaperFill
+	Deposit   *PaperDeposit
 	CreatedAt time.Time
 }
 
@@ -179,12 +184,14 @@ type EquityPoint struct {
 	PnL         decimal.Decimal
 }
 
-// AccountBalances is one account's holdings as the equity job values them. Epoch is read in
-// the same snapshot as the balances, so a snapshot is never filed under the wrong epoch.
+// AccountBalances is one account's holdings as the equity job values them. Epoch and
+// NetDeposits are read in the same snapshot as the balances, so a snapshot is never filed
+// under the wrong epoch and its PnL baseline always matches the equity it was valued from.
 type AccountBalances struct {
-	AccountID uuid.UUID
-	Epoch     int32
-	Balances  papertrade.Balances
+	AccountID   uuid.UUID
+	Epoch       int32
+	NetDeposits decimal.Decimal
+	Balances    papertrade.Balances
 }
 
 // PaperStore persists paper trading. Every mutation is one transaction that locks the
@@ -876,13 +883,16 @@ func (s *PaperStore) ListActivity(
 			return fmt.Errorf("list paper activity: %w", err)
 		}
 
-		var orderIDs, fillIDs []pgtype.UUID
+		var orderIDs, fillIDs, depositIDs []pgtype.UUID
 		for _, r := range rows {
 			if r.OrderID.Valid {
 				orderIDs = append(orderIDs, r.OrderID)
 			}
 			if r.FillID.Valid {
 				fillIDs = append(fillIDs, r.FillID)
+			}
+			if r.DepositID.Valid {
+				depositIDs = append(depositIDs, r.DepositID)
 			}
 		}
 		orders := make(map[uuid.UUID]PaperOrder, len(orderIDs))
@@ -912,6 +922,20 @@ func (s *PaperStore) ListActivity(
 			}
 		}
 
+		deposits := make(map[uuid.UUID]PaperDeposit, len(depositIDs))
+		if len(depositIDs) > 0 {
+			depositRows, err := q.ListPaperDepositsByIDs(ctx, dbgen.ListPaperDepositsByIDsParams{
+				ClerkUserID: clerkUserID, Ids: depositIDs,
+			})
+			if err != nil {
+				return fmt.Errorf("list paper activity deposits: %w", err)
+			}
+			for _, r := range depositRows {
+				d := depositFromRow(r)
+				deposits[d.ID] = d
+			}
+		}
+
 		out = make([]PaperActivity, len(rows))
 		for i, r := range rows {
 			entry := PaperActivity{Seq: r.Seq, Type: r.Type, CreatedAt: r.CreatedAt.Time}
@@ -920,6 +944,9 @@ func (s *PaperStore) ListActivity(
 			}
 			if f, ok := fills[uuidOf(r.FillID)]; ok && r.FillID.Valid {
 				entry.Fill = &f
+			}
+			if d, ok := deposits[uuidOf(r.DepositID)]; ok && r.DepositID.Valid {
+				entry.Deposit = &d
 			}
 			out[i] = entry
 		}
@@ -994,8 +1021,8 @@ func (s *PaperStore) ListOpenOrdersForSymbols(ctx context.Context, symbols []str
 // ActiveAccountBalances returns one page of accounts the equity job should value — created,
 // reset or traded since `since` — with their balances, ordered by id. Pass the last
 // AccountID as afterID for the next page (uuid.Nil for the first); a short page is the last.
-// Accounts and balances come from one snapshot so a reset mid-page cannot pair the old epoch
-// with the new balances.
+// Accounts and balances come from one snapshot so a reset or a deposit mid-page cannot pair
+// the old epoch or net deposits with the new balances.
 func (s *PaperStore) ActiveAccountBalances(
 	ctx context.Context, since time.Time, afterID uuid.UUID, limit int,
 ) ([]AccountBalances, error) {
@@ -1020,7 +1047,9 @@ func (s *PaperStore) ActiveAccountBalances(
 		for i, a := range accts {
 			ids[i] = a.ID
 			index[uuidOf(a.ID)] = i
-			out[i] = AccountBalances{AccountID: uuidOf(a.ID), Epoch: a.Epoch, Balances: papertrade.Balances{}}
+			out[i] = AccountBalances{
+				AccountID: uuidOf(a.ID), Epoch: a.Epoch, NetDeposits: a.NetDeposits, Balances: papertrade.Balances{},
+			}
 		}
 		rows, err := q.ListPaperBalancesForAccounts(ctx, ids)
 		if err != nil {
@@ -1039,25 +1068,29 @@ func (s *PaperStore) ActiveAccountBalances(
 	return out, nil
 }
 
-// InsertEquitySnapshot records one snapshot. A second snapshot for the same account and
-// instant is silently ignored, so a rerun after a worker restart is harmless.
+// InsertEquitySnapshot records one snapshot. netDeposits must be the value
+// ActiveAccountBalances returned with the balances the equity was computed from, never a fresh
+// read: a deposit between the two would pair equity that lacks it with a baseline that has it.
+// A second snapshot for the same account and instant is silently ignored, so a rerun after a
+// worker restart is harmless.
 func (s *PaperStore) InsertEquitySnapshot(
-	ctx context.Context, accountID uuid.UUID, epoch int32, takenAt time.Time, equity decimal.Decimal,
+	ctx context.Context, accountID uuid.UUID, epoch int32, takenAt time.Time, equity, netDeposits decimal.Decimal,
 ) error {
 	if _, err := s.queries.InsertPaperEquitySnapshot(ctx, dbgen.InsertPaperEquitySnapshotParams{
-		AccountID: pgUUID(accountID),
-		Epoch:     epoch,
-		TakenAt:   pgTime(takenAt),
-		Equity:    equity,
+		AccountID:   pgUUID(accountID),
+		Epoch:       epoch,
+		TakenAt:     pgTime(takenAt),
+		Equity:      equity,
+		NetDeposits: netDeposits,
 	}); err != nil {
 		return fmt.Errorf("insert paper equity snapshot: %w", err)
 	}
 	return nil
 }
 
-// Prune deletes snapshots older than the cutoff and old-epoch orders, fills and activity
-// older than it, returning the number of rows deleted. Current-epoch history is kept: it is
-// what the user is looking at.
+// Prune deletes snapshots older than the cutoff and old-epoch orders, fills, deposits and
+// activity older than it, returning the number of rows deleted. Current-epoch history is kept:
+// it is what the user is looking at.
 //
 // The statements run independently rather than in one transaction. Each is idempotent and
 // touches only rows no reader can see, so a failure part-way leaves nothing inconsistent and
@@ -1070,6 +1103,7 @@ func (s *PaperStore) Prune(ctx context.Context, olderThan time.Time) (int64, err
 	}{
 		{"equity snapshots", s.queries.DeletePaperEquitySnapshotsBefore},
 		{"activity", s.queries.DeleteStalePaperActivity},
+		{"deposits", s.queries.DeleteStalePaperDeposits},
 		{"fills", s.queries.DeleteStalePaperFills},
 		{"orders", s.queries.DeleteStalePaperOrders},
 	}

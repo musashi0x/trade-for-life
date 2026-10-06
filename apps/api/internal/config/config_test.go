@@ -302,6 +302,8 @@ func TestPaperTradingDefaults(t *testing.T) {
 		{"PaperStartingBalance", cfg.PaperStartingBalance.String(), "10000"},
 		{"PaperMakerFee", cfg.PaperMakerFee.String(), "0.001"},
 		{"PaperTakerFee", cfg.PaperTakerFee.String(), "0.001"},
+		{"PaperTopupMax", cfg.PaperTopupMax.String(), "100000"},
+		{"PaperBalanceCap", cfg.PaperBalanceCap.String(), "1000000"},
 	}
 	for _, c := range checks {
 		if c.got != c.want {
@@ -337,6 +339,19 @@ func TestPaperTradingSettingsValidation(t *testing.T) {
 		{name: "a custom starting balance", key: "PAPER_STARTING_BALANCE", raw: "2500.50"},
 		{name: "a stale window must be a duration", key: "PAPER_PRICE_STALE_AFTER", raw: "10", wantErr: true},
 		{name: "zero open orders is refused", key: "PAPER_MAX_OPEN_ORDERS", raw: "0", wantErr: true},
+		{name: "a custom top-up maximum", key: "PAPER_TOPUP_MAX", raw: "25000.5"},
+		{name: "a zero top-up maximum is refused", key: "PAPER_TOPUP_MAX", raw: "0", wantErr: true},
+		{name: "a negative top-up maximum is refused", key: "PAPER_TOPUP_MAX", raw: "-1", wantErr: true},
+		{name: "a top-up maximum must be a number", key: "PAPER_TOPUP_MAX", raw: "lots", wantErr: true},
+		{name: "a top-up maximum above the ceiling is refused", key: "PAPER_TOPUP_MAX", raw: "10000000000001", wantErr: true},
+		{name: "a custom balance cap", key: "PAPER_BALANCE_CAP", raw: "500000"},
+		{name: "a zero balance cap is refused", key: "PAPER_BALANCE_CAP", raw: "0", wantErr: true},
+		{name: "a balance cap must be a number", key: "PAPER_BALANCE_CAP", raw: "none", wantErr: true},
+		{name: "a top-up maximum above the default cap is refused", key: "PAPER_TOPUP_MAX", raw: "1000001", wantErr: true},
+		{name: "a top-up maximum equal to the cap is allowed", key: "PAPER_TOPUP_MAX", raw: "1000000"},
+		{name: "a balance cap below the default top-up maximum is refused", key: "PAPER_BALANCE_CAP", raw: "99999", wantErr: true},
+		{name: "a balance cap at the starting balance is refused", key: "PAPER_BALANCE_CAP", raw: "10000", wantErr: true},
+		{name: "a starting balance at the default cap is refused", key: "PAPER_STARTING_BALANCE", raw: "1000000", wantErr: true},
 	}
 
 	for _, tt := range tests {
@@ -514,6 +529,69 @@ func TestNewsSettings(t *testing.T) {
 			if cfg.NewsPollInterval != tt.wantPoll || cfg.NewsRetention != tt.wantRetain {
 				t.Errorf("poll/retention = %v/%v, want %v/%v",
 					cfg.NewsPollInterval, cfg.NewsRetention, tt.wantPoll, tt.wantRetain)
+			}
+		})
+	}
+}
+
+// The two top-up limits are checked against each other and against the starting balance, and
+// each failure names the setting that has to change.
+func TestPaperTopupCrossChecks(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     map[string]string
+		wantErr string
+		// absent is text the error must not contain.
+		absent string
+	}{
+		{
+			name: "cap above both is accepted",
+			env:  map[string]string{"PAPER_TOPUP_MAX": "5000", "PAPER_BALANCE_CAP": "20000"},
+		},
+		{
+			name:    "top-up maximum above the cap",
+			env:     map[string]string{"PAPER_TOPUP_MAX": "30000", "PAPER_BALANCE_CAP": "20000"},
+			wantErr: "PAPER_TOPUP_MAX (30000) must not exceed PAPER_BALANCE_CAP (20000)",
+		},
+		{
+			name:    "cap equal to the starting balance",
+			env:     map[string]string{"PAPER_TOPUP_MAX": "5000", "PAPER_BALANCE_CAP": "10000"},
+			wantErr: "PAPER_STARTING_BALANCE (10000) must be below PAPER_BALANCE_CAP (10000)",
+		},
+		{
+			name:    "starting balance above the cap",
+			env:     map[string]string{"PAPER_TOPUP_MAX": "5000", "PAPER_BALANCE_CAP": "20000", "PAPER_STARTING_BALANCE": "25000"},
+			wantErr: "PAPER_STARTING_BALANCE (25000) must be below PAPER_BALANCE_CAP (20000)",
+		},
+		{
+			name:    "an unparsable cap does not add a misleading cross-check",
+			env:     map[string]string{"PAPER_BALANCE_CAP": "lots"},
+			wantErr: "PAPER_BALANCE_CAP must be a decimal number",
+			absent:  "must not exceed",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setValid(t)
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+
+			_, err := config.Load("api")
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Load() = %v, want no error", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Load() = nil error, want one containing %q", tt.wantErr)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("error = %v, want it to contain %q", err, tt.wantErr)
+			}
+			if tt.absent != "" && strings.Contains(err.Error(), tt.absent) {
+				t.Errorf("error = %v, want it not to contain %q", err, tt.absent)
 			}
 		})
 	}

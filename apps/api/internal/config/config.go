@@ -98,6 +98,10 @@ const (
 	DefaultPaperSlippageBps     = 5
 	DefaultPaperPriceStaleAfter = 10 * time.Second
 	DefaultPaperMaxOpenOrders   = 50
+	// Virtual top-up limits: the most one request may add, and the most an account may hold
+	// in starting balance plus net deposits. Both are in USDT.
+	DefaultPaperTopupMax   = "100000"
+	DefaultPaperBalanceCap = "1000000"
 )
 
 // Config is the fully validated configuration for either binary.
@@ -227,6 +231,11 @@ type Config struct {
 	// fill against it.
 	PaperPriceStaleAfter time.Duration
 	PaperMaxOpenOrders   int
+	// PaperTopupMax is the largest single virtual deposit. PaperBalanceCap bounds starting
+	// balance plus net deposits for one reset epoch. The cap is on what was put in, not on
+	// equity, so it needs no prices and losing money first cannot raise the allowance.
+	PaperTopupMax   decimal.Decimal
+	PaperBalanceCap decimal.Decimal
 }
 
 // AuthEnabled reports whether the authenticated endpoints can be served.
@@ -303,6 +312,8 @@ func (c *Config) LogValue() slog.Value {
 		slog.Int("paper_slippage_bps", c.PaperSlippageBps),
 		slog.Int64("paper_price_stale_after_ms", c.PaperPriceStaleAfter.Milliseconds()),
 		slog.Int("paper_max_open_orders", c.PaperMaxOpenOrders),
+		slog.String("paper_topup_max", c.PaperTopupMax.String()),
+		slog.String("paper_balance_cap", c.PaperBalanceCap.String()),
 	)
 }
 
@@ -507,6 +518,37 @@ func Load(service string) (*Config, error) {
 	cfg.PaperMaxOpenOrders, err = positiveInt("PAPER_MAX_OPEN_ORDERS", DefaultPaperMaxOpenOrders)
 	if err != nil {
 		problems = append(problems, err.Error())
+	}
+
+	// Top-up limits. They share the starting balance's ceiling, which is far inside what
+	// NUMERIC(38,18) holds. The cross-checks run only when every value parsed: against the
+	// zero a failed parse leaves behind, they would add a second, misleading complaint.
+	topupMaxOK, balanceCapOK := true, true
+	cfg.PaperTopupMax, err = decimalInRange(
+		"PAPER_TOPUP_MAX", DefaultPaperTopupMax, decimal.Zero, false, decimal.New(1, 12))
+	if err != nil {
+		topupMaxOK = false
+		problems = append(problems, err.Error())
+	}
+	cfg.PaperBalanceCap, err = decimalInRange(
+		"PAPER_BALANCE_CAP", DefaultPaperBalanceCap, decimal.Zero, false, decimal.New(1, 12))
+	if err != nil {
+		balanceCapOK = false
+		problems = append(problems, err.Error())
+	}
+	if balanceCapOK {
+		if topupMaxOK && cfg.PaperTopupMax.GreaterThan(cfg.PaperBalanceCap) {
+			problems = append(problems, fmt.Sprintf(
+				"PAPER_TOPUP_MAX (%s) must not exceed PAPER_BALANCE_CAP (%s)",
+				cfg.PaperTopupMax, cfg.PaperBalanceCap))
+		}
+		// An account that starts at or over the cap could never be topped up, and a reset
+		// would restore it to a state the cap already forbids.
+		if !cfg.PaperStartingBalance.IsZero() && cfg.PaperStartingBalance.GreaterThanOrEqual(cfg.PaperBalanceCap) {
+			problems = append(problems, fmt.Sprintf(
+				"PAPER_STARTING_BALANCE (%s) must be below PAPER_BALANCE_CAP (%s)",
+				cfg.PaperStartingBalance, cfg.PaperBalanceCap))
+		}
 	}
 
 	cfg.ClerkSecretKey = os.Getenv("CLERK_SECRET_KEY")
