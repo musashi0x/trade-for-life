@@ -7,6 +7,12 @@ import "github.com/shopspring/decimal"
 // or rest and lock funds. It validates the request itself, so a caller cannot plan an
 // order it forgot to validate.
 //
+// LIMIT_MAKER and the two stop types never fill on placement. A LIMIT_MAKER that would take
+// is refused with PAPER_WOULD_MATCH_IMMEDIATELY; a stop whose trigger condition already holds
+// against ref is refused with PAPER_WOULD_TRIGGER_IMMEDIATELY (Binance documents both). A
+// trailing order without a stopPrice has no such check: its tracking simply starts with the
+// next sample. Everything else rests with the reservation a LIMIT at the same price would take.
+//
 // ref is the newest price sample for the symbol. The caller has already rejected it if
 // it is stale; the engine only refuses a non-positive one. A resting limit needs ref
 // too: its EventTime becomes the order's accepted_price_time, and Triggers will only
@@ -69,41 +75,71 @@ func planMarket(req OrderRequest, f Filters, bal Balances, ref PriceSample, fees
 	return Placement{Fill: &fill, Quantity: qty}, nil
 }
 
-// planLimit fills a marketable limit immediately as a taker and rests everything else.
+// planLimit fills a marketable LIMIT immediately as a taker and rests everything else.
 //
-// Marketable means the reference strictly trades through the limit, the same strict
-// rule Triggers applies to resting orders: a limit placed exactly at the market rests.
-// The taker price is the slipped reference capped at the limit, so the user is never
-// filled worse than they asked. The notional floor was checked at the limit price,
-// which is what Binance validates a LIMIT against, so it is not re-checked at the
-// (better) fill price.
+// Marketable means the reference strictly trades through the limit, the same strict rule
+// Triggers applies to resting orders: a limit placed exactly at the market rests. The taker
+// price is the slipped reference capped at the limit (TakerFill), so the user is never filled
+// worse than they asked. The notional floor was checked at the limit price, which is what
+// Binance validates a LIMIT against, so it is not re-checked at the (better) fill price.
+//
+// A LIMIT_MAKER is checked against the same strict rule, so one priced exactly at the last
+// trade rests here where Binance, which checks the best opposite book price inclusively, might
+// refuse it. A stop type is checked against its trigger condition instead, inclusively, as the
+// trigger itself is.
 func planLimit(req OrderRequest, f Filters, bal Balances, ref PriceSample, fees FeeSchedule) (Placement, error) {
 	limit := req.Price
 	qty := req.Quantity
 
-	if marketable(req.Side, limit, ref.Price) {
-		price := slippedPrice(req.Side, ref.Price, f.TickSize, fees.slippage())
-		if req.Side == SideBuy {
-			price = decimal.Min(price, limit)
-		} else {
-			price = decimal.Max(price, limit)
-		}
-		fill := newFill(req.Side, price, qty, fees.Taker, LiquidityTaker, ref)
+	switch {
+	case req.Type == TypeLimitMaker && Marketable(req.Side, limit, ref.Price):
+		return Placement{}, reject(ErrWouldMatchImmediately,
+			"post-only %s at %s would match the market price %s immediately", req.Side, limit, ref.Price)
+
+	case req.Type.IsStop() && req.StopPrice.IsPositive() &&
+		StopConditionMet(req.Type, req.Side, req.StopPrice, ref.Price):
+		return Placement{}, reject(ErrWouldTriggerImmediately,
+			"%s %s with stop price %s would trigger immediately at the market price %s",
+			req.Type, req.Side, req.StopPrice, ref.Price)
+
+	case req.Type == TypeLimit && Marketable(req.Side, limit, ref.Price):
+		fill := TakerFill(req.Side, limit, qty, ref, f.TickSize, fees)
 		if err := checkFillAffordable(fill, req.BaseAsset, bal); err != nil {
 			return Placement{}, err
 		}
 		return Placement{Fill: &fill, Quantity: qty}, nil
 	}
 
-	rest := RestPlan{LockAsset: req.BaseAsset, LockAmount: qty}
-	if req.Side == SideBuy {
-		rest = RestPlan{LockAsset: QuoteAsset, LockAmount: buyLock(limit, qty, fees)}
-	}
+	rest := RestLock(req.Side, req.BaseAsset, limit, qty, fees)
 	if free := bal.Get(rest.LockAsset).Free; free.LessThan(rest.LockAmount) {
 		return Placement{}, reject(ErrInsufficientBalance,
 			"order needs %s %s but only %s is free", rest.LockAmount, rest.LockAsset, free)
 	}
 	return Placement{Rest: &rest, Quantity: qty}, nil
+}
+
+// RestLock is the reservation a resting limit-style order holds: the base quantity for a
+// SELL, and for a BUY its notional plus the larger fee rate (buyLock). Stop orders hold it
+// while they wait for their trigger, so a triggered stop can always pay for its own fill.
+func RestLock(side Side, base string, limit, qty decimal.Decimal, fees FeeSchedule) RestPlan {
+	if side == SideBuy {
+		return RestPlan{LockAsset: QuoteAsset, LockAmount: buyLock(limit, qty, fees)}
+	}
+	return RestPlan{LockAsset: base, LockAmount: qty}
+}
+
+// TakerFill prices a limit-style order that is marketable against s: the reference slipped
+// against the user and snapped to tick, capped at the limit so the user is never filled worse
+// than they asked. The cap is also what keeps a BUY's cost inside the buyLock it reserved at
+// its limit price, which is why the worker can take-fill a triggered stop against that lock.
+func TakerFill(side Side, limit, qty decimal.Decimal, s PriceSample, tick decimal.Decimal, fees FeeSchedule) FillPlan {
+	price := slippedPrice(side, s.Price, tick, fees.slippage())
+	if side == SideBuy {
+		price = decimal.Min(price, limit)
+	} else {
+		price = decimal.Max(price, limit)
+	}
+	return newFill(side, price, qty, fees.Taker, LiquidityTaker, s)
 }
 
 // slippedPrice moves the reference against the user by s and snaps it to the tick grid
@@ -117,9 +153,10 @@ func slippedPrice(side Side, ref, tick, s decimal.Decimal) decimal.Decimal {
 	return floorTo(ref.Mul(one.Sub(s)), tick)
 }
 
-// marketable reports whether a limit at this price would execute against the reference
-// right now. Equality is not marketable; see planLimit.
-func marketable(side Side, limit, ref decimal.Decimal) bool {
+// Marketable reports whether a limit at this price would execute against the reference
+// right now. Equality is not marketable; see planLimit. The worker applies it to a stop that
+// just triggered, against the triggering sample, to choose between a taker fill and resting.
+func Marketable(side Side, limit, ref decimal.Decimal) bool {
 	if side == SideBuy {
 		return ref.LessThan(limit)
 	}

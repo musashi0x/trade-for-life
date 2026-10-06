@@ -44,26 +44,46 @@ const (
 
 func (s Side) valid() bool { return s == SideBuy || s == SideSell }
 
-// OrderType is the order kind. v1 supports only the two that need no trigger state
-// beyond a limit price; stop and OCO orders are out of scope.
+// OrderType is the order kind, spelled the way Binance spells it.
+//
+// LIMIT_MAKER is a post-only limit: it is refused rather than allowed to take liquidity on
+// arrival, and after that it rests and matches exactly like a LIMIT. The two stop types are
+// limits that wait for a trigger (a stopPrice, a trailingDelta, or both) before they start
+// working; until then they hold the same reservation a resting LIMIT would.
 type OrderType string
 
 const (
-	TypeMarket OrderType = "MARKET"
-	TypeLimit  OrderType = "LIMIT"
+	TypeMarket          OrderType = "MARKET"
+	TypeLimit           OrderType = "LIMIT"
+	TypeLimitMaker      OrderType = "LIMIT_MAKER"
+	TypeStopLossLimit   OrderType = "STOP_LOSS_LIMIT"
+	TypeTakeProfitLimit OrderType = "TAKE_PROFIT_LIMIT"
 )
 
-func (t OrderType) valid() bool { return t == TypeMarket || t == TypeLimit }
+func (t OrderType) valid() bool {
+	switch t {
+	case TypeMarket, TypeLimit, TypeLimitMaker, TypeStopLossLimit, TypeTakeProfitLimit:
+		return true
+	}
+	return false
+}
+
+// IsStop reports whether the type waits for a trigger before it works.
+func (t OrderType) IsStop() bool { return t == TypeStopLossLimit || t == TypeTakeProfitLimit }
+
+// HasLimitPrice reports whether the type carries a limit price: every type but MARKET.
+func (t OrderType) HasLimitPrice() bool { return t.valid() && t != TypeMarket }
 
 // OrderStatus is an order's lifecycle state. The names match Binance's, minus
-// PARTIALLY_FILLED and EXPIRED, which a full-fill, good-till-cancelled simulator never
-// produces.
+// PARTIALLY_FILLED, which a full-fill simulator never produces. A stop order stays NEW
+// before and after it triggers, as on Binance; EXPIRED is the losing leg of an OCO list.
 type OrderStatus string
 
 const (
 	StatusNew      OrderStatus = "NEW"
 	StatusFilled   OrderStatus = "FILLED"
 	StatusCanceled OrderStatus = "CANCELED"
+	StatusExpired  OrderStatus = "EXPIRED"
 )
 
 // Liquidity records whether a fill added liquidity (a resting limit that was traded
@@ -81,12 +101,20 @@ const (
 // and StepSize are mandatory; a zero value means the universe refresh has not stored
 // filters for the symbol yet, and the symbol is treated as unavailable rather than
 // guessed at. MaxQty zero means "no maximum".
+//
+// Trailing, AllowTrailingStop and OCOAllowed are the symbol's trailing-stop and OCO rules.
+// Their zero values refuse what they govern (no trailing range, no permission), so a caller
+// that forgets to resolve them fails closed rather than accepting any delta.
 type Filters struct {
 	TickSize    decimal.Decimal
 	StepSize    decimal.Decimal
 	MinQty      decimal.Decimal
 	MaxQty      decimal.Decimal
 	MinNotional decimal.Decimal
+
+	Trailing          TrailingDeltaBounds
+	AllowTrailingStop bool
+	OCOAllowed        bool
 }
 
 // TrailingDeltaBounds are the basis-point ranges a trailingDelta must lie in, from the
@@ -154,8 +182,15 @@ type OrderRequest struct {
 	Quantity decimal.Decimal
 	// QuoteQuantity is the USDT to spend on a MARKET BUY; zero otherwise.
 	QuoteQuantity decimal.Decimal
-	// Price is the limit price for a LIMIT order; zero for MARKET.
+	// Price is the limit price for every type but MARKET; zero for MARKET.
 	Price decimal.Decimal
+
+	// StopPrice is the trigger price of a stop type, or with TrailingDelta the price at which
+	// trailing starts; zero when absent. TrailingDelta is the trailing distance in basis points;
+	// zero when absent. Both are only allowed on STOP_LOSS_LIMIT and TAKE_PROFIT_LIMIT, which
+	// need at least one of them.
+	StopPrice     decimal.Decimal
+	TrailingDelta int32
 }
 
 // Balance is one asset's holdings. Locked is what open orders have reserved; only Free

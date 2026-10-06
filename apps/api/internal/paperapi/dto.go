@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/papertrade"
@@ -72,6 +73,22 @@ type orderDTO struct {
 	CancelReason  *string   `json:"cancelReason"`
 	AcceptedAt    time.Time `json:"acceptedAt"`
 	UpdatedAt     time.Time `json:"updatedAt"`
+
+	// Stop and trailing fields; null on the types that do not carry them. Times are Binance
+	// event milliseconds, as on Binance.
+	StopPrice       *string `json:"stopPrice"`
+	TrailingDelta   *int32  `json:"trailingDelta"`
+	TrailingTime    *int64  `json:"trailingTime"`
+	TrailingExtreme *string `json:"trailingExtreme"`
+	// IsWorking and WorkingTime follow Binance: a stop order is not working (and has no working
+	// time) until it triggers, and then carries the triggering sample's event time; every other
+	// type works from acceptance, so it carries its acceptance time in milliseconds.
+	IsWorking   bool    `json:"isWorking"`
+	WorkingTime *int64  `json:"workingTime"`
+	OrderListID *string `json:"orderListId"`
+	// ExpiryReason is set on an EXPIRED order (the losing OCO leg: "OCO_TRIGGER"); cancelReason
+	// stays for CANCELED orders only.
+	ExpiryReason *string `json:"expiryReason"`
 }
 
 type fillDTO struct {
@@ -97,6 +114,8 @@ type activityEntryDTO struct {
 	Fill      *fillDTO    `json:"fill"`
 	Deposit   *depositDTO `json:"deposit"`
 	CreatedAt time.Time   `json:"createdAt"`
+	// OrderListID groups the events of an OCO list's legs; null for anything else.
+	OrderListID *string `json:"orderListId"`
 }
 
 // depositDTO is POST /account/deposit and the `deposit` of an ACCOUNT_DEPOSIT activity entry
@@ -107,6 +126,8 @@ type depositDTO struct {
 	ClientRef string    `json:"clientRef"`
 	Amount    string    `json:"amount"`
 	CreatedAt time.Time `json:"createdAt"`
+	// OrderListID groups the events of an OCO list's legs; null for anything else.
+	OrderListID *string `json:"orderListId"`
 }
 
 type equityPointDTO struct {
@@ -189,21 +210,45 @@ func cursorPtr(cursor string) *string {
 }
 
 func toOrderDTO(o store.PaperOrder) orderDTO {
-	return orderDTO{
-		Simulated:     true,
-		ID:            o.ID.String(),
-		ClientOrderID: o.ClientOrderID,
-		Symbol:        o.Symbol,
-		Side:          string(o.Side),
-		Type:          string(o.Type),
-		Price:         nullDecStr(o.Price),
-		Quantity:      decStr(o.Quantity),
-		QuoteQuantity: nullDecStr(o.QuoteQuantity),
-		Status:        string(o.Status),
-		CancelReason:  o.CancelReason,
-		AcceptedAt:    o.AcceptedAt.UTC(),
-		UpdatedAt:     o.UpdatedAt.UTC(),
+	dto := orderDTO{
+		Simulated:       true,
+		ID:              o.ID.String(),
+		ClientOrderID:   o.ClientOrderID,
+		Symbol:          o.Symbol,
+		Side:            string(o.Side),
+		Type:            string(o.Type),
+		Price:           nullDecStr(o.Price),
+		Quantity:        decStr(o.Quantity),
+		QuoteQuantity:   nullDecStr(o.QuoteQuantity),
+		Status:          string(o.Status),
+		CancelReason:    o.CancelReason,
+		AcceptedAt:      o.AcceptedAt.UTC(),
+		UpdatedAt:       o.UpdatedAt.UTC(),
+		StopPrice:       nullDecStr(o.StopPrice),
+		TrailingDelta:   o.TrailingDelta,
+		TrailingTime:    o.TrailingTime,
+		TrailingExtreme: nullDecStr(o.TrailingExtreme),
+		OrderListID:     uuidStrPtr(o.OrderListID),
 	}
+	if o.Status == papertrade.StatusExpired {
+		dto.CancelReason, dto.ExpiryReason = nil, o.CancelReason
+	}
+	if o.Type.IsStop() {
+		dto.IsWorking, dto.WorkingTime = o.WorkingTime != nil, o.WorkingTime
+	} else {
+		accepted := o.AcceptedAt.UnixMilli()
+		dto.IsWorking, dto.WorkingTime = true, &accepted
+	}
+	return dto
+}
+
+// uuidStrPtr renders an optional id as a JSON string or null.
+func uuidStrPtr(id *uuid.UUID) *string {
+	if id == nil {
+		return nil
+	}
+	s := id.String()
+	return &s
 }
 
 func toEquityPointDTO(p store.EquityPoint) equityPointDTO {
@@ -272,7 +317,7 @@ func toFillDTOPtr(f *store.PaperFill) *fillDTO {
 }
 
 func toActivityDTO(a store.PaperActivity) activityEntryDTO {
-	entry := activityEntryDTO{Seq: a.Seq, Type: a.Type, CreatedAt: a.CreatedAt.UTC()}
+	entry := activityEntryDTO{Seq: a.Seq, Type: a.Type, CreatedAt: a.CreatedAt.UTC(), OrderListID: uuidStrPtr(a.OrderListID)}
 	if a.Order != nil {
 		o := toOrderDTO(*a.Order)
 		entry.Order = &o

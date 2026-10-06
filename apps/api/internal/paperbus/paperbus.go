@@ -28,8 +28,9 @@ const ChannelName = "tfl.paper.orders"
 type Op string
 
 const (
-	// OpAdd announces a newly resting limit order. Order carries everything the matcher needs,
-	// so adding it to the index costs no database read.
+	// OpAdd announces a newly open order: a resting LIMIT or LIMIT_MAKER, or a stop order
+	// waiting for its trigger. Order carries everything the matcher needs, so adding it to the
+	// index costs no database read.
 	OpAdd Op = "add"
 	// OpRemove announces that an order is no longer open (cancelled by the user). Only
 	// OrderID and Symbol are meaningful.

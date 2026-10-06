@@ -3,7 +3,7 @@
 //	GET    /account          balances, positions with PnL, equity (creates the account)
 //	POST   /account/reset    back to the starting balance under a new epoch
 //	POST   /account/deposit  add capped virtual USDT; never counted as profit
-//	POST   /orders           place a MARKET or LIMIT order
+//	POST   /orders           place a MARKET, LIMIT, LIMIT_MAKER or stop-limit order
 //	GET    /orders           list the current epoch's orders (?status=open|all&cursor=)
 //	DELETE /orders/:id       cancel an open order
 //	GET    /fills            fill history (?cursor=)

@@ -26,6 +26,22 @@ type Querier interface {
 	// Reset path. Locks are not released order by order because the same transaction deletes
 	// every balance row.
 	CancelOpenPaperOrders(ctx context.Context, arg CancelOpenPaperOrdersParams) (int64, error)
+	// A list cancel ends every leg still open.
+	CancelPaperOrderListLegs(ctx context.Context, arg CancelPaperOrderListLegsParams) ([]PaperOrder, error)
+	// The worker's trailing checkpoint, written off the hot path. No account lock: it changes no
+	// balance and no status, and GREATEST (SELL) / LEAST (BUY) make it monotonic, so racing
+	// writers can only move the extreme further from the market. trailing_time is set once, by
+	// the first checkpoint or the trigger. Ignored once the order is working or no longer open, and
+	// for an extreme no newer than acceptance (which no honest tracker can produce). updated_at is
+	// left alone: it is the time of the last state change, which pruning relies on.
+	CheckpointPaperOrderTrailing(ctx context.Context, arg CheckpointPaperOrderTrailingParams) (int64, error)
+	// Reset path: the same transaction deletes every balance row, so the reservations are not
+	// released list by list.
+	CloseOpenPaperOrderLists(ctx context.Context, accountID pgtype.UUID) (int64, error)
+	// A list finishes when its last open leg fills or is cancelled. Its reservation goes back in
+	// the same transaction, so the stored remainder becomes zero. Conditional on EXEC_STARTED:
+	// no row back means the list was already done, which the caller treats as inconsistent state.
+	ClosePaperOrderList(ctx context.Context, id pgtype.UUID) (PaperOrderList, error)
 	// Atomic claim-and-update: the bot's /start handler runs this to swap the token for
 	// the chat_id in a single statement. WHERE link_token = $2 keeps a stale or stolen
 	// token from completing the link.
@@ -76,6 +92,10 @@ type Querier interface {
 	// entries that reference them go first in the prune order.
 	DeleteStalePaperDeposits(ctx context.Context, createdAt pgtype.Timestamptz) (int64, error)
 	DeleteStalePaperFills(ctx context.Context, filledAt pgtype.Timestamptz) (int64, error)
+	// Old-epoch lists are invisible to every read. Runs after the order prune; a leg the order
+	// prune kept (updated later than the cutoff) would go with its list through the cascade, but a
+	// list's updated_at is its last leg event, so it is never older than its legs.
+	DeleteStalePaperOrderLists(ctx context.Context, updatedAt pgtype.Timestamptz) (int64, error)
 	DeleteStalePaperOrders(ctx context.Context, updatedAt pgtype.Timestamptz) (int64, error)
 	// The retention sweep, one bounded batch at a time.
 	//
@@ -86,6 +106,9 @@ type Querier interface {
 	// The row-value IN keeps the batch limit meaningful: watchlists is keyed by
 	// (clerk_user_id, symbol) and has no surrogate id, so the subquery selects the pair.
 	DeleteWatchlistRowsOlderThan(ctx context.Context, arg DeleteWatchlistRowsOlderThanParams) (int64, error)
+	// The other leg of a list ends EXPIRED when one leg fills or the stop leg triggers. Only legs
+	// still NEW change; the caller writes their ORDER_EXPIRED entries.
+	ExpirePaperOrderListSiblings(ctx context.Context, arg ExpirePaperOrderListSiblingsParams) ([]PaperOrder, error)
 	GetPaperAccountByUser(ctx context.Context, clerkUserID string) (PaperAccount, error)
 	// Virtual USDT top-ups. Like every mutation above, these run only under the account lock.
 	// Deliberately not filtered on epoch, like GetPaperOrderByClientID: client_ref is unique per
@@ -101,6 +124,10 @@ type Querier interface {
 	// check has to see an old-epoch row to tell a replay from a reuse that would violate it.
 	GetPaperOrderByClientID(ctx context.Context, arg GetPaperOrderByClientIDParams) (PaperOrder, error)
 	GetPaperOrderForAccount(ctx context.Context, arg GetPaperOrderForAccountParams) (PaperOrder, error)
+	// Not filtered on epoch, for the same reason as GetPaperOrderByClientID: a key reused from an
+	// earlier epoch must be seen to be refused.
+	GetPaperOrderListByClientID(ctx context.Context, arg GetPaperOrderListByClientIDParams) (PaperOrderList, error)
+	GetPaperOrderListForAccount(ctx context.Context, arg GetPaperOrderListForAccountParams) (PaperOrderList, error)
 	GetPaperPosition(ctx context.Context, arg GetPaperPositionParams) (PaperPosition, error)
 	GetScanResult(ctx context.Context, symbol string) (ScanResult, error)
 	// Queries for the shared symbol universe.
@@ -188,6 +215,15 @@ type Querier interface {
 	// order is never triggered at placement (a stop that would trigger immediately is rejected), so
 	// only the worker's trigger path ever sets it.
 	InsertPaperOrder(ctx context.Context, arg InsertPaperOrderParams) (PaperOrder, error)
+	// Queries for the Binance-parity order kinds: stop triggers, trailing checkpoints and OCO
+	// order lists. The rules at the top of paper.sql apply here too: every statement that changes
+	// money or order state runs after the account row lock, inside the same transaction. The one
+	// exception is CheckpointPaperOrderTrailing, which touches no money and is monotonic on its own.
+	// An order's feed entry, carrying its OCO list (NULL for a standalone order) so a client can
+	// group a list's events without a lookup. Only ever called under the account lock.
+	InsertPaperOrderActivity(ctx context.Context, arg InsertPaperOrderActivityParams) (PaperActivity, error)
+	// An OCO list.
+	InsertPaperOrderList(ctx context.Context, arg InsertPaperOrderListParams) (PaperOrderList, error)
 	// Returns the watchlist row, or no rows if the symbol is not on the user's
 	// watchlist. The handler uses this to validate PUT
 	// /v1/watchlist/:symbol/telegram-direction: a direction set on a non-watchlist
@@ -246,6 +282,8 @@ type Querier interface {
 	// Symbol and side live on the order, so they are joined in rather than duplicated per fill.
 	ListPaperFills(ctx context.Context, arg ListPaperFillsParams) ([]ListPaperFillsRow, error)
 	ListPaperFillsByIDs(ctx context.Context, arg ListPaperFillsByIDsParams) ([]ListPaperFillsByIDsRow, error)
+	// A list's legs: the stop leg first, then the limit leg, the order Binance lists them in.
+	ListPaperOrderListLegs(ctx context.Context, orderListID pgtype.UUID) ([]PaperOrder, error)
 	// One page of the owner's current-epoch orders, newest first. The keyset is the sort key
 	// itself, (accepted_at, id): accepted_at alone is not unique, because NOW() is the
 	// transaction start time and a burst of placements can share it.
@@ -301,6 +339,11 @@ type Querier interface {
 	// Conditional transitions. No row back means the order was no longer NEW: another writer
 	// filled or cancelled it first, which the caller treats as a lost race, not a failure.
 	MarkPaperOrderFilled(ctx context.Context, id pgtype.UUID) (PaperOrder, error)
+	// A stop order starts working. Conditional on NEW and not yet working, so a second trigger of
+	// the same order (a stale index, a retried queue entry) changes nothing. A trailing order also
+	// records the extreme it triggered from, monotonically: the stored extreme never moves back
+	// toward the market, even if a checkpoint landed between the caller's read and this update.
+	MarkPaperOrderWorking(ctx context.Context, arg MarkPaperOrderWorkingParams) (PaperOrder, error)
 	// Delisted pairs are marked ineligible rather than deleted, so historical alerts that
 	// reference them still resolve.
 	//

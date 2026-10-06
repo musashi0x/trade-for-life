@@ -145,6 +145,14 @@ describe('paper trading contract types', () => {
     cancelReason: null,
     acceptedAt: '2026-10-06T08:00:00Z',
     updatedAt: '2026-10-06T08:00:00Z',
+    stopPrice: null,
+    trailingDelta: null,
+    trailingTime: null,
+    trailingExtreme: null,
+    isWorking: true,
+    workingTime: 1791273600000,
+    orderListId: null,
+    expiryReason: null,
   };
 
   const fill: PaperFill = {
@@ -260,6 +268,7 @@ describe('paper trading contract types', () => {
       fill,
       deposit: null,
       createdAt: '2026-10-06T08:00:05Z',
+      orderListId: null,
     };
     const reset: PaperActivityEntry = {
       seq: 8,
@@ -268,6 +277,7 @@ describe('paper trading contract types', () => {
       fill: null,
       deposit: null,
       createdAt: '2026-10-06T09:00:00Z',
+      orderListId: null,
     };
     const resp: PaperActivityResponse = { entries: [entry, reset], nextCursor: 8 };
     expect(resp.nextCursor).toBe(resp.entries.at(-1)?.seq);
@@ -288,10 +298,64 @@ describe('paper trading contract types', () => {
       fill: null,
       deposit,
       createdAt: deposit.createdAt,
+      orderListId: null,
     };
     expect(entry.deposit?.amount).toBe('5000');
     expect(entry.order).toBeNull();
     expect(entry.fill).toBeNull();
+  });
+
+  it('a stop order is NEW and not working until it triggers', () => {
+    const stop: PaperOrder = {
+      ...order,
+      side: 'SELL',
+      type: 'STOP_LOSS_LIMIT',
+      price: '94.00',
+      stopPrice: '95.00',
+      trailingDelta: 100,
+      isWorking: false,
+      workingTime: null,
+    };
+    const triggered: PaperOrder = {
+      ...stop,
+      isWorking: true,
+      workingTime: 1791273605000,
+      trailingTime: 1791273601000,
+      trailingExtreme: '120.00',
+    };
+    const entry: PaperActivityEntry = {
+      seq: 9,
+      type: 'ORDER_TRIGGERED',
+      order: triggered,
+      fill: null,
+      createdAt: '2026-10-06T08:00:05Z',
+      orderListId: null,
+      deposit: null,
+    };
+    const req: PlacePaperOrderRequest = {
+      symbol: 'BTCUSDT',
+      side: 'SELL',
+      type: 'STOP_LOSS_LIMIT',
+      quantity: '1',
+      price: '94.00',
+      stopPrice: '95.00',
+      trailingDelta: 100,
+    };
+    expect(stop.status).toBe('NEW');
+    expect(entry.order?.isWorking).toBe(true);
+    expect(typeof req.trailingDelta).toBe('number');
+  });
+
+  it('an expired OCO leg carries its list and expiry reason', () => {
+    const leg: PaperOrder = {
+      ...order,
+      type: 'LIMIT_MAKER',
+      status: 'EXPIRED',
+      orderListId: 'list_1',
+      expiryReason: 'OCO_TRIGGER',
+    };
+    expect(leg.cancelReason).toBeNull();
+    expect(leg.expiryReason).toBe('OCO_TRIGGER');
   });
 
   it('PaperEquityPoint pairs a timestamp with equity, net deposits and PnL', () => {

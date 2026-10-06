@@ -3,14 +3,18 @@ package papertrade
 import "github.com/shopspring/decimal"
 
 // ValidateOrder checks a request's shape and then its fit against the symbol's filters,
-// in the order the design fixes: shape, symbol availability, price grid, quantity grid
-// and range, then minimum notional. The first failure wins, so a client fixing errors
-// one at a time sees them in a stable sequence.
+// in the order the design fixes: shape, symbol availability, price grid, stop-price grid,
+// trailing delta, quantity grid and range, then minimum notional. The first failure wins, so
+// a client fixing errors one at a time sees them in a stable sequence.
 //
 // A MARKET order's notional is not checked here because its fill price is unknown until
 // PlanPlacement reads the reference price; PlanPlacement checks it there. A quoteQuantity is
 // the exception: the fill never costs more than the quote, so a quote below the minimum can
-// never pass, and rejecting it here names the amount the user actually typed.
+// never pass, and rejecting it here names the amount the user actually typed. Every other type
+// is checked at its limit price, which is what Binance validates a limit-style order against.
+//
+// Checks that need the reference price (a stop that would trigger at once, a post-only order
+// that would take) are PlanPlacement's, not this function's.
 //
 // Every rejection for a price, quantity or notional names the offending value and the limit
 // it broke; the web shows these messages verbatim.
@@ -21,12 +25,17 @@ func ValidateOrder(req OrderRequest, f Filters) error {
 	if err := validateSymbol(req, f); err != nil {
 		return err
 	}
-	if req.Type == TypeLimit {
-		if !req.Price.IsPositive() {
-			return reject(ErrInvalidPrice, "price %s must be greater than zero", req.Price)
+	if req.Type.HasLimitPrice() {
+		if err := checkPrice(req.Price, f); err != nil {
+			return err
 		}
-		if !onGrid(req.Price, f.TickSize) {
-			return reject(ErrInvalidPrice, "price %s is not a multiple of tick size %s", req.Price, f.TickSize)
+	}
+	if req.StopPrice.IsPositive() && !onGrid(req.StopPrice, f.TickSize) {
+		return reject(ErrInvalidStopPrice, "stop price %s is not a multiple of tick size %s", req.StopPrice, f.TickSize)
+	}
+	if req.TrailingDelta != 0 {
+		if err := checkTrailingDelta(req, f); err != nil {
+			return err
 		}
 	}
 	if !req.Quantity.IsZero() {
@@ -34,7 +43,7 @@ func ValidateOrder(req OrderRequest, f Filters) error {
 			return err
 		}
 	}
-	if req.Type == TypeLimit {
+	if req.Type.HasLimitPrice() {
 		if notional := req.Price.Mul(req.Quantity); notional.LessThan(f.MinNotional) {
 			return belowMinNotional(notional, f.MinNotional)
 		}
@@ -45,6 +54,46 @@ func ValidateOrder(req OrderRequest, f Filters) error {
 	return nil
 }
 
+// checkPrice applies PRICE_FILTER to a limit price: positive and on the tick grid.
+func checkPrice(price decimal.Decimal, f Filters) error {
+	if !price.IsPositive() {
+		return reject(ErrInvalidPrice, "price %s must be greater than zero", price)
+	}
+	if !onGrid(price, f.TickSize) {
+		return reject(ErrInvalidPrice, "price %s is not a multiple of tick size %s", price, f.TickSize)
+	}
+	return nil
+}
+
+// checkTrailingDelta applies the symbol's trailing permission and TRAILING_DELTA filter.
+func checkTrailingDelta(req OrderRequest, f Filters) error {
+	if !f.AllowTrailingStop {
+		return reject(ErrInvalidTrailingDelta, "symbol %q does not allow trailing stops", req.Symbol)
+	}
+	lo, hi := f.Trailing.For(req.Type, req.Side)
+	if req.TrailingDelta < lo || req.TrailingDelta > hi {
+		return reject(ErrInvalidTrailingDelta,
+			"trailing delta %d is outside the allowed range %d to %d", req.TrailingDelta, lo, hi)
+	}
+	return nil
+}
+
+// For returns the [min, max] basis-point range that applies to a trailing order of this type
+// and side. "Above" covers the orders whose stop sits above the market (STOP_LOSS_LIMIT BUY,
+// TAKE_PROFIT_LIMIT SELL), "below" the ones whose stop sits under it (STOP_LOSS_LIMIT SELL,
+// TAKE_PROFIT_LIMIT BUY). Any other type has no range: (0, -1) admits nothing.
+func (b TrailingDeltaBounds) For(t OrderType, side Side) (lo, hi int32) {
+	above := (t == TypeStopLossLimit && side == SideBuy) || (t == TypeTakeProfitLimit && side == SideSell)
+	below := (t == TypeStopLossLimit && side == SideSell) || (t == TypeTakeProfitLimit && side == SideBuy)
+	switch {
+	case above:
+		return b.MinAbove, b.MaxAbove
+	case below:
+		return b.MinBelow, b.MaxBelow
+	}
+	return 0, -1
+}
+
 // belowMinNotional is the one wording of PAPER_MIN_NOTIONAL, so the limit, market and quote
 // paths cannot drift apart.
 func belowMinNotional(value, minimum decimal.Decimal) *Error {
@@ -52,17 +101,30 @@ func belowMinNotional(value, minimum decimal.Decimal) *Error {
 }
 
 // validateShape rejects requests that are malformed regardless of symbol: these are
-// client bugs, not trading decisions, so they get PAPER_INVALID_ORDER. A non-positive
-// LIMIT price is left to the price check, which reports it as PAPER_INVALID_PRICE.
+// client bugs, not trading decisions, so they get PAPER_INVALID_ORDER. A non-positive limit
+// price is left to the price check, which reports it as PAPER_INVALID_PRICE.
 func validateShape(req OrderRequest) error {
 	if !req.Side.valid() {
 		return reject(ErrInvalidOrder, "side %q is not BUY or SELL", req.Side)
 	}
 	if !req.Type.valid() {
-		return reject(ErrInvalidOrder, "type %q is not MARKET or LIMIT", req.Type)
+		return reject(ErrInvalidOrder,
+			"type %q is not MARKET, LIMIT, LIMIT_MAKER, STOP_LOSS_LIMIT or TAKE_PROFIT_LIMIT", req.Type)
 	}
 	if req.Quantity.IsNegative() || req.QuoteQuantity.IsNegative() {
 		return reject(ErrInvalidOrder, "quantity and quoteQuantity must not be negative")
+	}
+	if req.StopPrice.IsNegative() || req.TrailingDelta < 0 {
+		return reject(ErrInvalidOrder, "stopPrice and trailingDelta must not be negative")
+	}
+
+	hasTrigger := req.StopPrice.IsPositive() || req.TrailingDelta > 0
+	switch {
+	case req.Type.IsStop() && !hasTrigger:
+		return reject(ErrInvalidOrder, "a %s order needs a stopPrice or a trailingDelta", req.Type)
+	case !req.Type.IsStop() && hasTrigger:
+		return reject(ErrInvalidOrder,
+			"stopPrice and trailingDelta are only allowed on STOP_LOSS_LIMIT and TAKE_PROFIT_LIMIT orders")
 	}
 
 	hasQty := req.Quantity.IsPositive()

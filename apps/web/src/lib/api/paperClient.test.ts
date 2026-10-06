@@ -32,6 +32,14 @@ const order: PaperOrder = {
   cancelReason: null,
   acceptedAt: '2026-10-06T08:00:00Z',
   updatedAt: '2026-10-06T08:00:00Z',
+  stopPrice: null,
+  trailingDelta: null,
+  trailingTime: null,
+  trailingExtreme: null,
+  isWorking: true,
+  workingTime: 1791273600000,
+  orderListId: null,
+  expiryReason: null,
 };
 
 const fill: PaperFill = {
@@ -397,6 +405,41 @@ describe('PaperClient', () => {
       .catch((e: unknown) => e);
     expect((err as ApiError).status).toBe(409);
     expect((err as ApiError).code).toBe('PAPER_PRICE_UNAVAILABLE');
+  });
+
+  it('POST /v1/paper/orders sends the trigger fields of a stop order unchanged', async () => {
+    const stop: PaperOrder = {
+      ...order,
+      side: 'SELL',
+      type: 'STOP_LOSS_LIMIT',
+      stopPrice: '95.00',
+      trailingDelta: 100,
+      isWorking: false,
+      workingTime: null,
+    };
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(201, { order: stop, fill: null }));
+    const out = await make(fetchImpl).placeOrder({
+      symbol: 'BTCUSDT',
+      side: 'SELL',
+      type: 'STOP_LOSS_LIMIT',
+      quantity: '1',
+      price: '94.00',
+      stopPrice: '95.00',
+      trailingDelta: 100,
+      clientOrderId: 'stop-1',
+    });
+    expect(out.order.isWorking).toBe(false);
+    const body = JSON.parse(call(fetchImpl).init.body as string) as Record<string, unknown>;
+    expect(body).toEqual({
+      symbol: 'BTCUSDT',
+      side: 'SELL',
+      type: 'STOP_LOSS_LIMIT',
+      quantity: '1',
+      price: '94.00',
+      stopPrice: '95.00',
+      trailingDelta: 100,
+      clientOrderId: 'stop-1',
+    });
   });
 
   it('throws when signed out without calling fetch', async () => {

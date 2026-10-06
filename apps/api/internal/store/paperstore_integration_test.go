@@ -200,7 +200,9 @@ func TestPaperStore_FillRacingCancelHasOneOutcome(t *testing.T) {
 		wg.Go(func() {
 			<-start
 			time.Sleep(fillDelay)
-			_, fill, fillErr = s.FillOrder(ctx, id, sample("89.99", 2000), paperTestFees)
+			var res FillResult
+			res, fillErr = s.FillOrder(ctx, id, sample("89.99", 2000), paperTestFees)
+			fill = res.Fill
 		})
 		wg.Go(func() {
 			<-start
@@ -374,7 +376,8 @@ func TestPaperStore_ResetHidesOldEpoch(t *testing.T) {
 	if _, err := s.CancelOrder(ctx, user, open.Order.ID, "USER"); !errors.Is(err, ErrPaperOrderNotFound) {
 		t.Errorf("cancel pre-reset order error = %v, want ErrPaperOrderNotFound", err)
 	}
-	order, fill, err := s.FillOrder(ctx, open.Order.ID, sample("80", 5000), paperTestFees)
+	res, err := s.FillOrder(ctx, open.Order.ID, sample("80", 5000), paperTestFees)
+	order, fill := res.Order, res.Fill
 	if err != nil || fill != nil || order.Status != papertrade.StatusCanceled {
 		t.Errorf("fill pre-reset order = %+v, %v, %v; want the canceled order and no fill", order, fill, err)
 	}
@@ -402,8 +405,8 @@ func TestPaperStore_ActivityCursor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("place B: %v", err)
 	}
-	if _, fill, err := s.FillOrder(ctx, a.Order.ID, sample("89.5", 2000), paperTestFees); err != nil || fill == nil {
-		t.Fatalf("fill A: fill %v, err %v", fill, err)
+	if res, err := s.FillOrder(ctx, a.Order.ID, sample("89.5", 2000), paperTestFees); err != nil || res.Fill == nil {
+		t.Fatalf("fill A: fill %v, err %v", res.Fill, err)
 	}
 	c, err := s.PlaceOrder(ctx, user, limitBuy("80", "1"))
 	if err != nil {
@@ -663,8 +666,8 @@ func TestPaperStore_PlacementBookkeeping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("place: %v", err)
 	}
-	if order, fill, err := s.FillOrder(ctx, stale.Order.ID, sample("10", 1000), paperTestFees); err != nil || fill != nil || order.Status != papertrade.StatusNew {
-		t.Errorf("fill with an old sample = %+v, %v, %v; want the order untouched", order, fill, err)
+	if res, err := s.FillOrder(ctx, stale.Order.ID, sample("10", 1000), paperTestFees); err != nil || res.Fill != nil || res.Order.Status != papertrade.StatusNew {
+		t.Errorf("fill with an old sample = %+v, %v; want the order untouched", res, err)
 	}
 	open, err := s.ListOpenOrdersForSymbols(ctx, []string{paperTestSymbol})
 	if err != nil {

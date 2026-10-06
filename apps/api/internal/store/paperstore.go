@@ -132,6 +132,8 @@ type PaperActivity struct {
 	Fill      *PaperFill
 	Deposit   *PaperDeposit
 	CreatedAt time.Time
+	// OrderListID is the OCO list the entry's order belongs to, nil otherwise.
+	OrderListID *uuid.UUID
 }
 
 // PaperAccountState is everything the account endpoint shows, read from one snapshot so the
@@ -164,14 +166,61 @@ type PlaceResult struct {
 	Created bool
 }
 
-// OpenOrderRef is what the worker's matcher keeps per resting order: enough to evaluate
-// Triggers without a database read on every price sample.
+// OpenOrderRef is what the worker's matcher keeps per open order: enough to evaluate its
+// trigger and its fill without a database read on every price sample. It is also the bus
+// payload, so every optional field uses its zero value for "absent" (no stop price, no
+// trailing delta, not yet working, no checkpoint, not a list leg) and the JSON stays flat.
 type OpenOrderRef struct {
 	OrderID, AccountID uuid.UUID
 	Symbol             string
 	Side               papertrade.Side
-	Price, Quantity    decimal.Decimal
-	AcceptedPriceTime  int64
+	// Type is empty in a message from an API that predates stop orders, which only ever
+	// announced LIMIT orders; the matcher reads empty as LIMIT.
+	Type              papertrade.OrderType
+	Price, Quantity   decimal.Decimal
+	AcceptedPriceTime int64
+
+	StopPrice     decimal.Decimal
+	TrailingDelta int32
+	// WorkingTime is the event time of the sample that triggered a stop order; zero until then.
+	WorkingTime int64
+	// The trailing checkpoint: tracking start, extreme and its event time; zero until written.
+	TrailingTime        int64
+	TrailingExtreme     decimal.Decimal
+	TrailingExtremeTime int64
+	OrderListID         uuid.UUID
+}
+
+// OpenRef is the matcher's view of an open order.
+func (o PaperOrder) OpenRef() OpenOrderRef {
+	ref := OpenOrderRef{
+		OrderID:           o.ID,
+		AccountID:         o.AccountID,
+		Symbol:            o.Symbol,
+		Side:              o.Side,
+		Type:              o.Type,
+		Price:             o.Price.Decimal,
+		Quantity:          o.Quantity,
+		AcceptedPriceTime: o.AcceptedPriceTime,
+		StopPrice:         o.StopPrice.Decimal,
+		TrailingExtreme:   o.TrailingExtreme.Decimal,
+	}
+	if o.TrailingDelta != nil {
+		ref.TrailingDelta = *o.TrailingDelta
+	}
+	if o.WorkingTime != nil {
+		ref.WorkingTime = *o.WorkingTime
+	}
+	if o.TrailingTime != nil {
+		ref.TrailingTime = *o.TrailingTime
+	}
+	if o.TrailingExtremeTime != nil {
+		ref.TrailingExtremeTime = *o.TrailingExtremeTime
+	}
+	if o.OrderListID != nil {
+		ref.OrderListID = *o.OrderListID
+	}
+	return ref
 }
 
 // EquityPoint is one hourly equity snapshot. NetDeposits is the account's top-up total as of
@@ -380,11 +429,18 @@ func (p pendingOrder) insertParams(status papertrade.OrderStatus) dbgen.InsertPa
 		LockedAmount:      decimal.Zero,
 		AcceptedPriceTime: p.ref.EventTime,
 	}
-	if p.req.Type == papertrade.TypeLimit {
+	if p.req.Type.HasLimitPrice() {
 		params.Price = decimal.NullDecimal{Decimal: p.req.Price, Valid: true}
 	}
 	if p.req.QuoteQuantity.IsPositive() {
 		params.QuoteQuantity = decimal.NullDecimal{Decimal: p.req.QuoteQuantity, Valid: true}
+	}
+	if p.req.StopPrice.IsPositive() {
+		params.StopPrice = decimal.NullDecimal{Decimal: p.req.StopPrice, Valid: true}
+	}
+	if p.req.TrailingDelta > 0 {
+		delta := p.req.TrailingDelta
+		params.TrailingDelta = &delta
 	}
 	return params
 }
@@ -522,85 +578,77 @@ func replayPlacement(ctx context.Context, q *dbgen.Queries, row dbgen.PaperOrder
 	return res, nil
 }
 
-// FillOrder is the worker's path for a resting limit the matcher saw triggered. The matcher's
-// view may be stale, so everything is re-checked under the account lock: an order no longer
-// NEW, or a sample that no longer satisfies Triggers, returns (order, nil, nil) — a benign
-// no-op, not an error. The fill uses the order's stored lock, never a recomputed one.
+// FillResult is what a worker fill attempt did. Fill is nil when nothing filled: the order was
+// no longer open, or the sample no longer met its limit. Expired lists the OCO legs the fill
+// ended in the same transaction, so the matcher can drop them at once.
+type FillResult struct {
+	Order   PaperOrder
+	Fill    *PaperFill
+	Expired []PaperOrder
+}
+
+// FillOrder is the worker's path for a resting order the matcher saw traded through: a LIMIT,
+// a LIMIT_MAKER, or a stop order that has triggered. The matcher's view may be stale, so
+// everything is re-checked under the account lock: an order no longer NEW, or a sample that
+// no longer satisfies Triggers from the order's maker gate, returns a result with no fill — a
+// benign no-op, not an error. The fill uses the order's stored reservation (or its list's),
+// never a recomputed one.
+//
+// An open stop order that has not triggered is an error rather than a no-op. The matcher
+// never sends one here; a worker that predates stop orders would, and the error is what makes
+// that deploy skew visible instead of quietly leaving the order unmatched.
 func (s *PaperStore) FillOrder(
 	ctx context.Context, orderID uuid.UUID, sample papertrade.PriceSample, fees papertrade.FeeSchedule,
-) (PaperOrder, *PaperFill, error) {
+) (FillResult, error) {
 	// MakerFill does not validate the schedule itself; a negative maker fee would pay the user.
 	if err := fees.Validate(); err != nil {
-		return PaperOrder{}, nil, err
+		return FillResult{}, err
 	}
 
-	var (
-		order PaperOrder
-		fill  *PaperFill
-	)
+	var res FillResult
 	err := s.withOrderLocked(ctx, orderID, func(q *dbgen.Queries, acct dbgen.PaperAccount, row dbgen.PaperOrder) error {
-		order = orderFromRow(row)
+		res = FillResult{Order: orderFromRow(row)}
 		if row.Status != string(papertrade.StatusNew) || row.Epoch != acct.Epoch {
 			return nil
 		}
-		if row.Type != string(papertrade.TypeLimit) || !row.Price.Valid {
-			return fmt.Errorf("paper order %s is open but is not a priced limit order", orderID)
+		gate, err := makerGate(row)
+		if err != nil {
+			return err
 		}
 		side := papertrade.Side(row.Side)
 		limit := row.Price.Decimal
-		if !papertrade.Triggers(side, limit, row.AcceptedPriceTime, sample) {
+		if !papertrade.Triggers(side, limit, gate, sample) {
 			return nil
 		}
 
-		base, err := baseAssetOf(row.Symbol)
-		if err != nil {
-			return err
-		}
-		bal, err := loadBalances(ctx, q, acct.ID)
-		if err != nil {
-			return err
-		}
-		pos, err := loadPosition(ctx, q, acct.ID, base)
-		if err != nil {
-			return err
-		}
 		plan := papertrade.MakerFill(side, limit, row.Quantity, sample, fees)
-		nextBal, nextPos, err := papertrade.ApplyFill(bal, pos, base, plan, lockedAsset(row), row.LockedAmount)
-		if err != nil {
-			return engineFault(fmt.Sprintf("apply fill to paper order %s", orderID), err)
-		}
-
-		updated, err := q.MarkPaperOrderFilled(ctx, row.ID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			// Nothing has been written yet, so committing the empty transaction is harmless.
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("mark paper order filled: %w", err)
-		}
-		if err := writeBalances(ctx, q, acct.ID, bal, nextBal); err != nil {
+		leg, ok, err := fillLocked(ctx, q, acct, row, plan)
+		if err != nil || !ok {
 			return err
 		}
-		if err := writePosition(ctx, q, acct.ID, base, nextPos); err != nil {
-			return err
-		}
-		fillRow, err := insertFill(ctx, q, updated, plan)
-		if err != nil {
-			return err
-		}
-		if err := insertActivity(ctx, q, acct, PaperActivityOrderFilled, updated.ID, fillRow.ID); err != nil {
-			return err
-		}
-
-		order = orderFromRow(updated)
-		f := fillFromRow(fillRow, updated.Symbol, updated.Side)
-		fill = &f
+		res = leg.result()
 		return nil
 	})
 	if err != nil {
-		return PaperOrder{}, nil, err
+		return FillResult{}, err
 	}
-	return order, fill, nil
+	return res, nil
+}
+
+// makerGate is the event time a sample must be newer than to fill an open order as maker: its
+// acceptance for a LIMIT or LIMIT_MAKER, and for a triggered stop the later of acceptance and
+// its working time, so the sample that triggered a stop can never also maker-fill it.
+func makerGate(row dbgen.PaperOrder) (int64, error) {
+	typ := papertrade.OrderType(row.Type)
+	switch {
+	case !row.Price.Valid || !typ.HasLimitPrice():
+		return 0, fmt.Errorf("paper order %s is open but is not a priced limit-style order", uuidOf(row.ID))
+	case typ.IsStop() && row.WorkingTime == nil:
+		return 0, fmt.Errorf("paper order %s is a %s that has not triggered, so it cannot fill", uuidOf(row.ID), typ)
+	case typ.IsStop():
+		return max(row.AcceptedPriceTime, *row.WorkingTime), nil
+	}
+	return row.AcceptedPriceTime, nil
 }
 
 // CancelOrder cancels one of the owner's open orders and releases its lock. Another user's
@@ -938,7 +986,7 @@ func (s *PaperStore) ListActivity(
 
 		out = make([]PaperActivity, len(rows))
 		for i, r := range rows {
-			entry := PaperActivity{Seq: r.Seq, Type: r.Type, CreatedAt: r.CreatedAt.Time}
+			entry := PaperActivity{Seq: r.Seq, Type: r.Type, CreatedAt: r.CreatedAt.Time, OrderListID: optionalUUID(r.OrderListID)}
 			if o, ok := orders[uuidOf(r.OrderID)]; ok && r.OrderID.Valid {
 				entry.Order = &o
 			}
@@ -1362,20 +1410,28 @@ func lockedAsset(row dbgen.PaperOrder) string {
 }
 
 func openOrderRef(r dbgen.ListOpenPaperOrdersForSymbolsRow) (OpenOrderRef, bool) {
-	// A NEW order is always a resting LIMIT, so price is always set. A row without one cannot
-	// be matched; skipping it keeps the reload going instead of failing the whole index.
+	// Every open order is limit-style, so price is always set. A row without one cannot be
+	// matched; skipping it keeps the reload going instead of failing the whole index.
 	if !r.Price.Valid {
 		return OpenOrderRef{}, false
 	}
-	return OpenOrderRef{
-		OrderID:           uuidOf(r.ID),
-		AccountID:         uuidOf(r.AccountID),
-		Symbol:            r.Symbol,
-		Side:              papertrade.Side(r.Side),
-		Price:             r.Price.Decimal,
-		Quantity:          r.Quantity,
-		AcceptedPriceTime: r.AcceptedPriceTime,
-	}, true
+	return PaperOrder{
+		ID:                  uuidOf(r.ID),
+		AccountID:           uuidOf(r.AccountID),
+		Symbol:              r.Symbol,
+		Side:                papertrade.Side(r.Side),
+		Type:                papertrade.OrderType(r.Type),
+		Price:               r.Price,
+		Quantity:            r.Quantity,
+		AcceptedPriceTime:   r.AcceptedPriceTime,
+		StopPrice:           r.StopPrice,
+		TrailingDelta:       r.TrailingDelta,
+		WorkingTime:         r.WorkingTime,
+		TrailingTime:        r.TrailingTime,
+		TrailingExtreme:     r.TrailingExtreme,
+		TrailingExtremeTime: r.TrailingExtremeTime,
+		OrderListID:         optionalUUID(r.OrderListID),
+	}.OpenRef(), true
 }
 
 func accountFromRow(r dbgen.PaperAccount) PaperAccount {

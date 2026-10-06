@@ -1,6 +1,6 @@
-// Package papermatch is the worker side of paper trading: it fills resting limit orders
-// against the live price feed, cancels orders on symbols that leave the universe, and runs
-// the hourly equity snapshot and daily prune.
+// Package papermatch is the worker side of paper trading: it fills resting limit orders and
+// triggers stop orders against the live price feed, cancels orders on symbols that leave the
+// universe, and runs the hourly equity snapshot and daily prune.
 //
 // Market orders never reach this package. The API fills them synchronously against the
 // shared price hash; only orders that rest on the book wait for a later price, and only the
@@ -39,7 +39,15 @@ type OrderStore interface {
 	ListOpenOrdersForSymbols(ctx context.Context, symbols []string) ([]store.OpenOrderRef, error)
 	FillOrder(
 		ctx context.Context, orderID uuid.UUID, sample papertrade.PriceSample, fees papertrade.FeeSchedule,
-	) (store.PaperOrder, *store.PaperFill, error)
+	) (store.FillResult, error)
+	TriggerOrder(
+		ctx context.Context,
+		orderID uuid.UUID,
+		sample papertrade.PriceSample,
+		tracked *papertrade.TrailingState,
+		fees papertrade.FeeSchedule,
+	) (store.TriggerResult, error)
+	CheckpointTrailing(ctx context.Context, orderID uuid.UUID, st papertrade.TrailingState) (bool, error)
 	CancelOrderSystem(ctx context.Context, orderID uuid.UUID, reason string) (store.PaperOrder, bool, error)
 }
 

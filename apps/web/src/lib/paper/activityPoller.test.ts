@@ -15,6 +15,7 @@ function entry(seq: number): PaperActivityEntry {
     fill: null,
     deposit: null,
     createdAt: '2026-10-06T08:00:00Z',
+    orderListId: null,
   };
 }
 

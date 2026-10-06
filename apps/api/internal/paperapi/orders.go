@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 
@@ -44,10 +45,14 @@ type placeRequest struct {
 	Quantity      *string `json:"quantity"`
 	QuoteQuantity *string `json:"quoteQuantity"`
 	Price         *string `json:"price"`
+	StopPrice     *string `json:"stopPrice"`
+	// TrailingDelta is basis points, a JSON integer like Binance's; a fraction or a string is
+	// a malformed body.
+	TrailingDelta *int64  `json:"trailingDelta"`
 	ClientOrderID *string `json:"clientOrderId"`
 }
 
-// PlaceOrder places a MARKET or LIMIT order.
+// PlaceOrder places a MARKET, LIMIT, LIMIT_MAKER, STOP_LOSS_LIMIT or TAKE_PROFIT_LIMIT order.
 //
 // Status codes: 201 when a new order was recorded, 200 when the clientOrderId replayed an
 // order the account already has (the body is the original order and fill). 200 rather than
@@ -132,18 +137,11 @@ func (h *Handlers) PlaceOrder(c echo.Context) error {
 		return mapError(err)
 	}
 
-	// Only a newly created resting order is news to the matcher. A fill on placement never
-	// enters the index, and a replay was announced the first time.
+	// Only a newly created open order is news to the matcher: a resting LIMIT or LIMIT_MAKER,
+	// or a stop waiting for its trigger. A fill on placement never enters the index, and a
+	// replay was announced the first time.
 	if res.Created && res.Fill == nil && res.Order.Status == papertrade.StatusNew {
-		h.publish(c, paperbus.Message{Op: paperbus.OpAdd, Order: store.OpenOrderRef{
-			OrderID:           res.Order.ID,
-			AccountID:         res.Order.AccountID,
-			Symbol:            res.Order.Symbol,
-			Side:              res.Order.Side,
-			Price:             res.Order.Price.Decimal,
-			Quantity:          res.Order.Quantity,
-			AcceptedPriceTime: res.Order.AcceptedPriceTime,
-		}})
+		h.publish(c, paperbus.Message{Op: paperbus.OpAdd, Order: res.Order.OpenRef()})
 	}
 
 	status := http.StatusCreated
@@ -193,6 +191,25 @@ func decodePlaceRequest(c echo.Context) (papertrade.OrderRequest, string, error)
 	if err != nil {
 		return papertrade.OrderRequest{}, "", err
 	}
+	stopPrice, err := parseDecimal("stopPrice", body.StopPrice)
+	if err != nil {
+		return papertrade.OrderRequest{}, "", err
+	}
+	if body.StopPrice != nil && !stopPrice.IsPositive() {
+		// The engine reads zero as "no stop price"; an explicit zero is a bad stop price.
+		return papertrade.OrderRequest{}, "", reject(papertrade.ErrInvalidStopPrice,
+			"stop price %s must be greater than zero", stopPrice)
+	}
+	var trailingDelta int32
+	if body.TrailingDelta != nil {
+		// Zero would read as "absent" downstream, and an int32 overflow would wrap; both are a
+		// delta no symbol allows, reported as such.
+		if *body.TrailingDelta <= 0 || *body.TrailingDelta > math.MaxInt32 {
+			return papertrade.OrderRequest{}, "", reject(papertrade.ErrInvalidTrailingDelta,
+				"trailing delta %d must be a positive number of basis points", *body.TrailingDelta)
+		}
+		trailingDelta = int32(*body.TrailingDelta)
+	}
 
 	var clientOrderID string
 	if body.ClientOrderID != nil {
@@ -210,6 +227,8 @@ func decodePlaceRequest(c echo.Context) (papertrade.OrderRequest, string, error)
 		Quantity:      quantity,
 		QuoteQuantity: quote,
 		Price:         price,
+		StopPrice:     stopPrice,
+		TrailingDelta: trailingDelta,
 	}, clientOrderID, nil
 }
 
@@ -235,7 +254,8 @@ func parseDecimal(field string, raw *string) (decimal.Decimal, error) {
 // not eligible, not a USDT pair, or missing a filter the engine needs. MaxQty alone may be
 // absent (the engine reads zero as "no maximum"); tick size, step size, minimum quantity and
 // minimum notional are required, so an order the sim accepts is one Binance would not have
-// refused for a missing limit.
+// refused for a missing limit. The trailing and OCO permissions come along: an unknown (NULL)
+// flag refuses what it governs, and missing trailing bounds take the documented fallback.
 func filtersFor(row dbgen.GetTradableSymbolRow) (papertrade.Filters, bool) {
 	if !row.Eligible || row.QuoteAsset != papertrade.QuoteAsset {
 		return papertrade.Filters{}, false
@@ -252,6 +272,9 @@ func filtersFor(row dbgen.GetTradableSymbolRow) (papertrade.Filters, bool) {
 	if row.MaxQty.Valid {
 		f.MaxQty = row.MaxQty.Decimal
 	}
+	f.Trailing = trailingBoundsFor(row)
+	f.AllowTrailingStop = row.AllowTrailingStop != nil && *row.AllowTrailingStop
+	f.OCOAllowed = row.OcoAllowed != nil && *row.OcoAllowed
 	if !f.TickSize.IsPositive() || !f.StepSize.IsPositive() {
 		return papertrade.Filters{}, false
 	}

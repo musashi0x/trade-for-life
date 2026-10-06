@@ -50,7 +50,11 @@ type fakeOrderStore struct {
 	listErr     error
 	listGate    chan struct{} // when set, ListOpenOrders waits on it (or the context)
 	forSymbols  []store.OpenOrderRef
-	fillFn      func(id uuid.UUID) (store.PaperOrder, *store.PaperFill, error)
+	fillFn      func(id uuid.UUID) (store.FillResult, error)
+	triggerFn   func(id uuid.UUID, tracked *papertrade.TrailingState) (store.TriggerResult, error)
+	checkFn     func(id uuid.UUID, st papertrade.TrailingState) error
+	triggers    []triggerCall
+	checkpoints []checkpointCall
 	cancelFn    func(id uuid.UUID) (bool, error)
 	fillCalls   []uuid.UUID
 	fillSamples []papertrade.PriceSample
@@ -80,9 +84,52 @@ func (f *fakeOrderStore) ListOpenOrdersForSymbols(_ context.Context, symbols []s
 	return f.forSymbols, nil
 }
 
+type triggerCall struct {
+	id      uuid.UUID
+	sample  papertrade.PriceSample
+	tracked *papertrade.TrailingState
+}
+
+type checkpointCall struct {
+	id uuid.UUID
+	st papertrade.TrailingState
+}
+
+func (f *fakeOrderStore) TriggerOrder(
+	_ context.Context, id uuid.UUID, sample papertrade.PriceSample, tracked *papertrade.TrailingState, _ papertrade.FeeSchedule,
+) (store.TriggerResult, error) {
+	f.mu.Lock()
+	f.triggers = append(f.triggers, triggerCall{id: id, sample: sample, tracked: tracked})
+	fn := f.triggerFn
+	f.mu.Unlock()
+	if fn == nil {
+		return store.TriggerResult{}, errors.New("unexpected TriggerOrder")
+	}
+	return fn(id, tracked)
+}
+
+func (f *fakeOrderStore) CheckpointTrailing(_ context.Context, id uuid.UUID, st papertrade.TrailingState) (bool, error) {
+	f.mu.Lock()
+	f.checkpoints = append(f.checkpoints, checkpointCall{id: id, st: st})
+	fn := f.checkFn
+	f.mu.Unlock()
+	if fn != nil {
+		if err := fn(id, st); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func (f *fakeOrderStore) checkpointCalls() []checkpointCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]checkpointCall(nil), f.checkpoints...)
+}
+
 func (f *fakeOrderStore) FillOrder(
 	_ context.Context, id uuid.UUID, sample papertrade.PriceSample, fees papertrade.FeeSchedule,
-) (store.PaperOrder, *store.PaperFill, error) {
+) (store.FillResult, error) {
 	f.mu.Lock()
 	f.fillCalls = append(f.fillCalls, id)
 	f.fillSamples = append(f.fillSamples, sample)
@@ -95,7 +142,7 @@ func (f *fakeOrderStore) FillOrder(
 		}
 	}()
 	if fn == nil {
-		return store.PaperOrder{ID: id}, &store.PaperFill{Price: sample.Price}, nil
+		return store.FillResult{Order: store.PaperOrder{ID: id}, Fill: &store.PaperFill{Price: sample.Price}}, nil
 	}
 	return fn(id)
 }
@@ -307,7 +354,7 @@ func TestOnSamplesPendingPreventsDoubleEnqueue(t *testing.T) {
 	}
 
 	// Once the attempt settles without removing the order, the next sample may queue it again.
-	m.settle(trigger{orderID: order.OrderID, symbol: "BTCUSDT"}, false)
+	m.settle(trigger{orderID: order.OrderID, symbol: "BTCUSDT"}, outcome{})
 	m.OnSamples(t.Context(), []binance.PriceSample{px("BTCUSDT", "47", 4000)})
 	if got := len(drain(m)); got != 1 {
 		t.Fatalf("after settling, queued %d, want 1", got)
@@ -398,7 +445,7 @@ func TestBusMessagesUpdateTheIndex(t *testing.T) {
 	if got := len(drain(m)); got != 1 {
 		t.Fatalf("an order added over the bus did not trigger (queued %d)", got)
 	}
-	m.settle(trigger{orderID: order.OrderID, symbol: "BTCUSDT"}, false)
+	m.settle(trigger{orderID: order.OrderID, symbol: "BTCUSDT"}, outcome{})
 
 	m.handleMessage(payload(paperbus.Message{
 		Op: paperbus.OpRemove, Order: store.OpenOrderRef{OrderID: order.OrderID, Symbol: "BTCUSDT"},
@@ -490,7 +537,7 @@ func TestReloadReplaysChangesMadeDuringTheRead(t *testing.T) {
 	}
 	announced := ref("ETHUSDT", papertrade.SideSell, "10", 1000)
 	m.add(announced)
-	m.settle(trigger{orderID: filled.OrderID, symbol: "BTCUSDT"}, true)
+	m.settle(trigger{orderID: filled.OrderID, symbol: "BTCUSDT"}, outcome{remove: true})
 	close(gate)
 
 	if err := <-done; err != nil {
@@ -508,31 +555,33 @@ func TestFillOutcomes(t *testing.T) {
 	order := store.PaperOrder{Status: papertrade.StatusCanceled}
 	tests := []struct {
 		name        string
-		fill        func(uuid.UUID) (store.PaperOrder, *store.PaperFill, error)
+		fill        func(uuid.UUID) (store.FillResult, error)
 		wantIndexed bool
 		counter     func(*Matcher) int64
 	}{
 		{
-			name:    "filled",
-			fill:    func(uuid.UUID) (store.PaperOrder, *store.PaperFill, error) { return order, &store.PaperFill{}, nil },
+			name: "filled",
+			fill: func(uuid.UUID) (store.FillResult, error) {
+				return store.FillResult{Order: order, Fill: &store.PaperFill{}}, nil
+			},
 			counter: func(m *Matcher) int64 { return m.fills.Load() },
 		},
 		{
 			name:    "no longer open",
-			fill:    func(uuid.UUID) (store.PaperOrder, *store.PaperFill, error) { return order, nil, nil },
+			fill:    func(uuid.UUID) (store.FillResult, error) { return store.FillResult{Order: order}, nil },
 			counter: func(m *Matcher) int64 { return m.races.Load() },
 		},
 		{
 			name: "not found",
-			fill: func(uuid.UUID) (store.PaperOrder, *store.PaperFill, error) {
-				return store.PaperOrder{}, nil, store.ErrPaperOrderNotFound
+			fill: func(uuid.UUID) (store.FillResult, error) {
+				return store.FillResult{}, store.ErrPaperOrderNotFound
 			},
 			counter: func(m *Matcher) int64 { return m.notFound.Load() },
 		},
 		{
 			name: "transient error",
-			fill: func(uuid.UUID) (store.PaperOrder, *store.PaperFill, error) {
-				return store.PaperOrder{}, nil, errors.New("connection reset")
+			fill: func(uuid.UUID) (store.FillResult, error) {
+				return store.FillResult{}, errors.New("connection reset")
 			},
 			wantIndexed: true,
 			counter:     func(m *Matcher) int64 { return m.fillErrors.Load() },

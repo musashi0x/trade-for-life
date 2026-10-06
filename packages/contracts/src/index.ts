@@ -461,8 +461,17 @@ export interface TelegramAlertMessage {
 export type DecimalString = string;
 
 export type PaperSide = 'BUY' | 'SELL';
-export type PaperOrderType = 'MARKET' | 'LIMIT';
-export type PaperOrderStatus = 'NEW' | 'FILLED' | 'CANCELED';
+/**
+ * `LIMIT_MAKER` is post-only: refused if it would take liquidity on arrival. The two stop
+ * types wait for a trigger (`stopPrice` and/or `trailingDelta`) before working as a limit.
+ */
+export type PaperOrderType =
+  'MARKET' | 'LIMIT' | 'LIMIT_MAKER' | 'STOP_LOSS_LIMIT' | 'TAKE_PROFIT_LIMIT';
+/**
+ * A stop order stays `NEW` before and after it triggers (see `PaperOrder.isWorking`), as on
+ * Binance. `EXPIRED` is the losing leg of an OCO list.
+ */
+export type PaperOrderStatus = 'NEW' | 'FILLED' | 'CANCELED' | 'EXPIRED';
 /** Whether a fill added liquidity (limit) or took it (market). */
 export type PaperLiquidity = 'MAKER' | 'TAKER';
 
@@ -536,6 +545,31 @@ export interface PaperOrder {
   cancelReason: string | null;
   acceptedAt: string;
   updatedAt: string;
+  /** Trigger price of a stop type (or, with `trailingDelta`, its activation price); else null. */
+  stopPrice: DecimalString | null;
+  /** Trailing distance in basis points (100 = 1%); null unless the order trails. */
+  trailingDelta: number | null;
+  /** Binance event ms at which trailing started tracking; null until then. */
+  trailingTime: number | null;
+  /**
+   * The tracked high (SELL) or low (BUY) of a trailing order as last checkpointed by the
+   * server; it may lag the live value by a few seconds. Null until tracking starts.
+   */
+  trailingExtreme: DecimalString | null;
+  /**
+   * False only for a stop order that has not triggered yet. Every other order works from
+   * acceptance.
+   */
+  isWorking: boolean;
+  /**
+   * Epoch ms the order started working: the triggering price sample's event time for a stop
+   * order (null until it triggers), the acceptance time for every other type.
+   */
+  workingTime: number | null;
+  /** The OCO list this order is a leg of; null for a standalone order. */
+  orderListId: string | null;
+  /** Why an `EXPIRED` order expired (`OCO_TRIGGER`); null for every other status. */
+  expiryReason: string | null;
 }
 
 export interface PaperFill {
@@ -558,7 +592,9 @@ export interface PaperFill {
 
 export type PaperActivityType =
   | 'ORDER_CREATED'
+  | 'ORDER_TRIGGERED'
   | 'ORDER_FILLED'
+  | 'ORDER_EXPIRED'
   | 'ORDER_CANCELED'
   | 'ACCOUNT_RESET'
   | 'ACCOUNT_DEPOSIT';
@@ -587,6 +623,8 @@ export interface PaperActivityEntry {
   /** Set only for `ACCOUNT_DEPOSIT`. */
   deposit: PaperDeposit | null;
   createdAt: string;
+  /** The OCO list the entry's order belongs to; null otherwise. */
+  orderListId: string | null;
 }
 
 export interface PaperEquityPoint {
@@ -639,8 +677,10 @@ export interface PaperSymbolRules {
 /**
  * `POST /v1/paper/orders` body.
  *
- * Provide `quantity` or, for a market buy, `quoteQuantity`. `price` is required for `LIMIT`.
- * Resending the same `clientOrderId` returns the existing order instead of placing another.
+ * Provide `quantity` or, for a market buy, `quoteQuantity`. `price` is required for every type
+ * but `MARKET`. The stop types need `stopPrice`, `trailingDelta`, or both, and no other type
+ * may carry either. Resending the same `clientOrderId` returns the existing order instead of
+ * placing another.
  */
 export interface PlacePaperOrderRequest {
   symbol: string;
@@ -649,6 +689,9 @@ export interface PlacePaperOrderRequest {
   quantity?: DecimalString;
   quoteQuantity?: DecimalString;
   price?: DecimalString;
+  stopPrice?: DecimalString;
+  /** Basis points, an integer within the symbol's trailing bounds. */
+  trailingDelta?: number;
   clientOrderId?: string;
 }
 

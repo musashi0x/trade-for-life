@@ -16,8 +16,12 @@ import (
 // The sample must also be newer, by Binance event time, than acceptedPriceTime, the
 // event time of the sample the order was placed against. Without that rule an order
 // could be filled by a price that existed before it did. Equal times do not trigger.
-func Triggers(side Side, limit decimal.Decimal, acceptedPriceTime int64, s PriceSample) bool {
-	if s.EventTime <= acceptedPriceTime || !s.Price.IsPositive() {
+//
+// A stop order that has triggered rests as a limit from its working time, so for it the caller
+// passes gate = max(acceptedPriceTime, workingTime): the sample that triggered a stop can never
+// also maker-fill it.
+func Triggers(side Side, limit decimal.Decimal, gate int64, s PriceSample) bool {
+	if s.EventTime <= gate || !s.Price.IsPositive() {
 		return false
 	}
 	switch side {
