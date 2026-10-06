@@ -17,7 +17,7 @@ Architecture direction (in progress under OpenSpec change `backend-platform-foun
 
 Do **not** implement unless the user explicitly asks and the design is updated:
 
-- Trade execution or any exchange write path
+- Trade execution or any exchange write path. **Paper trading is in scope**: orders are simulated inside the backend against sampled live prices, and nothing is ever sent to a Binance order or account endpoint. Never accept, store, or forward exchange API keys.
 - Exchanges other than Binance spot
 - Mobile push / email / third-party webhook alert channels (SSE + in-app + browser notifications only)
 - Multi-tenant organizations or shared accounts
@@ -228,6 +228,20 @@ New endpoints (all under `/v1`, Clerk-gated):
 
 Integration tests: `go test -tags=integration ./apps/api/internal/...` against the local docker-compose stack. The non-integration suite is unaffected.
 
+### Paper trading (`apps/api/internal/papertrade`)
+
+Simulated Binance spot trading per Clerk user, gated by `PAPER_TRADING_ENABLED` (default `false`; off means `/v1/paper` is not mounted and the worker builds neither the price feed nor the matcher).
+
+- **`internal/papertrade`** — pure engine, no I/O: validation against Binance filters, placement, strict trade-through triggering, fees, locks, average cost, PnL, equity. All amounts are `shopspring/decimal` rounded to 18 places; persist the exact `FillPlan.Fee` and `RestPlan.LockAmount` it returns and never recompute them.
+- **Price feed** — the worker holds one `!miniTicker@arr` connection (`internal/binance/pricefeed.go`) and writes last prices to Redis hash `tfl:px` (`price|eventTimeMs`) plus `tfl:px:last`; `internal/prices` reads them. `/readyz` reports `price_feed` as degraded (still 200) when stale.
+- **Store** — `internal/store` `PaperStore`. Every mutation locks the `paper_accounts` row `FOR UPDATE` first and writes its `paper_activity` row in the same transaction; order status changes are conditional on `status='NEW'`. Rows carry an `epoch`; reset bumps it instead of deleting history.
+- **Matcher** — worker keeps an in-memory index of open limit orders, updated from Redis channel `tfl.paper.orders` and fully reloaded every 60s; fills go through the store, never from the read loop.
+- **Money in SQL** is `NUMERIC(38,18)` mapped to `decimal.Decimal` by an sqlc override; money in JSON and `packages/contracts` is decimal strings.
+
+Env vars (`internal/config/config.go`): `PAPER_TRADING_ENABLED`, `PAPER_STARTING_BALANCE` (10000), `PAPER_MAKER_FEE` / `PAPER_TAKER_FEE` (0.001, a fraction), `PAPER_SLIPPAGE_BPS` (5), `PAPER_PRICE_STALE_AFTER` (10s), `PAPER_MAX_OPEN_ORDERS` (50).
+
+Endpoints (all under `/v1/paper`, Clerk-gated): `GET /account`, `POST /account/reset`, `POST /orders`, `GET /orders`, `DELETE /orders/:id`, `GET /fills`, `GET /activity?after=`, `GET /equity`.
+
 ### Indicator / scan parity (critical)
 
 1. **Fixtures are the cross-language spec.** Generate once, then freeze (`packages/fixtures/README.md`).
@@ -323,5 +337,10 @@ Before finishing a non-trivial change:
 | Shared types | `packages/contracts` |
 | Golden vectors | `packages/fixtures/vectors` |
 | Telegram delivery docs | `docs/telegram.md` |
+| Paper engine (pure) | `apps/api/internal/papertrade` |
+| Paper API handlers | `apps/api/internal/paperapi` |
+| Paper matcher / jobs (worker) | `apps/api/internal/papermatch`, `apps/api/internal/paperbus` |
+| Live price feed / price store | `apps/api/internal/binance/pricefeed.go`, `apps/api/internal/prices` |
+| Paper web page / client | `apps/web/src/app/paper`, `apps/web/src/lib/api/paperClient.ts` |
 
 When unsure, read `apps/api/README.md` and the active OpenSpec design before inventing new patterns.
