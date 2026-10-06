@@ -620,3 +620,76 @@ export type PaperErrorCode =
   | 'PAPER_TOO_MANY_OPEN_ORDERS'
   | 'PAPER_ORDER_NOT_OPEN'
   | 'PAPER_INVALID_ORDER';
+
+/**
+ * Market signals (`GET /v1/signals`, public market data).
+ *
+ * A signal is a fact about the market recorded once by the worker and served to everyone,
+ * newest first. Prices are decimal strings like every money field in the API.
+ */
+
+export type SignalKind = 'CROSSOVER_CONFIRMED';
+export type SignalDirection = 'UP' | 'DOWN';
+/** The timeframes the crossover producer evaluates; the only ones the filter accepts. */
+export type SignalTimeframe = '1h' | '4h' | '1d';
+
+export interface MarketSignal {
+  /** The producer's idempotency key; stable across polls, so it is the merge key. */
+  eventId: string;
+  kind: SignalKind;
+  symbol: string;
+  timeframe: SignalTimeframe;
+  direction: SignalDirection;
+  /** Close of the confirm candle. */
+  price: DecimalString;
+  /** EMA7 at the confirm candle. */
+  emaFast: DecimalString;
+  /** EMA25 at the confirm candle. */
+  emaSlow: DecimalString;
+  /** Open time of the confirm candle, RFC 3339. */
+  candleOpenTime: string;
+  /** Open time of the cross candle, RFC 3339. */
+  crossOpenTime: string;
+  detectedAt: string;
+  /** True when the worker replayed this confirm after a gap rather than seeing it live. */
+  catchUp: boolean;
+}
+
+export interface SignalsResponse {
+  signals: MarketSignal[];
+  /** Pass back as `before` for the next older page; null on the last page. */
+  nextBefore: string | null;
+}
+
+/**
+ * News (`GET /v1/news`, public market data).
+ *
+ * Headlines the worker collects from public sources, tagged with the USDT pairs they name.
+ * Only the headline, link, time, source and category are stored; the article lives at `url`.
+ */
+
+export type NewsSource = 'binance' | 'decrypt' | 'bitcoinmagazine' | 'coindesk' | 'cointelegraph';
+/** `listing` and `delisting` come from Binance announcements; everything else is `news`. */
+export type NewsCategory = 'news' | 'listing' | 'delisting';
+
+export interface NewsItem {
+  /** Stable server id; the merge key across polls. */
+  id: string;
+  source: NewsSource;
+  /** Display name of the source, for example "Bitcoin Magazine". */
+  sourceName: string;
+  title: string;
+  /** Link to the original article. Always http(s); clients still check before linking. */
+  url: string;
+  category: NewsCategory;
+  /** USDT pairs the headline names, for example `["BTCUSDT"]`. May be empty. */
+  symbols: string[];
+  /** RFC 3339. */
+  publishedAt: string;
+}
+
+export interface NewsResponse {
+  items: NewsItem[];
+  /** Pass back as `before` for the next older page; null on the last page. */
+  nextBefore: string | null;
+}
