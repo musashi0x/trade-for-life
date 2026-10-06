@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -26,6 +27,8 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/ingest"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/papermatch"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/papertrade"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/prices"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/scanloop"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/scanner"
@@ -159,20 +162,56 @@ func run() error {
 
 	// The live price feed exists only for paper trading. Off means no connection at all
 	// rather than a feed whose prices nobody reads, so the cost of the default is zero.
-	var pipeline *pricePipeline
-	var onUniverseRefreshed func(context.Context, []string, []string)
+	var (
+		pipeline            *pricePipeline
+		matcher             *papermatch.Matcher
+		paperJobs           *papermatch.Jobs
+		onUniverseRefreshed func(context.Context, []string, []string)
+	)
 	if cfg.PaperTradingEnabled {
-		pipeline = newPricePipeline(pricePipelineOptions{
-			Store:      prices.NewStore(redis.Client, time.Now),
+		priceStore := prices.NewStore(redis.Client, time.Now)
+		paperStore := store.NewPaperStore(db)
+
+		// The matcher fills resting limit orders from the same feed the writer records, as
+		// a second sink, so a limit order and a market order see one stream of prices.
+		matcher, err = papermatch.NewMatcher(papermatch.MatcherOptions{
+			Store: paperStore,
+			Bus:   papermatch.NewRedisSubscriber(redis.Client),
+			Fees: papertrade.FeeSchedule{
+				Maker:       cfg.PaperMakerFee,
+				Taker:       cfg.PaperTakerFee,
+				SlippageBps: cfg.PaperSlippageBps,
+			},
+			Logger: logger,
+		})
+		if err != nil {
+			return err
+		}
+		paperJobs = papermatch.NewJobs(papermatch.JobsOptions{
+			Store:      paperStore,
+			Prices:     priceStore,
 			Logger:     logger,
 			StaleAfter: cfg.PaperPriceStaleAfter,
+		})
+
+		pipeline = newPricePipeline(pricePipelineOptions{
+			Store:      priceStore,
+			Logger:     logger,
+			StaleAfter: cfg.PaperPriceStaleAfter,
+			Sinks:      []priceSink{matcher.OnSamples},
 		})
 		// Every eligible symbol, not just the scan set's volume floor: the universe marks
 		// eligibility, and paper trading may trade any eligible pair.
 		pipeline.Seed(ctx, func(ctx context.Context) ([]string, error) {
 			return ingestStore.ScanSymbols(ctx, 0, 0)
 		})
-		onUniverseRefreshed = pipeline.OnUniverseRefreshed
+		// The pipeline's swap runs first, so prices for a retired symbol stop being recorded
+		// before its orders are cancelled. Both return at once; the cancels run on the
+		// matcher's own goroutine.
+		onUniverseRefreshed = func(ctx context.Context, eligible, retired []string) {
+			pipeline.OnUniverseRefreshed(ctx, eligible, retired)
+			matcher.OnUniverseRefreshed(ctx, eligible, retired)
+		}
 		logger.Info("price feed enabled",
 			slog.String("stream", binance.MiniTickerStreamPath),
 			slog.String("hash", prices.HashKey),
@@ -245,6 +284,19 @@ func run() error {
 		}
 	}()
 
+	// The matcher and the equity jobs, likewise closed at once when paper trading is off.
+	paperDone := make(chan struct{})
+	go func() {
+		defer close(paperDone)
+		if matcher == nil {
+			return
+		}
+		var wg sync.WaitGroup
+		wg.Go(func() { matcher.Run(ctx) })
+		wg.Go(func() { paperJobs.Run(ctx) })
+		wg.Wait()
+	}()
+
 	select {
 	case err := <-done:
 		if err != nil && !errors.Is(err, context.Canceled) {
@@ -257,9 +309,9 @@ func run() error {
 		logger.Info("shutdown signal received")
 	}
 
-	// All three unwind with the context; this bounds how long that may take before the
+	// All four unwind with the context; this bounds how long that may take before the
 	// process exits anyway. One deadline covers them all, because a shutdown that waited the
-	// full timeout for each could take three times as long as the platform allows.
+	// full timeout for each could take four times as long as the platform allows.
 	//
 	// A context rather than time.After: its Done channel stays closed once the deadline
 	// passes, so every wait below sees it. A time.After channel delivers once, and the wait
@@ -283,6 +335,12 @@ func run() error {
 	case <-priceDone:
 	case <-deadline:
 		logger.Warn("the price feed did not stop within the shutdown timeout",
+			slog.Int64("timeout_ms", shutdownTimeout.Milliseconds()))
+	}
+	select {
+	case <-paperDone:
+	case <-deadline:
+		logger.Warn("the paper matcher did not stop within the shutdown timeout",
 			slog.Int64("timeout_ms", shutdownTimeout.Milliseconds()))
 	}
 

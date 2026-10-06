@@ -252,7 +252,7 @@ type pricePipelineOptions struct {
 	// Feed is passed through, with OnSamples supplied here. Tests point BaseURL or Dial at
 	// a local server.
 	Feed binance.PriceFeedOptions
-	// Sinks receive every batch after the writer. Empty until the paper matcher lands.
+	// Sinks receive every batch after the writer: the paper matcher, when paper trading is on.
 	Sinks []priceSink
 }
 
