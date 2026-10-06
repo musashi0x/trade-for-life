@@ -23,6 +23,12 @@ func TestError(t *testing.T) {
 		{name: "too many open orders", sentinel: ErrTooManyOpenOrders, code: "PAPER_TOO_MANY_OPEN_ORDERS"},
 		{name: "order not open", sentinel: ErrOrderNotOpen, code: "PAPER_ORDER_NOT_OPEN"},
 		{name: "invalid order", sentinel: ErrInvalidOrder, code: "PAPER_INVALID_ORDER"},
+		{name: "would trigger immediately", sentinel: ErrWouldTriggerImmediately, code: "PAPER_WOULD_TRIGGER_IMMEDIATELY"},
+		{name: "would match immediately", sentinel: ErrWouldMatchImmediately, code: "PAPER_WOULD_MATCH_IMMEDIATELY"},
+		{name: "invalid stop price", sentinel: ErrInvalidStopPrice, code: "PAPER_INVALID_STOP_PRICE"},
+		{name: "invalid trailing delta", sentinel: ErrInvalidTrailingDelta, code: "PAPER_INVALID_TRAILING_DELTA"},
+		{name: "invalid OCO prices", sentinel: ErrInvalidOCOPrices, code: "PAPER_INVALID_OCO_PRICES"},
+		{name: "deposit limit", sentinel: ErrDepositLimit, code: "PAPER_DEPOSIT_LIMIT"},
 	}
 
 	for _, tt := range tests {

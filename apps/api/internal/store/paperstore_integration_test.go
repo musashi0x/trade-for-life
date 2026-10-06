@@ -14,6 +14,7 @@ import (
 	"github.com/shopspring/decimal"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/papertrade"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/store/dbgen"
 )
 
 // These run against the docker-compose Postgres on :55432. Every test works on accounts owned
@@ -873,5 +874,92 @@ func TestPaperStore_FindPlacedOrder(t *testing.T) {
 	_, found, err = s.FindPlacedOrder(ctx, user, "find-1")
 	if !errors.Is(err, papertrade.ErrInvalidOrder) || found {
 		t.Fatalf("FindPlacedOrder(pre-reset id) = found %v err %v, want PAPER_INVALID_ORDER", found, err)
+	}
+}
+
+// Until the deposit path exists, a top-up is simulated with SQL. What is under test here is
+// that net_deposits reaches the account and every equity point, that each point's PnL takes
+// it out, and that a reset zeroes it.
+func TestPaperStore_NetDepositsAndEquityPnL(t *testing.T) {
+	s := NewPaperStore(openPaperTestDB(t))
+	user := newPaperUser(t, s)
+	ctx := t.Context()
+	acct := mustState(t, s, user).Account
+
+	if _, err := s.db.Pool.Exec(ctx, `
+		UPDATE paper_accounts SET net_deposits = 5000 WHERE id = $1`, pgUUID(acct.ID)); err != nil {
+		t.Fatalf("simulate deposit: %v", err)
+	}
+	if got := mustState(t, s, user).Account.NetDeposits; !got.Equal(dec("5000")) {
+		t.Errorf("net deposits = %s, want 5000", got)
+	}
+
+	// Two snapshots straddling the deposit, market unchanged: equity jumps, PnL does not.
+	t0 := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	t1 := t0.Add(time.Hour)
+	for _, snap := range []struct {
+		at               time.Time
+		equity, deposits string
+	}{{t0, "10012.5", "0"}, {t1, "15012.5", "5000"}} {
+		if _, err := s.db.Pool.Exec(ctx, `
+			INSERT INTO paper_equity_snapshots (account_id, epoch, taken_at, equity, net_deposits)
+			VALUES ($1, $2, $3, $4, $5)`,
+			pgUUID(acct.ID), acct.Epoch, snap.at, dec(snap.equity), dec(snap.deposits)); err != nil {
+			t.Fatalf("insert snapshot: %v", err)
+		}
+	}
+	points, err := s.EquityRange(ctx, user, t0.Add(-time.Minute), t1.Add(time.Minute))
+	if err != nil || len(points) != 2 {
+		t.Fatalf("equity range = %v, %v; want two points", points, err)
+	}
+	for i, want := range []struct{ deposits, pnl string }{{"0", "12.5"}, {"5000", "12.5"}} {
+		if !points[i].NetDeposits.Equal(dec(want.deposits)) || !points[i].PnL.Equal(dec(want.pnl)) {
+			t.Errorf("point %d net deposits/pnl = %s/%s, want %s/%s",
+				i, points[i].NetDeposits, points[i].PnL, want.deposits, want.pnl)
+		}
+	}
+
+	state, err := s.ResetAccount(ctx, user, paperStarting)
+	if err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	if !state.Account.NetDeposits.IsZero() || !mustState(t, s, user).Account.NetDeposits.IsZero() {
+		t.Errorf("net deposits after reset = %s, want 0", state.Account.NetDeposits)
+	}
+}
+
+// The trigger columns written at insert come back on every order read.
+func TestPaperStore_OrderTriggerColumnsRoundTrip(t *testing.T) {
+	s := NewPaperStore(openPaperTestDB(t))
+	user := newPaperUser(t, s)
+	ctx := t.Context()
+	acct := mustState(t, s, user).Account
+
+	delta, trailingTime, extremeTime := int32(150), int64(1_700_000_000_000), int64(1_700_000_001_000)
+	if _, err := s.queries.InsertPaperOrder(ctx, dbgen.InsertPaperOrderParams{
+		AccountID: pgUUID(acct.ID), Epoch: acct.Epoch, ClientOrderID: "trail-1",
+		Symbol: paperTestSymbol, Side: string(papertrade.SideSell), Type: "STOP_LOSS_LIMIT",
+		Price: decimal.NullDecimal{Decimal: dec("95"), Valid: true}, Quantity: dec("1"),
+		Status: string(papertrade.StatusCanceled), LockedAmount: decimal.Zero, AcceptedPriceTime: 1000,
+		TrailingDelta: &delta, TrailingTime: &trailingTime,
+		TrailingExtreme:     decimal.NullDecimal{Decimal: dec("101.25"), Valid: true},
+		TrailingExtremeTime: &extremeTime,
+	}); err != nil {
+		t.Fatalf("insert trailing order: %v", err)
+	}
+
+	orders, _, err := s.ListOrders(ctx, user, false, "", 10)
+	if err != nil || len(orders) != 1 {
+		t.Fatalf("list orders = %v, %v; want one", orders, err)
+	}
+	o := orders[0]
+	if o.Type != "STOP_LOSS_LIMIT" || o.StopPrice.Valid || o.WorkingTime != nil || o.OrderListID != nil {
+		t.Errorf("order = %+v, want an untriggered standalone trailing stop", o)
+	}
+	if o.TrailingDelta == nil || *o.TrailingDelta != delta ||
+		o.TrailingTime == nil || *o.TrailingTime != trailingTime ||
+		!o.TrailingExtreme.Valid || !o.TrailingExtreme.Decimal.Equal(dec("101.25")) ||
+		o.TrailingExtremeTime == nil || *o.TrailingExtremeTime != extremeTime {
+		t.Errorf("trailing state did not round-trip: %+v", o)
 	}
 }

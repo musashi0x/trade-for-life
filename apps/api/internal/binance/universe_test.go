@@ -152,6 +152,8 @@ const (
 	minNotionalFilter = `{"filterType":"MIN_NOTIONAL","minNotional":"10.00000000","applyToMarket":true,"avgPriceMins":5}`
 	icebergFilter     = `{"filterType":"ICEBERG_PARTS","limit":10}`
 	maxOrdersFilter   = `{"filterType":"MAX_NUM_ORDERS","maxNumOrders":200}`
+	// TRAILING_DELTA carries JSON integers, unlike every other filter here.
+	trailingFilter = `{"filterType":"TRAILING_DELTA","minTrailingAboveDelta":10,"maxTrailingAboveDelta":2000,"minTrailingBelowDelta":10,"maxTrailingBelowDelta":2000}`
 )
 
 func withFilters(filters ...string) func(*binance.RawExchangeSymbol) {
@@ -286,12 +288,88 @@ func TestParseSymbolFilters(t *testing.T) {
 	}
 }
 
+func TestParseSymbolFiltersTrailingDelta(t *testing.T) {
+	tests := []struct {
+		name    string
+		filters []string
+		want    *binance.TrailingDeltaFilter
+	}{
+		{
+			name:    "integers as exchangeInfo sends them",
+			filters: []string{priceFilter, trailingFilter},
+			want:    &binance.TrailingDeltaFilter{MinAbove: 10, MaxAbove: 2000, MinBelow: 10, MaxBelow: 2000},
+		},
+		{
+			name: "distinct above and below ranges are kept apart",
+			filters: []string{`{"filterType":"TRAILING_DELTA","minTrailingAboveDelta":15,` +
+				`"maxTrailingAboveDelta":1500,"minTrailingBelowDelta":20,"maxTrailingBelowDelta":2500}`},
+			want: &binance.TrailingDeltaFilter{MinAbove: 15, MaxAbove: 1500, MinBelow: 20, MaxBelow: 2500},
+		},
+		{
+			name: "quoted integers are accepted too",
+			filters: []string{`{"filterType":"TRAILING_DELTA","minTrailingAboveDelta":"10",` +
+				`"maxTrailingAboveDelta":"2000","minTrailingBelowDelta":"10","maxTrailingBelowDelta":"2000"}`},
+			want: &binance.TrailingDeltaFilter{MinAbove: 10, MaxAbove: 2000, MinBelow: 10, MaxBelow: 2000},
+		},
+		{
+			name:    "no TRAILING_DELTA filter",
+			filters: []string{priceFilter, lotSizeFilter, notionalFilter},
+		},
+		{
+			name: "a missing bound drops the whole filter",
+			filters: []string{`{"filterType":"TRAILING_DELTA","minTrailingAboveDelta":10,` +
+				`"maxTrailingAboveDelta":2000,"minTrailingBelowDelta":10}`},
+		},
+		{
+			name: "a zero bound drops the whole filter",
+			filters: []string{`{"filterType":"TRAILING_DELTA","minTrailingAboveDelta":0,` +
+				`"maxTrailingAboveDelta":2000,"minTrailingBelowDelta":10,"maxTrailingBelowDelta":2000}`},
+		},
+		{
+			name: "a fractional bound drops the whole filter",
+			filters: []string{`{"filterType":"TRAILING_DELTA","minTrailingAboveDelta":10.5,` +
+				`"maxTrailingAboveDelta":2000,"minTrailingBelowDelta":10,"maxTrailingBelowDelta":2000}`},
+		},
+		{
+			name: "a bound beyond int32 drops the whole filter",
+			filters: []string{`{"filterType":"TRAILING_DELTA","minTrailingAboveDelta":10,` +
+				`"maxTrailingAboveDelta":4294967296,"minTrailingBelowDelta":10,"maxTrailingBelowDelta":2000}`},
+		},
+		{
+			name: "a minimum above its maximum drops the whole filter",
+			filters: []string{`{"filterType":"TRAILING_DELTA","minTrailingAboveDelta":10,` +
+				`"maxTrailingAboveDelta":2000,"minTrailingBelowDelta":3000,"maxTrailingBelowDelta":2000}`},
+		},
+		{
+			name: "a non-numeric bound skips the filter without touching the others",
+			filters: []string{priceFilter, `{"filterType":"TRAILING_DELTA","minTrailingAboveDelta":"ten",` +
+				`"maxTrailingAboveDelta":2000,"minTrailingBelowDelta":10,"maxTrailingBelowDelta":2000}`},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := binance.ParseSymbolFilters(symbol("BTC", withFilters(tt.filters...)))
+			switch {
+			case tt.want == nil && got.TrailingDelta != nil:
+				t.Errorf("TrailingDelta = %+v, want nil", *got.TrailingDelta)
+			case tt.want != nil && got.TrailingDelta == nil:
+				t.Errorf("TrailingDelta = nil, want %+v", *tt.want)
+			case tt.want != nil && *got.TrailingDelta != *tt.want:
+				t.Errorf("TrailingDelta = %+v, want %+v", *got.TrailingDelta, *tt.want)
+			}
+		})
+	}
+}
+
 // The filters reach the universe through exchangeInfo's JSON, so the decode is part of the
 // contract: a symbol entry exactly as Binance sends it must carry its rules into SymbolInfo.
 func TestBuildUniverseCarriesFiltersFromExchangeInfo(t *testing.T) {
 	payload := `{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT",
 		"isSpotTradingAllowed":true,"orderTypes":["LIMIT","MARKET"],
-		"filters":[` + priceFilter + `,` + lotSizeFilter + `,` + icebergFilter + `,` + notionalFilter + `]}`
+		"ocoAllowed":true,"otoAllowed":true,"allowTrailingStop":false,
+		"filters":[` + priceFilter + `,` + lotSizeFilter + `,` + icebergFilter + `,` + trailingFilter + `,` +
+		notionalFilter + `]}`
 
 	var raw binance.RawExchangeSymbol
 	if err := json.Unmarshal([]byte(payload), &raw); err != nil {
@@ -315,6 +393,17 @@ func TestBuildUniverseCarriesFiltersFromExchangeInfo(t *testing.T) {
 	if !filters.MinNotional.Decimal.Equal(decimal.RequireFromString("5")) {
 		t.Errorf("min notional = %s, want 5", filters.MinNotional.Decimal)
 	}
+	wantTrailing := binance.TrailingDeltaFilter{MinAbove: 10, MaxAbove: 2000, MinBelow: 10, MaxBelow: 2000}
+	if filters.TrailingDelta == nil || *filters.TrailingDelta != wantTrailing {
+		t.Errorf("trailing delta = %v, want %+v", filters.TrailingDelta, wantTrailing)
+	}
+	if filters.OCOAllowed == nil || !*filters.OCOAllowed {
+		t.Errorf("ocoAllowed = %v, want true", filters.OCOAllowed)
+	}
+	// false is a published answer and must survive as false, not collapse into "unknown".
+	if filters.AllowTrailingStop == nil || *filters.AllowTrailingStop {
+		t.Errorf("allowTrailingStop = %v, want false", filters.AllowTrailingStop)
+	}
 
 	// The public universe response must not grow the filters.
 	encoded, err := json.Marshal(universe[0])
@@ -330,6 +419,33 @@ func TestBuildUniverseCarriesFiltersFromExchangeInfo(t *testing.T) {
 	}
 	if _, present := fields["Filters"]; present {
 		t.Errorf("SymbolInfo JSON carried filters: %s", encoded)
+	}
+}
+
+// An entry without the TRAILING_DELTA filter or the permission flags still decodes and stays
+// in the universe; the missing rules come through as unknown rather than as false or zero.
+func TestBuildUniverseWithoutTrailingFilterOrFlags(t *testing.T) {
+	payload := `{"symbol":"ETHUSDT","status":"TRADING","baseAsset":"ETH","quoteAsset":"USDT",
+		"isSpotTradingAllowed":true,
+		"filters":[` + priceFilter + `,` + lotSizeFilter + `,` + notionalFilter + `]}`
+
+	var raw binance.RawExchangeSymbol
+	if err := json.Unmarshal([]byte(payload), &raw); err != nil {
+		t.Fatalf("decode exchangeInfo symbol: %v", err)
+	}
+	universe, _ := binance.BuildUniverse([]binance.RawExchangeSymbol{raw},
+		[]binance.RawTicker{ticker("ETHUSDT", "500000000")}, binance.UniverseFilterOptions{})
+	assertSymbols(t, universe, []string{"ETHUSDT"})
+
+	filters := universe[0].Filters
+	if !filters.Complete() {
+		t.Errorf("filters = %+v, want a complete set: TRAILING_DELTA is optional", filters)
+	}
+	if filters.TrailingDelta != nil {
+		t.Errorf("trailing delta = %+v, want nil", *filters.TrailingDelta)
+	}
+	if filters.AllowTrailingStop != nil || filters.OCOAllowed != nil {
+		t.Errorf("allowTrailingStop/ocoAllowed = %v/%v, want nil/nil", filters.AllowTrailingStop, filters.OCOAllowed)
 	}
 }
 

@@ -8,7 +8,12 @@ import "github.com/shopspring/decimal"
 // one at a time sees them in a stable sequence.
 //
 // A MARKET order's notional is not checked here because its fill price is unknown until
-// PlanPlacement reads the reference price; PlanPlacement checks it there.
+// PlanPlacement reads the reference price; PlanPlacement checks it there. A quoteQuantity is
+// the exception: the fill never costs more than the quote, so a quote below the minimum can
+// never pass, and rejecting it here names the amount the user actually typed.
+//
+// Every rejection for a price, quantity or notional names the offending value and the limit
+// it broke; the web shows these messages verbatim.
 func ValidateOrder(req OrderRequest, f Filters) error {
 	if err := validateShape(req); err != nil {
 		return err
@@ -18,7 +23,7 @@ func ValidateOrder(req OrderRequest, f Filters) error {
 	}
 	if req.Type == TypeLimit {
 		if !req.Price.IsPositive() {
-			return reject(ErrInvalidPrice, "price must be greater than zero")
+			return reject(ErrInvalidPrice, "price %s must be greater than zero", req.Price)
 		}
 		if !onGrid(req.Price, f.TickSize) {
 			return reject(ErrInvalidPrice, "price %s is not a multiple of tick size %s", req.Price, f.TickSize)
@@ -31,10 +36,19 @@ func ValidateOrder(req OrderRequest, f Filters) error {
 	}
 	if req.Type == TypeLimit {
 		if notional := req.Price.Mul(req.Quantity); notional.LessThan(f.MinNotional) {
-			return reject(ErrMinNotional, "order value %s is below the minimum %s", notional, f.MinNotional)
+			return belowMinNotional(notional, f.MinNotional)
 		}
 	}
+	if req.QuoteQuantity.IsPositive() && req.QuoteQuantity.LessThan(f.MinNotional) {
+		return belowMinNotional(req.QuoteQuantity, f.MinNotional)
+	}
 	return nil
+}
+
+// belowMinNotional is the one wording of PAPER_MIN_NOTIONAL, so the limit, market and quote
+// paths cannot drift apart.
+func belowMinNotional(value, minimum decimal.Decimal) *Error {
+	return reject(ErrMinNotional, "order value %s %s is below the minimum %s %s", value, QuoteAsset, minimum, QuoteAsset)
 }
 
 // validateShape rejects requests that are malformed regardless of symbol: these are

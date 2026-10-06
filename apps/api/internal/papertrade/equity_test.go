@@ -112,3 +112,28 @@ func TestUnrealized(t *testing.T) {
 		})
 	}
 }
+
+func TestTotalPnL(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name                       string
+		equity, starting, deposits string
+		want                       string
+	}{
+		{name: "untouched account", equity: "10000", starting: "10000", deposits: "0", want: "0"},
+		{name: "a top-up is not profit", equity: "15000", starting: "10000", deposits: "5000", want: "0"},
+		{name: "gain on top of a top-up", equity: "15250.5", starting: "10000", deposits: "5000", want: "250.5"},
+		{name: "loss", equity: "9500", starting: "10000", deposits: "0", want: "-500"},
+		{name: "loss after a top-up", equity: "12000", starting: "10000", deposits: "5000", want: "-3000"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := TotalPnL(d(tt.equity), d(tt.starting), d(tt.deposits))
+			eqDec(t, "TotalPnL", got, d(tt.want))
+		})
+	}
+}

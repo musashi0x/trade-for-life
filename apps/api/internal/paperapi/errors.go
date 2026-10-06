@@ -28,6 +28,13 @@ var statusByCode = map[string]int{
 	papertrade.ErrTooManyOpenOrders.Code:   http.StatusBadRequest,
 	papertrade.ErrPriceUnavailable.Code:    http.StatusConflict,
 	papertrade.ErrOrderNotOpen.Code:        http.StatusConflict,
+
+	papertrade.ErrWouldTriggerImmediately.Code: http.StatusBadRequest,
+	papertrade.ErrWouldMatchImmediately.Code:   http.StatusBadRequest,
+	papertrade.ErrInvalidStopPrice.Code:        http.StatusBadRequest,
+	papertrade.ErrInvalidTrailingDelta.Code:    http.StatusBadRequest,
+	papertrade.ErrInvalidOCOPrices.Code:        http.StatusBadRequest,
+	papertrade.ErrDepositLimit.Code:            http.StatusBadRequest,
 }
 
 // mapError turns whatever the store or engine returned into the error the handler returns.

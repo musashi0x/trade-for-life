@@ -65,16 +65,19 @@ type PaperAccount struct {
 	StartingBalance decimal.Decimal
 	CreatedAt       pgtype.Timestamptz
 	UpdatedAt       pgtype.Timestamptz
+	NetDeposits     decimal.Decimal
 }
 
 type PaperActivity struct {
-	Seq       int64
-	AccountID pgtype.UUID
-	Epoch     int32
-	Type      string
-	OrderID   pgtype.UUID
-	FillID    pgtype.UUID
-	CreatedAt pgtype.Timestamptz
+	Seq         int64
+	AccountID   pgtype.UUID
+	Epoch       int32
+	Type        string
+	OrderID     pgtype.UUID
+	FillID      pgtype.UUID
+	CreatedAt   pgtype.Timestamptz
+	DepositID   pgtype.UUID
+	OrderListID pgtype.UUID
 }
 
 type PaperBalance struct {
@@ -84,11 +87,21 @@ type PaperBalance struct {
 	Locked    decimal.Decimal
 }
 
-type PaperEquitySnapshot struct {
+type PaperDeposit struct {
+	ID        pgtype.UUID
 	AccountID pgtype.UUID
 	Epoch     int32
-	TakenAt   pgtype.Timestamptz
-	Equity    decimal.Decimal
+	ClientRef string
+	Amount    decimal.Decimal
+	CreatedAt pgtype.Timestamptz
+}
+
+type PaperEquitySnapshot struct {
+	AccountID   pgtype.UUID
+	Epoch       int32
+	TakenAt     pgtype.Timestamptz
+	Equity      decimal.Decimal
+	NetDeposits decimal.Decimal
 }
 
 type PaperFill struct {
@@ -108,22 +121,42 @@ type PaperFill struct {
 }
 
 type PaperOrder struct {
+	ID                  pgtype.UUID
+	AccountID           pgtype.UUID
+	Epoch               int32
+	ClientOrderID       string
+	Symbol              string
+	Side                string
+	Type                string
+	Price               decimal.NullDecimal
+	Quantity            decimal.Decimal
+	QuoteQuantity       decimal.NullDecimal
+	Status              string
+	CancelReason        *string
+	LockedAsset         *string
+	LockedAmount        decimal.Decimal
+	AcceptedAt          pgtype.Timestamptz
+	AcceptedPriceTime   int64
+	UpdatedAt           pgtype.Timestamptz
+	StopPrice           decimal.NullDecimal
+	TrailingDelta       *int32
+	WorkingTime         *int64
+	TrailingTime        *int64
+	TrailingExtreme     decimal.NullDecimal
+	TrailingExtremeTime *int64
+	OrderListID         pgtype.UUID
+}
+
+type PaperOrderList struct {
 	ID                pgtype.UUID
 	AccountID         pgtype.UUID
 	Epoch             int32
-	ClientOrderID     string
-	Symbol            string
-	Side              string
-	Type              string
-	Price             decimal.NullDecimal
-	Quantity          decimal.Decimal
-	QuoteQuantity     decimal.NullDecimal
-	Status            string
-	CancelReason      *string
-	LockedAsset       *string
+	ListClientOrderID string
+	ContingencyType   string
+	ListStatus        string
+	LockedAsset       string
 	LockedAmount      decimal.Decimal
-	AcceptedAt        pgtype.Timestamptz
-	AcceptedPriceTime int64
+	CreatedAt         pgtype.Timestamptz
 	UpdatedAt         pgtype.Timestamptz
 }
 
@@ -162,6 +195,12 @@ type Symbol struct {
 	MinQty                decimal.NullDecimal
 	MaxQty                decimal.NullDecimal
 	MinNotional           decimal.NullDecimal
+	MinTrailingAboveDelta *int32
+	MaxTrailingAboveDelta *int32
+	MinTrailingBelowDelta *int32
+	MaxTrailingBelowDelta *int32
+	AllowTrailingStop     *bool
+	OcoAllowed            *bool
 }
 
 type TelegramLink struct {

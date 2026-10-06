@@ -1,16 +1,77 @@
 import { describe, expect, it } from 'vitest';
+import type { PaperErrorCode } from '@trade-for-life/contracts';
 import { ApiError, NetworkError } from '@/lib/api/marketData';
-import { PAPER_ERROR_MESSAGES, describePaperError, isPaperErrorCode } from './errors';
+import {
+  PAPER_ERROR_MESSAGES,
+  describePaperError,
+  isPaperErrorCode,
+  showsServerMessage,
+} from './errors';
+
+const ALL_CODES = Object.keys(PAPER_ERROR_MESSAGES) as PaperErrorCode[];
+
+const SERVER_MESSAGE_CODES: PaperErrorCode[] = [
+  'PAPER_MIN_NOTIONAL',
+  'PAPER_INVALID_PRICE',
+  'PAPER_INVALID_QUANTITY',
+  'PAPER_WOULD_TRIGGER_IMMEDIATELY',
+  'PAPER_WOULD_MATCH_IMMEDIATELY',
+  'PAPER_INVALID_STOP_PRICE',
+  'PAPER_INVALID_TRAILING_DELTA',
+  'PAPER_INVALID_OCO_PRICES',
+  'PAPER_DEPOSIT_LIMIT',
+];
 
 describe('describePaperError', () => {
-  it('maps every PAPER_* code to its own non-empty message', () => {
-    const codes = Object.keys(PAPER_ERROR_MESSAGES);
-    expect(codes).toHaveLength(9);
-    for (const code of codes) {
-      const text = describePaperError(new ApiError('server text', 400, code));
-      expect(text).toBe(PAPER_ERROR_MESSAGES[code as keyof typeof PAPER_ERROR_MESSAGES]);
-      expect(text).not.toBe('server text');
-      expect(text.length).toBeGreaterThan(20);
+  it('has a non-empty static message for every one of the fifteen codes', () => {
+    expect(ALL_CODES).toHaveLength(15);
+    for (const code of ALL_CODES) {
+      expect(PAPER_ERROR_MESSAGES[code].length).toBeGreaterThan(20);
+    }
+  });
+
+  it('shows the server message, which carries the numbers, for validation codes', () => {
+    expect(
+      describePaperError(
+        new ApiError('order value 1 USDT is below the minimum 5 USDT', 400, 'PAPER_MIN_NOTIONAL'),
+      ),
+    ).toBe('Order value 1 USDT is below the minimum 5 USDT.');
+    expect(
+      describePaperError(
+        new ApiError(
+          'price 100.005 is not a multiple of tick size 0.01',
+          400,
+          'PAPER_INVALID_PRICE',
+        ),
+      ),
+    ).toBe('Price 100.005 is not a multiple of tick size 0.01.');
+    expect(
+      describePaperError(
+        new ApiError('quantity 100.001 is above the maximum 100.', 400, 'PAPER_INVALID_QUANTITY'),
+      ),
+    ).toBe('Quantity 100.001 is above the maximum 100.');
+
+    for (const code of SERVER_MESSAGE_CODES) {
+      expect(showsServerMessage(code)).toBe(true);
+      expect(describePaperError(new ApiError('server text', 400, code))).toBe('Server text.');
+    }
+  });
+
+  it('falls back to the static message when a validation code arrives without text', () => {
+    for (const code of SERVER_MESSAGE_CODES) {
+      expect(describePaperError(new ApiError('', 400, code))).toBe(PAPER_ERROR_MESSAGES[code]);
+      expect(describePaperError(new ApiError('   ', 400, code))).toBe(PAPER_ERROR_MESSAGES[code]);
+    }
+  });
+
+  it('keeps its own text for codes whose server message adds nothing', () => {
+    const staticCodes = ALL_CODES.filter((code) => !SERVER_MESSAGE_CODES.includes(code));
+    expect(staticCodes).toHaveLength(6);
+    for (const code of staticCodes) {
+      expect(showsServerMessage(code)).toBe(false);
+      expect(describePaperError(new ApiError('server text', 400, code))).toBe(
+        PAPER_ERROR_MESSAGES[code],
+      );
     }
   });
 
@@ -31,6 +92,7 @@ describe('describePaperError', () => {
 
   it('isPaperErrorCode rejects inherited and unknown keys', () => {
     expect(isPaperErrorCode('PAPER_MIN_NOTIONAL')).toBe(true);
+    expect(isPaperErrorCode('PAPER_DEPOSIT_LIMIT')).toBe(true);
     expect(isPaperErrorCode('toString')).toBe(false);
     expect(isPaperErrorCode('nope')).toBe(false);
   });

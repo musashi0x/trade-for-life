@@ -6,6 +6,7 @@ import type {
   PaperFillsResponse,
   PaperOrder,
   PaperOrdersResponse,
+  PaperSymbolRules,
   PlacePaperOrderRequest,
   PlacePaperOrderResponse,
 } from '@trade-for-life/contracts';
@@ -132,6 +133,15 @@ export class PaperClient {
     if (params.after !== undefined) query.set('after', String(params.after));
     if (params.limit !== undefined) query.set('limit', String(params.limit));
     return this.request<PaperActivityResponse>(`/v1/paper/activity${suffix(query)}`);
+  }
+
+  /**
+   * `GET /v1/paper/rules/:symbol` — the symbol's filters, trailing bounds and fee rates, for
+   * display-time help only (the server re-validates every order). The response is cacheable
+   * for an hour; an untradable symbol is a 400 `PAPER_SYMBOL_UNAVAILABLE`.
+   */
+  getSymbolRules(symbol: string): Promise<PaperSymbolRules> {
+    return this.request<PaperSymbolRules>(`/v1/paper/rules/${encodeURIComponent(symbol)}`);
   }
 
   /** `GET /v1/paper/equity?from=<ISO>&to=<ISO>`. */

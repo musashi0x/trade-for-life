@@ -27,6 +27,10 @@ type RawExchangeSymbol struct {
 	BaseAsset            string `json:"baseAsset"`
 	QuoteAsset           string `json:"quoteAsset"`
 	IsSpotTradingAllowed bool   `json:"isSpotTradingAllowed"`
+	// The two permissions paper trading mirrors. Pointers, because a missing key means
+	// "exchangeInfo did not say", which is stored as NULL rather than guessed as false.
+	AllowTrailingStop *bool `json:"allowTrailingStop"`
+	OCOAllowed        *bool `json:"ocoAllowed"`
 
 	// Filters are kept raw and decoded one at a time by ParseSymbolFilters. Binance lists
 	// a dozen filter types with differently typed fields, and decoding them into one
@@ -85,6 +89,26 @@ type SymbolFilters struct {
 	// MinNotional is NOTIONAL.minNotional, or the legacy MIN_NOTIONAL.minNotional on a
 	// symbol that has not been migrated to NOTIONAL.
 	MinNotional decimal.NullDecimal
+
+	// TrailingDelta is the TRAILING_DELTA filter, or nil when the symbol publishes none or
+	// publishes one that will not parse. It is optional: a symbol without it is still
+	// tradable, and paper trading applies its documented fallback bounds instead.
+	TrailingDelta *TrailingDeltaFilter
+	// AllowTrailingStop and OCOAllowed are the symbol-level allowTrailingStop and ocoAllowed
+	// flags, nil when exchangeInfo omits them.
+	AllowTrailingStop *bool
+	OCOAllowed        *bool
+}
+
+// TrailingDeltaFilter is TRAILING_DELTA: the range, in basis points, a trailingDelta must lie
+// in. Binance keeps two ranges, one for trailing orders whose stop sits above the market and
+// one for those whose stop sits below it. The four values are all present and valid, or the
+// filter is not stored at all, so a consumer never mixes a published bound with a fallback.
+type TrailingDeltaFilter struct {
+	MinAbove int32
+	MaxAbove int32
+	MinBelow int32
+	MaxBelow int32
 }
 
 // Complete reports whether every rule is present, which is what a consumer needs before it
@@ -100,10 +124,15 @@ const (
 	filterLotSize     = "LOT_SIZE"
 	filterNotional    = "NOTIONAL"
 	filterMinNotional = "MIN_NOTIONAL"
+	filterTrailing    = "TRAILING_DELTA"
 )
 
 // rawSymbolFilter is the union of the fields ParseSymbolFilters reads across filter types.
 // Fields a filter does not carry decode as "", which parses as invalid.
+//
+// TRAILING_DELTA is the one filter whose values are JSON integers rather than strings, so its
+// fields are json.Number, which accepts either form; a string field there would fail the
+// decode and silently drop the filter.
 //
 // Unlike the kline frame, no key here collides case-insensitively with another key in the
 // same filter object, so tag-based decoding is safe.
@@ -114,6 +143,11 @@ type rawSymbolFilter struct {
 	MinQty      string `json:"minQty"`
 	MaxQty      string `json:"maxQty"`
 	MinNotional string `json:"minNotional"`
+
+	MinTrailingAboveDelta json.Number `json:"minTrailingAboveDelta"`
+	MaxTrailingAboveDelta json.Number `json:"maxTrailingAboveDelta"`
+	MinTrailingBelowDelta json.Number `json:"minTrailingBelowDelta"`
+	MaxTrailingBelowDelta json.Number `json:"maxTrailingBelowDelta"`
 }
 
 // ParseSymbolFilters extracts the trading rules from a symbol's exchangeInfo entry. It is
@@ -156,7 +190,38 @@ func ParseSymbolFilters(raw RawExchangeSymbol) SymbolFilters {
 	} else if legacy, ok := byType[filterMinNotional]; ok {
 		out.MinNotional = parseNonNegative(legacy.MinNotional)
 	}
+	if trailing, ok := byType[filterTrailing]; ok {
+		out.TrailingDelta = parseTrailingDelta(trailing)
+	}
+	out.AllowTrailingStop = raw.AllowTrailingStop
+	out.OCOAllowed = raw.OCOAllowed
 	return out
+}
+
+// parseTrailingDelta reads the four TRAILING_DELTA bounds, all or nothing: each must be a
+// positive integer that fits an INT column, and each minimum must not exceed its maximum.
+// Anything less returns nil, which consumers read as "no filter" and replace with the
+// fallback, rather than validating against a half-published rule.
+func parseTrailingDelta(f rawSymbolFilter) *TrailingDeltaFilter {
+	raw := [4]json.Number{
+		f.MinTrailingAboveDelta, f.MaxTrailingAboveDelta,
+		f.MinTrailingBelowDelta, f.MaxTrailingBelowDelta,
+	}
+	var values [4]int32
+	for i, n := range raw {
+		// bitSize 32 makes ParseInt reject anything outside int32, so the conversion below
+		// cannot truncate.
+		v, err := strconv.ParseInt(n.String(), 10, 32)
+		if err != nil || v <= 0 {
+			return nil
+		}
+		values[i] = int32(v)
+	}
+	out := TrailingDeltaFilter{MinAbove: values[0], MaxAbove: values[1], MinBelow: values[2], MaxBelow: values[3]}
+	if out.MinAbove > out.MaxAbove || out.MinBelow > out.MaxBelow {
+		return nil
+	}
+	return &out
 }
 
 // parsePositive parses an exact decimal that must be greater than zero.

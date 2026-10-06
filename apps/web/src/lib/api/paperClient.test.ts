@@ -1,5 +1,10 @@
 import { describe, it, expect, vi } from 'vitest';
-import type { PaperAccount, PaperFill, PaperOrder } from '@trade-for-life/contracts';
+import type {
+  PaperAccount,
+  PaperFill,
+  PaperOrder,
+  PaperSymbolRules,
+} from '@trade-for-life/contracts';
 import { PaperClient } from './paperClient';
 import { ApiError } from './marketData';
 
@@ -52,6 +57,8 @@ const account: PaperAccount = {
   positions: [],
   equity: '10000.00',
   equityStale: false,
+  netDeposits: '0',
+  totalPnl: '0',
   openOrderCount: 0,
   createdAt: '2026-10-06T08:00:00Z',
 };
@@ -219,6 +226,56 @@ describe('PaperClient', () => {
     expect(url.pathname).toBe('/v1/paper/equity');
     expect(url.searchParams.get('from')).toBe('2026-10-01T00:00:00Z');
     expect(url.searchParams.get('to')).toBe('2026-10-06T00:00:00Z');
+  });
+
+  it('GET /v1/paper/rules/:symbol escapes the symbol and returns the rules', async () => {
+    const rules: PaperSymbolRules = {
+      symbol: 'BTCUSDT',
+      baseAsset: 'BTC',
+      quoteAsset: 'USDT',
+      tickSize: '0.01',
+      stepSize: '0.00001',
+      minQty: '0.00001',
+      maxQty: '9000',
+      minNotional: '5',
+      minTrailingAboveDelta: 10,
+      maxTrailingAboveDelta: 2000,
+      minTrailingBelowDelta: 10,
+      maxTrailingBelowDelta: 2000,
+      allowTrailingStop: true,
+      ocoAllowed: true,
+      makerFee: '0.001',
+      takerFee: '0.001',
+    };
+    const fetchImpl = vi.fn().mockImplementation(async () => jsonResponse(200, rules));
+    const out = await make(fetchImpl).getSymbolRules('BTCUSDT');
+    expect(out).toEqual(rules);
+    const c = call(fetchImpl);
+    expect(c.url).toBe(`${BASE}/v1/paper/rules/BTCUSDT`);
+    expect(c.init.method).toBeUndefined();
+    expect(c.headers.get('authorization')).toBe('Bearer tok');
+
+    await make(fetchImpl).getSymbolRules('币安人生USDT');
+    expect(call(fetchImpl, 1).url).toBe(
+      `${BASE}/v1/paper/rules/${encodeURIComponent('币安人生USDT')}`,
+    );
+  });
+
+  it('surfaces an untradable symbol as PAPER_SYMBOL_UNAVAILABLE', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(
+      jsonResponse(400, {
+        error: {
+          code: 'PAPER_SYMBOL_UNAVAILABLE',
+          message: 'symbol "NOPEUSDT" is not available for paper trading',
+        },
+      }),
+    );
+    const err = await make(fetchImpl)
+      .getSymbolRules('NOPEUSDT')
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(400);
+    expect((err as ApiError).code).toBe('PAPER_SYMBOL_UNAVAILABLE');
   });
 
   it('parses the error envelope, keeping code, message and details', async () => {

@@ -6,6 +6,7 @@ import { ApiError } from '@/lib/api/marketData';
  *
  * `satisfies Record<PaperErrorCode, string>` makes a code added to the contract fail the
  * typecheck here until it has a message, instead of falling through to raw server text.
+ * For the codes in `SERVER_MESSAGE_CODES` this is only the fallback for an empty server message.
  */
 export const PAPER_ERROR_MESSAGES = {
   PAPER_SYMBOL_UNAVAILABLE:
@@ -25,7 +26,34 @@ export const PAPER_ERROR_MESSAGES = {
   PAPER_ORDER_NOT_OPEN: 'That order is no longer open. It was already filled or canceled.',
   PAPER_INVALID_ORDER:
     'The order is not valid. Check the side, type and that exactly the right size fields are filled in.',
+  PAPER_WOULD_TRIGGER_IMMEDIATELY:
+    'The stop price would trigger immediately at the current price. Move it to the other side of the market.',
+  PAPER_WOULD_MATCH_IMMEDIATELY:
+    'A post-only order must not match right away. Move the price so the order rests on the book.',
+  PAPER_INVALID_STOP_PRICE:
+    'The stop price is not valid for this symbol. Check it is above zero and on the tick size.',
+  PAPER_INVALID_TRAILING_DELTA: 'The trailing delta is outside the range this symbol allows.',
+  PAPER_INVALID_OCO_PRICES:
+    'The OCO prices are on the wrong sides of the market. The limit price and the stop price must sit on opposite sides of the current price.',
+  PAPER_DEPOSIT_LIMIT: 'That top-up is above the allowed amount for your account.',
 } as const satisfies Record<PaperErrorCode, string>;
+
+/**
+ * Codes whose server message names the exact value and the limit it broke, for example
+ * "order value 1 USDT is below the minimum 5 USDT". That beats any static line, so these show
+ * the server's text and keep the static text only for an empty message.
+ */
+const SERVER_MESSAGE_CODES: ReadonlySet<PaperErrorCode> = new Set<PaperErrorCode>([
+  'PAPER_MIN_NOTIONAL',
+  'PAPER_INVALID_PRICE',
+  'PAPER_INVALID_QUANTITY',
+  'PAPER_WOULD_TRIGGER_IMMEDIATELY',
+  'PAPER_WOULD_MATCH_IMMEDIATELY',
+  'PAPER_INVALID_STOP_PRICE',
+  'PAPER_INVALID_TRAILING_DELTA',
+  'PAPER_INVALID_OCO_PRICES',
+  'PAPER_DEPOSIT_LIMIT',
+]);
 
 const GENERIC = 'Something went wrong. Try again.';
 
@@ -33,20 +61,39 @@ export function isPaperErrorCode(code: string): code is PaperErrorCode {
   return Object.hasOwn(PAPER_ERROR_MESSAGES, code);
 }
 
+/** Whether `describePaperError` shows the server's own message for this code. */
+export function showsServerMessage(code: PaperErrorCode): boolean {
+  return SERVER_MESSAGE_CODES.has(code);
+}
+
 /**
  * Turns any failure from the paper client into one sentence for the screen.
  *
- * Known `PAPER_*` codes get their own text; the one non-`PAPER_` case worth naming is a
- * 404 on cancel (the order id is unknown). Everything else falls back to the server's
- * message, which the API writes for people, or a generic line.
+ * Validation codes show the server's message, which carries the numbers; other known
+ * `PAPER_*` codes get their own text. The one non-`PAPER_` case worth naming is a 404 on
+ * cancel (the order id is unknown). Everything else falls back to the server's message, which
+ * the API writes for people, or a generic line.
  */
 export function describePaperError(error: unknown): string {
   if (error instanceof ApiError) {
-    if (isPaperErrorCode(error.code)) return PAPER_ERROR_MESSAGES[error.code];
+    if (isPaperErrorCode(error.code)) {
+      const serverText = error.message.trim();
+      if (showsServerMessage(error.code) && serverText) return asSentence(serverText);
+      return PAPER_ERROR_MESSAGES[error.code];
+    }
     if (error.status === 404) return 'That order was not found.';
     if (error.status === 429) return 'Too many requests. Wait a moment and try again.';
     return error.message || GENERIC;
   }
   if (error instanceof Error && error.message) return error.message;
   return GENERIC;
+}
+
+/**
+ * The API writes rejection messages in Go's style: lowercase, no final stop. Shown on their
+ * own they should read as a sentence like the static messages beside them.
+ */
+function asSentence(text: string): string {
+  const capitalised = text.charAt(0).toUpperCase() + text.slice(1);
+  return /[.!?]$/.test(capitalised) ? capitalised : `${capitalised}.`;
 }

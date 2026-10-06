@@ -14,9 +14,9 @@ import (
 
 const bumpPaperAccountEpoch = `-- name: BumpPaperAccountEpoch :one
 UPDATE paper_accounts
-SET epoch = epoch + 1, starting_balance = $2, updated_at = NOW()
+SET epoch = epoch + 1, starting_balance = $2, net_deposits = 0, updated_at = NOW()
 WHERE id = $1
-RETURNING id, clerk_user_id, epoch, starting_balance, created_at, updated_at
+RETURNING id, clerk_user_id, epoch, starting_balance, created_at, updated_at, net_deposits
 `
 
 type BumpPaperAccountEpochParams struct {
@@ -24,6 +24,8 @@ type BumpPaperAccountEpochParams struct {
 	StartingBalance decimal.Decimal
 }
 
+// A reset zeroes net_deposits along with the epoch: top-ups belong to the epoch they were made
+// in, so the deposit cap and the PnL baseline both start over.
 func (q *Queries) BumpPaperAccountEpoch(ctx context.Context, arg BumpPaperAccountEpochParams) (PaperAccount, error) {
 	row := q.db.QueryRow(ctx, bumpPaperAccountEpoch, arg.ID, arg.StartingBalance)
 	var i PaperAccount
@@ -34,6 +36,7 @@ func (q *Queries) BumpPaperAccountEpoch(ctx context.Context, arg BumpPaperAccoun
 		&i.StartingBalance,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.NetDeposits,
 	)
 	return i, err
 }
@@ -147,7 +150,7 @@ func (q *Queries) DeleteStalePaperOrders(ctx context.Context, updatedAt pgtype.T
 }
 
 const getPaperAccountByUser = `-- name: GetPaperAccountByUser :one
-SELECT id, clerk_user_id, epoch, starting_balance, created_at, updated_at FROM paper_accounts WHERE clerk_user_id = $1
+SELECT id, clerk_user_id, epoch, starting_balance, created_at, updated_at, net_deposits FROM paper_accounts WHERE clerk_user_id = $1
 `
 
 func (q *Queries) GetPaperAccountByUser(ctx context.Context, clerkUserID string) (PaperAccount, error) {
@@ -160,6 +163,7 @@ func (q *Queries) GetPaperAccountByUser(ctx context.Context, clerkUserID string)
 		&i.StartingBalance,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.NetDeposits,
 	)
 	return i, err
 }
@@ -204,7 +208,7 @@ func (q *Queries) GetPaperOrderAccountID(ctx context.Context, id pgtype.UUID) (p
 }
 
 const getPaperOrderByClientID = `-- name: GetPaperOrderByClientID :one
-SELECT id, account_id, epoch, client_order_id, symbol, side, type, price, quantity, quote_quantity, status, cancel_reason, locked_asset, locked_amount, accepted_at, accepted_price_time, updated_at FROM paper_orders WHERE account_id = $1 AND client_order_id = $2
+SELECT id, account_id, epoch, client_order_id, symbol, side, type, price, quantity, quote_quantity, status, cancel_reason, locked_asset, locked_amount, accepted_at, accepted_price_time, updated_at, stop_price, trailing_delta, working_time, trailing_time, trailing_extreme, trailing_extreme_time, order_list_id FROM paper_orders WHERE account_id = $1 AND client_order_id = $2
 `
 
 type GetPaperOrderByClientIDParams struct {
@@ -235,12 +239,19 @@ func (q *Queries) GetPaperOrderByClientID(ctx context.Context, arg GetPaperOrder
 		&i.AcceptedAt,
 		&i.AcceptedPriceTime,
 		&i.UpdatedAt,
+		&i.StopPrice,
+		&i.TrailingDelta,
+		&i.WorkingTime,
+		&i.TrailingTime,
+		&i.TrailingExtreme,
+		&i.TrailingExtremeTime,
+		&i.OrderListID,
 	)
 	return i, err
 }
 
 const getPaperOrderForAccount = `-- name: GetPaperOrderForAccount :one
-SELECT id, account_id, epoch, client_order_id, symbol, side, type, price, quantity, quote_quantity, status, cancel_reason, locked_asset, locked_amount, accepted_at, accepted_price_time, updated_at FROM paper_orders WHERE id = $1 AND account_id = $2
+SELECT id, account_id, epoch, client_order_id, symbol, side, type, price, quantity, quote_quantity, status, cancel_reason, locked_asset, locked_amount, accepted_at, accepted_price_time, updated_at, stop_price, trailing_delta, working_time, trailing_time, trailing_extreme, trailing_extreme_time, order_list_id FROM paper_orders WHERE id = $1 AND account_id = $2
 `
 
 type GetPaperOrderForAccountParams struct {
@@ -269,6 +280,13 @@ func (q *Queries) GetPaperOrderForAccount(ctx context.Context, arg GetPaperOrder
 		&i.AcceptedAt,
 		&i.AcceptedPriceTime,
 		&i.UpdatedAt,
+		&i.StopPrice,
+		&i.TrailingDelta,
+		&i.WorkingTime,
+		&i.TrailingTime,
+		&i.TrailingExtreme,
+		&i.TrailingExtremeTime,
+		&i.OrderListID,
 	)
 	return i, err
 }
@@ -299,7 +317,7 @@ const insertPaperAccount = `-- name: InsertPaperAccount :one
 INSERT INTO paper_accounts (clerk_user_id, starting_balance)
 VALUES ($1, $2)
 ON CONFLICT (clerk_user_id) DO NOTHING
-RETURNING id, clerk_user_id, epoch, starting_balance, created_at, updated_at
+RETURNING id, clerk_user_id, epoch, starting_balance, created_at, updated_at, net_deposits
 `
 
 type InsertPaperAccountParams struct {
@@ -334,6 +352,7 @@ func (q *Queries) InsertPaperAccount(ctx context.Context, arg InsertPaperAccount
 		&i.StartingBalance,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.NetDeposits,
 	)
 	return i, err
 }
@@ -341,7 +360,7 @@ func (q *Queries) InsertPaperAccount(ctx context.Context, arg InsertPaperAccount
 const insertPaperActivity = `-- name: InsertPaperActivity :one
 INSERT INTO paper_activity (account_id, epoch, type, order_id, fill_id)
 VALUES ($1, $2, $3, $4, $5)
-RETURNING seq, account_id, epoch, type, order_id, fill_id, created_at
+RETURNING seq, account_id, epoch, type, order_id, fill_id, created_at, deposit_id, order_list_id
 `
 
 type InsertPaperActivityParams struct {
@@ -370,6 +389,8 @@ func (q *Queries) InsertPaperActivity(ctx context.Context, arg InsertPaperActivi
 		&i.OrderID,
 		&i.FillID,
 		&i.CreatedAt,
+		&i.DepositID,
+		&i.OrderListID,
 	)
 	return i, err
 }
@@ -459,27 +480,40 @@ func (q *Queries) InsertPaperFill(ctx context.Context, arg InsertPaperFillParams
 const insertPaperOrder = `-- name: InsertPaperOrder :one
 INSERT INTO paper_orders (
     account_id, epoch, client_order_id, symbol, side, type, price, quantity,
-    quote_quantity, status, locked_asset, locked_amount, accepted_price_time
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-RETURNING id, account_id, epoch, client_order_id, symbol, side, type, price, quantity, quote_quantity, status, cancel_reason, locked_asset, locked_amount, accepted_at, accepted_price_time, updated_at
+    quote_quantity, status, locked_asset, locked_amount, accepted_price_time,
+    stop_price, trailing_delta, trailing_time, trailing_extreme, trailing_extreme_time,
+    order_list_id
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19
+)
+RETURNING id, account_id, epoch, client_order_id, symbol, side, type, price, quantity, quote_quantity, status, cancel_reason, locked_asset, locked_amount, accepted_at, accepted_price_time, updated_at, stop_price, trailing_delta, working_time, trailing_time, trailing_extreme, trailing_extreme_time, order_list_id
 `
 
 type InsertPaperOrderParams struct {
-	AccountID         pgtype.UUID
-	Epoch             int32
-	ClientOrderID     string
-	Symbol            string
-	Side              string
-	Type              string
-	Price             decimal.NullDecimal
-	Quantity          decimal.Decimal
-	QuoteQuantity     decimal.NullDecimal
-	Status            string
-	LockedAsset       *string
-	LockedAmount      decimal.Decimal
-	AcceptedPriceTime int64
+	AccountID           pgtype.UUID
+	Epoch               int32
+	ClientOrderID       string
+	Symbol              string
+	Side                string
+	Type                string
+	Price               decimal.NullDecimal
+	Quantity            decimal.Decimal
+	QuoteQuantity       decimal.NullDecimal
+	Status              string
+	LockedAsset         *string
+	LockedAmount        decimal.Decimal
+	AcceptedPriceTime   int64
+	StopPrice           decimal.NullDecimal
+	TrailingDelta       *int32
+	TrailingTime        *int64
+	TrailingExtreme     decimal.NullDecimal
+	TrailingExtremeTime *int64
+	OrderListID         pgtype.UUID
 }
 
+// The trigger columns are NULL for MARKET, LIMIT and LIMIT_MAKER. working_time is not here: an
+// order is never triggered at placement (a stop that would trigger immediately is rejected), so
+// only the worker's trigger path ever sets it.
 func (q *Queries) InsertPaperOrder(ctx context.Context, arg InsertPaperOrderParams) (PaperOrder, error) {
 	row := q.db.QueryRow(ctx, insertPaperOrder,
 		arg.AccountID,
@@ -495,6 +529,12 @@ func (q *Queries) InsertPaperOrder(ctx context.Context, arg InsertPaperOrderPara
 		arg.LockedAsset,
 		arg.LockedAmount,
 		arg.AcceptedPriceTime,
+		arg.StopPrice,
+		arg.TrailingDelta,
+		arg.TrailingTime,
+		arg.TrailingExtreme,
+		arg.TrailingExtremeTime,
+		arg.OrderListID,
 	)
 	var i PaperOrder
 	err := row.Scan(
@@ -515,6 +555,13 @@ func (q *Queries) InsertPaperOrder(ctx context.Context, arg InsertPaperOrderPara
 		&i.AcceptedAt,
 		&i.AcceptedPriceTime,
 		&i.UpdatedAt,
+		&i.StopPrice,
+		&i.TrailingDelta,
+		&i.WorkingTime,
+		&i.TrailingTime,
+		&i.TrailingExtreme,
+		&i.TrailingExtremeTime,
+		&i.OrderListID,
 	)
 	return i, err
 }
@@ -568,24 +615,35 @@ func (q *Queries) ListActivePaperAccounts(ctx context.Context, arg ListActivePap
 }
 
 const listOpenPaperOrders = `-- name: ListOpenPaperOrders :many
-SELECT id, account_id, symbol, side, price, quantity, accepted_price_time
+SELECT id, account_id, symbol, side, type, price, quantity, accepted_price_time,
+       stop_price, trailing_delta, working_time, trailing_time, trailing_extreme,
+       trailing_extreme_time, order_list_id
 FROM paper_orders
 WHERE status = 'NEW'
 ORDER BY accepted_at, id
 `
 
 type ListOpenPaperOrdersRow struct {
-	ID                pgtype.UUID
-	AccountID         pgtype.UUID
-	Symbol            string
-	Side              string
-	Price             decimal.NullDecimal
-	Quantity          decimal.Decimal
-	AcceptedPriceTime int64
+	ID                  pgtype.UUID
+	AccountID           pgtype.UUID
+	Symbol              string
+	Side                string
+	Type                string
+	Price               decimal.NullDecimal
+	Quantity            decimal.Decimal
+	AcceptedPriceTime   int64
+	StopPrice           decimal.NullDecimal
+	TrailingDelta       *int32
+	WorkingTime         *int64
+	TrailingTime        *int64
+	TrailingExtreme     decimal.NullDecimal
+	TrailingExtremeTime *int64
+	OrderListID         pgtype.UUID
 }
 
 // Every open order, for the matcher's startup load and its periodic safety-net reload. Served
-// by the partial index on status = 'NEW'.
+// by the partial index on status = 'NEW'. The column list must stay identical to
+// ListOpenPaperOrdersForSymbols: the store converts one row type into the other.
 func (q *Queries) ListOpenPaperOrders(ctx context.Context) ([]ListOpenPaperOrdersRow, error) {
 	rows, err := q.db.Query(ctx, listOpenPaperOrders)
 	if err != nil {
@@ -600,9 +658,17 @@ func (q *Queries) ListOpenPaperOrders(ctx context.Context) ([]ListOpenPaperOrder
 			&i.AccountID,
 			&i.Symbol,
 			&i.Side,
+			&i.Type,
 			&i.Price,
 			&i.Quantity,
 			&i.AcceptedPriceTime,
+			&i.StopPrice,
+			&i.TrailingDelta,
+			&i.WorkingTime,
+			&i.TrailingTime,
+			&i.TrailingExtreme,
+			&i.TrailingExtremeTime,
+			&i.OrderListID,
 		); err != nil {
 			return nil, err
 		}
@@ -615,7 +681,9 @@ func (q *Queries) ListOpenPaperOrders(ctx context.Context) ([]ListOpenPaperOrder
 }
 
 const listOpenPaperOrdersForSymbols = `-- name: ListOpenPaperOrdersForSymbols :many
-SELECT id, account_id, symbol, side, price, quantity, accepted_price_time
+SELECT id, account_id, symbol, side, type, price, quantity, accepted_price_time,
+       stop_price, trailing_delta, working_time, trailing_time, trailing_extreme,
+       trailing_extreme_time, order_list_id
 FROM paper_orders
 WHERE status = 'NEW'
   AND symbol = ANY($1::TEXT[])
@@ -623,13 +691,21 @@ ORDER BY accepted_at, id
 `
 
 type ListOpenPaperOrdersForSymbolsRow struct {
-	ID                pgtype.UUID
-	AccountID         pgtype.UUID
-	Symbol            string
-	Side              string
-	Price             decimal.NullDecimal
-	Quantity          decimal.Decimal
-	AcceptedPriceTime int64
+	ID                  pgtype.UUID
+	AccountID           pgtype.UUID
+	Symbol              string
+	Side                string
+	Type                string
+	Price               decimal.NullDecimal
+	Quantity            decimal.Decimal
+	AcceptedPriceTime   int64
+	StopPrice           decimal.NullDecimal
+	TrailingDelta       *int32
+	WorkingTime         *int64
+	TrailingTime        *int64
+	TrailingExtreme     decimal.NullDecimal
+	TrailingExtremeTime *int64
+	OrderListID         pgtype.UUID
 }
 
 // Open orders on symbols that just left the universe, for the delisting cancel.
@@ -647,9 +723,17 @@ func (q *Queries) ListOpenPaperOrdersForSymbols(ctx context.Context, symbols []s
 			&i.AccountID,
 			&i.Symbol,
 			&i.Side,
+			&i.Type,
 			&i.Price,
 			&i.Quantity,
 			&i.AcceptedPriceTime,
+			&i.StopPrice,
+			&i.TrailingDelta,
+			&i.WorkingTime,
+			&i.TrailingTime,
+			&i.TrailingExtreme,
+			&i.TrailingExtremeTime,
+			&i.OrderListID,
 		); err != nil {
 			return nil, err
 		}
@@ -662,7 +746,7 @@ func (q *Queries) ListOpenPaperOrdersForSymbols(ctx context.Context, symbols []s
 }
 
 const listPaperActivityAfter = `-- name: ListPaperActivityAfter :many
-SELECT act.seq, act.account_id, act.epoch, act.type, act.order_id, act.fill_id, act.created_at
+SELECT act.seq, act.account_id, act.epoch, act.type, act.order_id, act.fill_id, act.created_at, act.deposit_id, act.order_list_id
 FROM paper_activity act
 JOIN paper_accounts a ON a.id = act.account_id AND a.epoch = act.epoch
 WHERE a.clerk_user_id = $1
@@ -696,6 +780,8 @@ func (q *Queries) ListPaperActivityAfter(ctx context.Context, arg ListPaperActiv
 			&i.OrderID,
 			&i.FillID,
 			&i.CreatedAt,
+			&i.DepositID,
+			&i.OrderListID,
 		); err != nil {
 			return nil, err
 		}
@@ -768,7 +854,7 @@ func (q *Queries) ListPaperBalancesForAccounts(ctx context.Context, accountIds [
 }
 
 const listPaperEquity = `-- name: ListPaperEquity :many
-SELECT s.taken_at, s.equity
+SELECT s.taken_at, s.equity, s.net_deposits, a.starting_balance
 FROM paper_equity_snapshots s
 JOIN paper_accounts a ON a.id = s.account_id AND a.epoch = s.epoch
 WHERE a.clerk_user_id = $1
@@ -784,10 +870,14 @@ type ListPaperEquityParams struct {
 }
 
 type ListPaperEquityRow struct {
-	TakenAt pgtype.Timestamptz
-	Equity  decimal.Decimal
+	TakenAt         pgtype.Timestamptz
+	Equity          decimal.Decimal
+	NetDeposits     decimal.Decimal
+	StartingBalance decimal.Decimal
 }
 
+// starting_balance is the account's current one, which is the baseline of every snapshot the
+// epoch join lets through: a reset is the only thing that changes it, and it bumps the epoch.
 func (q *Queries) ListPaperEquity(ctx context.Context, arg ListPaperEquityParams) ([]ListPaperEquityRow, error) {
 	rows, err := q.db.Query(ctx, listPaperEquity, arg.ClerkUserID, arg.FromTime, arg.ToTime)
 	if err != nil {
@@ -797,7 +887,12 @@ func (q *Queries) ListPaperEquity(ctx context.Context, arg ListPaperEquityParams
 	items := []ListPaperEquityRow{}
 	for rows.Next() {
 		var i ListPaperEquityRow
-		if err := rows.Scan(&i.TakenAt, &i.Equity); err != nil {
+		if err := rows.Scan(
+			&i.TakenAt,
+			&i.Equity,
+			&i.NetDeposits,
+			&i.StartingBalance,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -962,7 +1057,7 @@ func (q *Queries) ListPaperFillsByIDs(ctx context.Context, arg ListPaperFillsByI
 }
 
 const listPaperOrders = `-- name: ListPaperOrders :many
-SELECT o.id, o.account_id, o.epoch, o.client_order_id, o.symbol, o.side, o.type, o.price, o.quantity, o.quote_quantity, o.status, o.cancel_reason, o.locked_asset, o.locked_amount, o.accepted_at, o.accepted_price_time, o.updated_at
+SELECT o.id, o.account_id, o.epoch, o.client_order_id, o.symbol, o.side, o.type, o.price, o.quantity, o.quote_quantity, o.status, o.cancel_reason, o.locked_asset, o.locked_amount, o.accepted_at, o.accepted_price_time, o.updated_at, o.stop_price, o.trailing_delta, o.working_time, o.trailing_time, o.trailing_extreme, o.trailing_extreme_time, o.order_list_id
 FROM paper_orders o
 JOIN paper_accounts a ON a.id = o.account_id AND a.epoch = o.epoch
 WHERE a.clerk_user_id = $1
@@ -1022,6 +1117,13 @@ func (q *Queries) ListPaperOrders(ctx context.Context, arg ListPaperOrdersParams
 			&i.AcceptedAt,
 			&i.AcceptedPriceTime,
 			&i.UpdatedAt,
+			&i.StopPrice,
+			&i.TrailingDelta,
+			&i.WorkingTime,
+			&i.TrailingTime,
+			&i.TrailingExtreme,
+			&i.TrailingExtremeTime,
+			&i.OrderListID,
 		); err != nil {
 			return nil, err
 		}
@@ -1034,7 +1136,7 @@ func (q *Queries) ListPaperOrders(ctx context.Context, arg ListPaperOrdersParams
 }
 
 const listPaperOrdersByIDs = `-- name: ListPaperOrdersByIDs :many
-SELECT o.id, o.account_id, o.epoch, o.client_order_id, o.symbol, o.side, o.type, o.price, o.quantity, o.quote_quantity, o.status, o.cancel_reason, o.locked_asset, o.locked_amount, o.accepted_at, o.accepted_price_time, o.updated_at
+SELECT o.id, o.account_id, o.epoch, o.client_order_id, o.symbol, o.side, o.type, o.price, o.quantity, o.quote_quantity, o.status, o.cancel_reason, o.locked_asset, o.locked_amount, o.accepted_at, o.accepted_price_time, o.updated_at, o.stop_price, o.trailing_delta, o.working_time, o.trailing_time, o.trailing_extreme, o.trailing_extreme_time, o.order_list_id
 FROM paper_orders o
 JOIN paper_accounts a ON a.id = o.account_id
 WHERE a.clerk_user_id = $1
@@ -1075,6 +1177,13 @@ func (q *Queries) ListPaperOrdersByIDs(ctx context.Context, arg ListPaperOrdersB
 			&i.AcceptedAt,
 			&i.AcceptedPriceTime,
 			&i.UpdatedAt,
+			&i.StopPrice,
+			&i.TrailingDelta,
+			&i.WorkingTime,
+			&i.TrailingTime,
+			&i.TrailingExtreme,
+			&i.TrailingExtremeTime,
+			&i.OrderListID,
 		); err != nil {
 			return nil, err
 		}
@@ -1116,7 +1225,7 @@ func (q *Queries) ListPaperPositions(ctx context.Context, accountID pgtype.UUID)
 }
 
 const lockPaperAccountByID = `-- name: LockPaperAccountByID :one
-SELECT id, clerk_user_id, epoch, starting_balance, created_at, updated_at FROM paper_accounts WHERE id = $1 FOR UPDATE
+SELECT id, clerk_user_id, epoch, starting_balance, created_at, updated_at, net_deposits FROM paper_accounts WHERE id = $1 FOR UPDATE
 `
 
 // The same lock for worker paths, which know the order but not its owner.
@@ -1130,12 +1239,13 @@ func (q *Queries) LockPaperAccountByID(ctx context.Context, id pgtype.UUID) (Pap
 		&i.StartingBalance,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.NetDeposits,
 	)
 	return i, err
 }
 
 const lockPaperAccountByUser = `-- name: LockPaperAccountByUser :one
-SELECT id, clerk_user_id, epoch, starting_balance, created_at, updated_at FROM paper_accounts WHERE clerk_user_id = $1 FOR UPDATE
+SELECT id, clerk_user_id, epoch, starting_balance, created_at, updated_at, net_deposits FROM paper_accounts WHERE clerk_user_id = $1 FOR UPDATE
 `
 
 // The serialisation point for every user-initiated mutation (place, cancel, reset).
@@ -1149,6 +1259,7 @@ func (q *Queries) LockPaperAccountByUser(ctx context.Context, clerkUserID string
 		&i.StartingBalance,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.NetDeposits,
 	)
 	return i, err
 }
@@ -1156,7 +1267,7 @@ func (q *Queries) LockPaperAccountByUser(ctx context.Context, clerkUserID string
 const markPaperOrderCanceled = `-- name: MarkPaperOrderCanceled :one
 UPDATE paper_orders SET status = 'CANCELED', cancel_reason = $2, updated_at = NOW()
 WHERE id = $1 AND status = 'NEW'
-RETURNING id, account_id, epoch, client_order_id, symbol, side, type, price, quantity, quote_quantity, status, cancel_reason, locked_asset, locked_amount, accepted_at, accepted_price_time, updated_at
+RETURNING id, account_id, epoch, client_order_id, symbol, side, type, price, quantity, quote_quantity, status, cancel_reason, locked_asset, locked_amount, accepted_at, accepted_price_time, updated_at, stop_price, trailing_delta, working_time, trailing_time, trailing_extreme, trailing_extreme_time, order_list_id
 `
 
 type MarkPaperOrderCanceledParams struct {
@@ -1185,6 +1296,13 @@ func (q *Queries) MarkPaperOrderCanceled(ctx context.Context, arg MarkPaperOrder
 		&i.AcceptedAt,
 		&i.AcceptedPriceTime,
 		&i.UpdatedAt,
+		&i.StopPrice,
+		&i.TrailingDelta,
+		&i.WorkingTime,
+		&i.TrailingTime,
+		&i.TrailingExtreme,
+		&i.TrailingExtremeTime,
+		&i.OrderListID,
 	)
 	return i, err
 }
@@ -1192,7 +1310,7 @@ func (q *Queries) MarkPaperOrderCanceled(ctx context.Context, arg MarkPaperOrder
 const markPaperOrderFilled = `-- name: MarkPaperOrderFilled :one
 UPDATE paper_orders SET status = 'FILLED', updated_at = NOW()
 WHERE id = $1 AND status = 'NEW'
-RETURNING id, account_id, epoch, client_order_id, symbol, side, type, price, quantity, quote_quantity, status, cancel_reason, locked_asset, locked_amount, accepted_at, accepted_price_time, updated_at
+RETURNING id, account_id, epoch, client_order_id, symbol, side, type, price, quantity, quote_quantity, status, cancel_reason, locked_asset, locked_amount, accepted_at, accepted_price_time, updated_at, stop_price, trailing_delta, working_time, trailing_time, trailing_extreme, trailing_extreme_time, order_list_id
 `
 
 // Conditional transitions. No row back means the order was no longer NEW: another writer
@@ -1218,6 +1336,13 @@ func (q *Queries) MarkPaperOrderFilled(ctx context.Context, id pgtype.UUID) (Pap
 		&i.AcceptedAt,
 		&i.AcceptedPriceTime,
 		&i.UpdatedAt,
+		&i.StopPrice,
+		&i.TrailingDelta,
+		&i.WorkingTime,
+		&i.TrailingTime,
+		&i.TrailingExtreme,
+		&i.TrailingExtremeTime,
+		&i.OrderListID,
 	)
 	return i, err
 }

@@ -20,6 +20,7 @@ import type {
   PaperFill,
   PaperOrder,
   PaperPosition,
+  PaperSymbolRules,
   PlacePaperOrderRequest,
   PlacePaperOrderResponse,
   TelegramAlertMessage,
@@ -187,11 +188,31 @@ describe('paper trading contract types', () => {
       positions: [position],
       equity: '10000.00',
       equityStale: true,
+      netDeposits: '0',
+      totalPnl: '0',
       openOrderCount: 1,
       createdAt: '2026-10-06T08:00:00Z',
     };
     expect(account.positions[0]?.markPrice).toBeNull();
     expect(account.equityStale).toBe(true);
+  });
+
+  it('PaperAccount reports net deposits and a server-computed total PnL as decimal strings', () => {
+    const toppedUp: PaperAccount = {
+      simulated: true,
+      epoch: 1,
+      startingBalance: '10000',
+      balances: [{ asset: 'USDT', free: '15000', locked: '0' }],
+      positions: [],
+      equity: '15000',
+      equityStale: false,
+      netDeposits: '5000',
+      totalPnl: '0',
+      openOrderCount: 0,
+      createdAt: '2026-10-06T08:00:00Z',
+    };
+    expect(typeof toppedUp.netDeposits).toBe('string');
+    expect(toppedUp.totalPnl).toBe('0');
   });
 
   it('PlacePaperOrderRequest allows a quote-amount market buy and an idempotency key', () => {
@@ -228,12 +249,48 @@ describe('paper trading contract types', () => {
     expect(resp.nextCursor).toBe(resp.entries.at(-1)?.seq);
   });
 
-  it('PaperEquityPoint pairs a timestamp with a decimal string', () => {
-    const point: PaperEquityPoint = { takenAt: '2026-10-06T08:00:00Z', equity: '10000.00' };
-    expect(point.equity).toBe('10000.00');
+  it('PaperEquityPoint pairs a timestamp with equity, net deposits and PnL', () => {
+    const before: PaperEquityPoint = {
+      takenAt: '2026-10-06T08:00:00Z',
+      equity: '10012.5',
+      netDeposits: '0',
+      pnl: '12.5',
+    };
+    const after: PaperEquityPoint = {
+      takenAt: '2026-10-06T09:00:00Z',
+      equity: '15012.5',
+      netDeposits: '5000',
+      pnl: '12.5',
+    };
+    expect(after.pnl).toBe(before.pnl);
+    expect(typeof after.netDeposits).toBe('string');
   });
 
-  it('PaperErrorCode lists the nine documented codes', () => {
+  it('PaperSymbolRules carries decimal-string filters, integer trailing bounds and flags', () => {
+    const rules: PaperSymbolRules = {
+      symbol: 'BTCUSDT',
+      baseAsset: 'BTC',
+      quoteAsset: 'USDT',
+      tickSize: '0.01',
+      stepSize: '0.00001',
+      minQty: '0.00001',
+      maxQty: null,
+      minNotional: '5',
+      minTrailingAboveDelta: 10,
+      maxTrailingAboveDelta: 2000,
+      minTrailingBelowDelta: 10,
+      maxTrailingBelowDelta: 2000,
+      allowTrailingStop: true,
+      ocoAllowed: true,
+      makerFee: '0.001',
+      takerFee: '0.001',
+    };
+    expect(rules.maxQty).toBeNull();
+    expect(typeof rules.minNotional).toBe('string');
+    expect(rules.maxTrailingAboveDelta).toBe(2000);
+  });
+
+  it('PaperErrorCode lists the fifteen documented codes', () => {
     const codes: PaperErrorCode[] = [
       'PAPER_SYMBOL_UNAVAILABLE',
       'PAPER_INVALID_PRICE',
@@ -244,7 +301,13 @@ describe('paper trading contract types', () => {
       'PAPER_TOO_MANY_OPEN_ORDERS',
       'PAPER_ORDER_NOT_OPEN',
       'PAPER_INVALID_ORDER',
+      'PAPER_WOULD_TRIGGER_IMMEDIATELY',
+      'PAPER_WOULD_MATCH_IMMEDIATELY',
+      'PAPER_INVALID_STOP_PRICE',
+      'PAPER_INVALID_TRAILING_DELTA',
+      'PAPER_INVALID_OCO_PRICES',
+      'PAPER_DEPOSIT_LIMIT',
     ];
-    expect(new Set(codes).size).toBe(9);
+    expect(new Set(codes).size).toBe(15);
   });
 });

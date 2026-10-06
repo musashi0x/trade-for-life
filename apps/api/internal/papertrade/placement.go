@@ -51,7 +51,8 @@ func planMarket(req OrderRequest, f Filters, bal Balances, ref PriceSample, fees
 		qty = quoteToQuantity(req.QuoteQuantity, price, fees.Taker, f.StepSize)
 		if !qty.IsPositive() {
 			return Placement{}, reject(ErrInvalidQuantity,
-				"quoteQuantity %s buys less than one step of %s", req.QuoteQuantity, req.Symbol)
+				"amount %s %s buys less than the step size %s %s at price %s",
+				req.QuoteQuantity, QuoteAsset, f.StepSize, req.BaseAsset, price)
 		}
 		if err := checkQuantity(qty, f); err != nil {
 			return Placement{}, err
@@ -60,8 +61,7 @@ func planMarket(req OrderRequest, f Filters, bal Balances, ref PriceSample, fees
 
 	fill := newFill(req.Side, price, qty, fees.Taker, LiquidityTaker, ref)
 	if fill.QuoteAmount.LessThan(f.MinNotional) {
-		return Placement{}, reject(ErrMinNotional,
-			"order value %s is below the minimum %s", fill.QuoteAmount, f.MinNotional)
+		return Placement{}, belowMinNotional(fill.QuoteAmount, f.MinNotional)
 	}
 	if err := checkFillAffordable(fill, req.BaseAsset, bal); err != nil {
 		return Placement{}, err

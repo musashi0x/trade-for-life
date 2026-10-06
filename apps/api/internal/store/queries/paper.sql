@@ -33,9 +33,11 @@ SELECT * FROM paper_accounts WHERE clerk_user_id = $1 FOR UPDATE;
 -- name: LockPaperAccountByID :one
 SELECT * FROM paper_accounts WHERE id = $1 FOR UPDATE;
 
+-- A reset zeroes net_deposits along with the epoch: top-ups belong to the epoch they were made
+-- in, so the deposit cap and the PnL baseline both start over.
 -- name: BumpPaperAccountEpoch :one
 UPDATE paper_accounts
-SET epoch = epoch + 1, starting_balance = $2, updated_at = NOW()
+SET epoch = epoch + 1, starting_balance = $2, net_deposits = 0, updated_at = NOW()
 WHERE id = $1
 RETURNING *;
 
@@ -70,11 +72,18 @@ ON CONFLICT (account_id, asset) DO UPDATE SET
 -- name: DeletePaperPositions :exec
 DELETE FROM paper_positions WHERE account_id = $1;
 
+-- The trigger columns are NULL for MARKET, LIMIT and LIMIT_MAKER. working_time is not here: an
+-- order is never triggered at placement (a stop that would trigger immediately is rejected), so
+-- only the worker's trigger path ever sets it.
 -- name: InsertPaperOrder :one
 INSERT INTO paper_orders (
     account_id, epoch, client_order_id, symbol, side, type, price, quantity,
-    quote_quantity, status, locked_asset, locked_amount, accepted_price_time
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+    quote_quantity, status, locked_asset, locked_amount, accepted_price_time,
+    stop_price, trailing_delta, trailing_time, trailing_extreme, trailing_extreme_time,
+    order_list_id
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19
+)
 RETURNING *;
 
 -- Deliberately not filtered on epoch: the unique constraint spans epochs, so the idempotency
@@ -141,16 +150,21 @@ WHERE a.clerk_user_id = sqlc.arg(clerk_user_id)
   AND o.id = ANY(sqlc.arg(ids)::UUID[]);
 
 -- Every open order, for the matcher's startup load and its periodic safety-net reload. Served
--- by the partial index on status = 'NEW'.
+-- by the partial index on status = 'NEW'. The column list must stay identical to
+-- ListOpenPaperOrdersForSymbols: the store converts one row type into the other.
 -- name: ListOpenPaperOrders :many
-SELECT id, account_id, symbol, side, price, quantity, accepted_price_time
+SELECT id, account_id, symbol, side, type, price, quantity, accepted_price_time,
+       stop_price, trailing_delta, working_time, trailing_time, trailing_extreme,
+       trailing_extreme_time, order_list_id
 FROM paper_orders
 WHERE status = 'NEW'
 ORDER BY accepted_at, id;
 
 -- Open orders on symbols that just left the universe, for the delisting cancel.
 -- name: ListOpenPaperOrdersForSymbols :many
-SELECT id, account_id, symbol, side, price, quantity, accepted_price_time
+SELECT id, account_id, symbol, side, type, price, quantity, accepted_price_time,
+       stop_price, trailing_delta, working_time, trailing_time, trailing_extreme,
+       trailing_extreme_time, order_list_id
 FROM paper_orders
 WHERE status = 'NEW'
   AND symbol = ANY(sqlc.arg(symbols)::TEXT[])
@@ -237,8 +251,10 @@ INSERT INTO paper_equity_snapshots (account_id, epoch, taken_at, equity)
 VALUES ($1, $2, $3, $4)
 ON CONFLICT (account_id, taken_at) DO NOTHING;
 
+-- starting_balance is the account's current one, which is the baseline of every snapshot the
+-- epoch join lets through: a reset is the only thing that changes it, and it bumps the epoch.
 -- name: ListPaperEquity :many
-SELECT s.taken_at, s.equity
+SELECT s.taken_at, s.equity, s.net_deposits, a.starting_balance
 FROM paper_equity_snapshots s
 JOIN paper_accounts a ON a.id = s.account_id AND a.epoch = s.epoch
 WHERE a.clerk_user_id = sqlc.arg(clerk_user_id)

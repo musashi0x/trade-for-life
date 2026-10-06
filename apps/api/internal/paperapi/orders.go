@@ -258,6 +258,22 @@ func filtersFor(row dbgen.GetTradableSymbolRow) (papertrade.Filters, bool) {
 	return f, true
 }
 
+// trailingBoundsFor is the symbol's TRAILING_DELTA filter, or the documented fallback when it
+// publishes none. The universe refresh writes the four columns together or not at all, so any
+// one of them being NULL means there is no filter.
+func trailingBoundsFor(row dbgen.GetTradableSymbolRow) papertrade.TrailingDeltaBounds {
+	if row.MinTrailingAboveDelta == nil || row.MaxTrailingAboveDelta == nil ||
+		row.MinTrailingBelowDelta == nil || row.MaxTrailingBelowDelta == nil {
+		return papertrade.DefaultTrailingDeltaBounds
+	}
+	return papertrade.TrailingDeltaBounds{
+		MinAbove: *row.MinTrailingAboveDelta,
+		MaxAbove: *row.MaxTrailingAboveDelta,
+		MinBelow: *row.MinTrailingBelowDelta,
+		MaxBelow: *row.MaxTrailingBelowDelta,
+	}
+}
+
 // BusPublisher is the production Publisher: it forwards to Redis pub/sub on
 // paperbus.ChannelName, where the worker's matcher listens.
 type BusPublisher struct {

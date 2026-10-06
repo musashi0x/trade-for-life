@@ -63,7 +63,9 @@ type PaperAccount struct {
 	ClerkUserID     string
 	Epoch           int32
 	StartingBalance decimal.Decimal
-	CreatedAt       time.Time
+	// NetDeposits is the virtual USDT topped up in the current epoch; a reset zeroes it.
+	NetDeposits decimal.Decimal
+	CreatedAt   time.Time
 }
 
 // PaperOrder is one order row. LockedAsset and LockedAmount are exactly what was reserved at
@@ -86,6 +88,19 @@ type PaperOrder struct {
 	AcceptedAt        time.Time
 	AcceptedPriceTime int64
 	UpdatedAt         time.Time
+
+	// Trigger state, set only on STOP_LOSS_LIMIT and TAKE_PROFIT_LIMIT orders. WorkingTime is
+	// the Binance event time of the sample that triggered the order (nil until then);
+	// TrailingTime is when trailing tracking became active, and TrailingExtreme with
+	// TrailingExtremeTime is the worker's last checkpoint of the price it trails.
+	StopPrice           decimal.NullDecimal
+	TrailingDelta       *int32
+	WorkingTime         *int64
+	TrailingTime        *int64
+	TrailingExtreme     decimal.NullDecimal
+	TrailingExtremeTime *int64
+	// OrderListID is the OCO list the order is a leg of, nil for a standalone order.
+	OrderListID *uuid.UUID
 }
 
 // PaperFill is one fill. Orders fill in full, so an order has at most one.
@@ -154,10 +169,14 @@ type OpenOrderRef struct {
 	AcceptedPriceTime  int64
 }
 
-// EquityPoint is one hourly equity snapshot.
+// EquityPoint is one hourly equity snapshot. NetDeposits is the account's top-up total as of
+// the snapshot, and PnL is papertrade.TotalPnL against the epoch's starting balance, so a
+// deposit between two points moves Equity but not PnL.
 type EquityPoint struct {
-	TakenAt time.Time
-	Equity  decimal.Decimal
+	TakenAt     time.Time
+	Equity      decimal.Decimal
+	NetDeposits decimal.Decimal
+	PnL         decimal.Decimal
 }
 
 // AccountBalances is one account's holdings as the equity job values them. Epoch is read in
@@ -928,7 +947,12 @@ func (s *PaperStore) EquityRange(ctx context.Context, clerkUserID string, from, 
 	}
 	out := make([]EquityPoint, len(rows))
 	for i, r := range rows {
-		out[i] = EquityPoint{TakenAt: r.TakenAt.Time, Equity: r.Equity}
+		out[i] = EquityPoint{
+			TakenAt:     r.TakenAt.Time,
+			Equity:      r.Equity,
+			NetDeposits: r.NetDeposits,
+			PnL:         papertrade.TotalPnL(r.Equity, r.StartingBalance, r.NetDeposits),
+		}
 	}
 	return out, nil
 }
@@ -1326,6 +1350,7 @@ func accountFromRow(r dbgen.PaperAccount) PaperAccount {
 		ClerkUserID:     r.ClerkUserID,
 		Epoch:           r.Epoch,
 		StartingBalance: r.StartingBalance,
+		NetDeposits:     r.NetDeposits,
 		CreatedAt:       r.CreatedAt.Time,
 	}
 }
@@ -1348,6 +1373,14 @@ func orderFromRow(r dbgen.PaperOrder) PaperOrder {
 		AcceptedAt:        r.AcceptedAt.Time,
 		AcceptedPriceTime: r.AcceptedPriceTime,
 		UpdatedAt:         r.UpdatedAt.Time,
+
+		StopPrice:           r.StopPrice,
+		TrailingDelta:       r.TrailingDelta,
+		WorkingTime:         r.WorkingTime,
+		TrailingTime:        r.TrailingTime,
+		TrailingExtreme:     r.TrailingExtreme,
+		TrailingExtremeTime: r.TrailingExtremeTime,
+		OrderListID:         optionalUUID(r.OrderListID),
 	}
 }
 
@@ -1398,6 +1431,15 @@ func clampPage(limit, def, max int) int {
 }
 
 func pgUUID(id uuid.UUID) pgtype.UUID { return pgtype.UUID{Bytes: id, Valid: true} }
+
+// optionalUUID maps a nullable UUID column to nil or the id.
+func optionalUUID(id pgtype.UUID) *uuid.UUID {
+	if !id.Valid {
+		return nil
+	}
+	u := uuid.UUID(id.Bytes)
+	return &u
+}
 
 func uuidOf(id pgtype.UUID) uuid.UUID {
 	if !id.Valid {

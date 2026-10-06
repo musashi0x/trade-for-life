@@ -348,6 +348,7 @@ var allRoutes = []struct {
 	{"fills", http.MethodGet, "/v1/paper/fills", ""},
 	{"activity", http.MethodGet, "/v1/paper/activity", ""},
 	{"equity", http.MethodGet, "/v1/paper/equity", ""},
+	{"rules", http.MethodGet, "/v1/paper/rules/BTCUSDT", ""},
 }
 
 func TestEveryRouteRequiresAVerifiedOwner(t *testing.T) {
@@ -631,10 +632,33 @@ func TestEveryPaperCodeHasAStatus(t *testing.T) {
 		papertrade.ErrSymbolUnavailable, papertrade.ErrInvalidPrice, papertrade.ErrInvalidQuantity,
 		papertrade.ErrMinNotional, papertrade.ErrInsufficientBalance, papertrade.ErrPriceUnavailable,
 		papertrade.ErrTooManyOpenOrders, papertrade.ErrOrderNotOpen, papertrade.ErrInvalidOrder,
+		papertrade.ErrWouldTriggerImmediately, papertrade.ErrWouldMatchImmediately,
+		papertrade.ErrInvalidStopPrice, papertrade.ErrInvalidTrailingDelta,
+		papertrade.ErrInvalidOCOPrices, papertrade.ErrDepositLimit,
 	} {
 		if _, ok := statusByCode[sentinel.Code]; !ok {
 			t.Errorf("%s has no HTTP status in statusByCode", sentinel.Code)
 		}
+	}
+}
+
+// Every code a later order type or the deposit path returns is a rejection of the request
+// itself, so each must reach the client as a 400 carrying its code and its specific message.
+func TestNewPaperCodesAre400WithTheirMessage(t *testing.T) {
+	for _, sentinel := range []*papertrade.Error{
+		papertrade.ErrWouldTriggerImmediately, papertrade.ErrWouldMatchImmediately,
+		papertrade.ErrInvalidStopPrice, papertrade.ErrInvalidTrailingDelta,
+		papertrade.ErrInvalidOCOPrices, papertrade.ErrDepositLimit,
+	} {
+		t.Run(sentinel.Code, func(t *testing.T) {
+			var apiErr *httpx.APIError
+			if !errors.As(mapError(reject(sentinel, "detail %d", 7)), &apiErr) {
+				t.Fatalf("mapError did not produce an API error")
+			}
+			if apiErr.Status != http.StatusBadRequest || apiErr.Code != sentinel.Code || apiErr.Message != "detail 7" {
+				t.Errorf("= %d %s %q, want 400 %s \"detail 7\"", apiErr.Status, apiErr.Code, apiErr.Message, sentinel.Code)
+			}
+		})
 	}
 }
 
@@ -985,7 +1009,8 @@ func TestCancelOrderPublishFailureStillSucceeds(t *testing.T) {
 func accountState() store.PaperAccountState {
 	return store.PaperAccountState{
 		Account: store.PaperAccount{
-			Epoch: 3, StartingBalance: dec("10000"), CreatedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+			Epoch: 3, StartingBalance: dec("10000"), NetDeposits: dec("5000"),
+			CreatedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
 		},
 		Balances: papertrade.Balances{
 			"USDT": {Free: dec("9000.5"), Locked: dec("100")},
@@ -1023,6 +1048,10 @@ func TestGetAccountShape(t *testing.T) {
 	// 9100.5 USDT + 0.5 BTC * 50000 = 34100.5.
 	if body["equity"] != "34100.5" || body["equityStale"] != false {
 		t.Errorf("equity/equityStale = %v/%v, want the string 34100.5 and false", body["equity"], body["equityStale"])
+	}
+	// 34100.5 - 10000 starting - 5000 topped up = 19100.5.
+	if body["netDeposits"] != "5000" || body["totalPnl"] != "19100.5" {
+		t.Errorf("netDeposits/totalPnl = %v/%v, want the strings 5000 and 19100.5", body["netDeposits"], body["totalPnl"])
 	}
 
 	balances, _ := body["balances"].([]any)
@@ -1129,6 +1158,27 @@ func TestGetAccountEmptyHoldingsRenderEmptyArrays(t *testing.T) {
 	}
 	if body["equity"] != "10000" || body["equityStale"] != false {
 		t.Errorf("equity/equityStale = %v/%v, want 10000/false", body["equity"], body["equityStale"])
+	}
+	if body["netDeposits"] != "0" || body["totalPnl"] != "0" {
+		t.Errorf("netDeposits/totalPnl = %v/%v, want 0/0", body["netDeposits"], body["totalPnl"])
+	}
+}
+
+// The spec's "top-up is not profit": equity 15000 on a 10000 start with 5000 deposited and no
+// trades is zero PnL.
+func TestGetAccountTopUpIsNotProfit(t *testing.T) {
+	ev := newEnv(t)
+	ev.store.state = store.PaperAccountState{
+		Account: store.PaperAccount{
+			Epoch: 1, StartingBalance: dec("10000"), NetDeposits: dec("5000"), CreatedAt: testNow,
+		},
+		Balances: papertrade.Balances{"USDT": {Free: dec("15000")}},
+	}
+
+	body := ev.do(http.MethodGet, "/v1/paper/account", testOwner, "").json(t)
+	if body["equity"] != "15000" || body["netDeposits"] != "5000" || body["totalPnl"] != "0" {
+		t.Errorf("equity/netDeposits/totalPnl = %v/%v/%v, want 15000/5000/0",
+			body["equity"], body["netDeposits"], body["totalPnl"])
 	}
 }
 
@@ -1394,8 +1444,14 @@ func TestGetEquityRangeValidation(t *testing.T) {
 func TestGetEquityPoints(t *testing.T) {
 	ev := newEnv(t)
 	ev.store.equity = []store.EquityPoint{
-		{TakenAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), Equity: dec("10000.000000000000000000")},
-		{TakenAt: time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC), Equity: dec("10012.5")},
+		{
+			TakenAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), Equity: dec("10000.000000000000000000"),
+			NetDeposits: dec("0.000000000000000000"), PnL: dec("0"),
+		},
+		{
+			TakenAt: time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC), Equity: dec("15012.5"),
+			NetDeposits: dec("5000"), PnL: dec("12.5"),
+		},
 	}
 
 	res := ev.do(http.MethodGet, "/v1/paper/equity", testOwner, "")
@@ -1404,13 +1460,173 @@ func TestGetEquityPoints(t *testing.T) {
 		t.Fatalf("points = %v, want 2", points)
 	}
 	p0, p1 := points[0].(map[string]any), points[1].(map[string]any)
-	if p0["takenAt"] != "2026-01-01T00:00:00Z" || p0["equity"] != "10000" || p1["equity"] != "10012.5" {
+	if p0["takenAt"] != "2026-01-01T00:00:00Z" || p0["equity"] != "10000" || p1["equity"] != "15012.5" {
 		t.Errorf("points = %v, want RFC 3339 times and trimmed decimal strings", points)
+	}
+	if p0["netDeposits"] != "0" || p0["pnl"] != "0" || p1["netDeposits"] != "5000" || p1["pnl"] != "12.5" {
+		t.Errorf("points = %v, want netDeposits 0/5000 and pnl 0/12.5 as decimal strings", points)
 	}
 
 	ev.store.equity = nil
 	if body := ev.do(http.MethodGet, "/v1/paper/equity", testOwner, "").Body; !strings.Contains(body, `"points":[]`) {
 		t.Errorf("body = %s, want an empty array rather than null", body)
+	}
+}
+
+// The spec's scenario, end to end through the handler: a 1 USDT market buy on a symbol whose
+// minimum notional is 5 is refused before the price is read, with both numbers in the message.
+func TestPlaceOrderMinNotionalMessageCarriesTheNumbers(t *testing.T) {
+	ev := newEnv(t)
+	res := ev.do(http.MethodPost, "/v1/paper/orders", testOwner,
+		`{"symbol":"BTCUSDT","side":"BUY","type":"MARKET","quoteQuantity":"1"}`)
+	if res.Code != http.StatusBadRequest || res.errorCode(t) != "PAPER_MIN_NOTIONAL" {
+		t.Fatalf("= %d %s, want 400 PAPER_MIN_NOTIONAL", res.Code, res.Body)
+	}
+	errBody, _ := res.json(t)["error"].(map[string]any)
+	if msg := errBody["message"]; msg != "order value 1 USDT is below the minimum 5 USDT" {
+		t.Errorf("message = %v, want the order value and the minimum", msg)
+	}
+	if len(ev.store.placed) != 0 {
+		t.Error("an order below the minimum reached the store")
+	}
+}
+
+// ---- rules ----------------------------------------------------------------------------
+
+func TestGetSymbolRules(t *testing.T) {
+	i32 := func(v int32) *int32 { return &v }
+	yes, no := true, false
+
+	tests := []struct {
+		name   string
+		path   string
+		mutate func(*dbgen.GetTradableSymbolRow)
+		want   map[string]any
+	}{
+		{
+			name: "symbol with a trailing filter and both permissions",
+			path: "/v1/paper/rules/BTCUSDT",
+			mutate: func(r *dbgen.GetTradableSymbolRow) {
+				r.MinTrailingAboveDelta, r.MaxTrailingAboveDelta = i32(15), i32(1500)
+				r.MinTrailingBelowDelta, r.MaxTrailingBelowDelta = i32(20), i32(2500)
+				r.AllowTrailingStop, r.OcoAllowed = &yes, &no
+			},
+			want: map[string]any{
+				"symbol": "BTCUSDT", "baseAsset": "BTC", "quoteAsset": "USDT",
+				"tickSize": "0.01", "stepSize": "0.00001", "minQty": "0.00001", "maxQty": "9000",
+				"minNotional": "5", "makerFee": "0.001", "takerFee": "0.002",
+				"minTrailingAboveDelta": float64(15), "maxTrailingAboveDelta": float64(1500),
+				"minTrailingBelowDelta": float64(20), "maxTrailingBelowDelta": float64(2500),
+				"allowTrailingStop": true, "ocoAllowed": false,
+			},
+		},
+		{
+			name:   "no trailing filter falls back to 10-2000 and unknown permissions read false",
+			path:   "/v1/paper/rules/BTCUSDT",
+			mutate: func(*dbgen.GetTradableSymbolRow) {},
+			want: map[string]any{
+				"minTrailingAboveDelta": float64(10), "maxTrailingAboveDelta": float64(2000),
+				"minTrailingBelowDelta": float64(10), "maxTrailingBelowDelta": float64(2000),
+				"allowTrailingStop": false, "ocoAllowed": false,
+			},
+		},
+		{
+			name: "a partial trailing filter is treated as none",
+			path: "/v1/paper/rules/BTCUSDT",
+			mutate: func(r *dbgen.GetTradableSymbolRow) {
+				r.MinTrailingAboveDelta, r.MaxTrailingAboveDelta = i32(15), i32(1500)
+			},
+			want: map[string]any{"minTrailingAboveDelta": float64(10), "maxTrailingAboveDelta": float64(2000)},
+		},
+		{
+			name:   "no maximum quantity is null, not zero",
+			path:   "/v1/paper/rules/BTCUSDT",
+			mutate: func(r *dbgen.GetTradableSymbolRow) { r.MaxQty = decimal.NullDecimal{} },
+			want:   map[string]any{"maxQty": nil},
+		},
+		{
+			name:   "the symbol is normalised like an order's",
+			path:   "/v1/paper/rules/btcusdt",
+			mutate: func(*dbgen.GetTradableSymbolRow) {},
+			want:   map[string]any{"symbol": "BTCUSDT"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ev := newEnv(t)
+			row := btcRow()
+			tt.mutate(&row)
+			ev.symbols.rows["BTCUSDT"] = row
+
+			req := httptest.NewRequest(http.MethodGet, tt.path, nil)
+			req.Header.Set("X-Test-User", testOwner)
+			rec := httptest.NewRecorder()
+			ev.e.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body %s", rec.Code, rec.Body)
+			}
+			if got := rec.Header().Get("Cache-Control"); got != "private, max-age=3600" {
+				t.Errorf("Cache-Control = %q, want private, max-age=3600", got)
+			}
+			body := response{Code: rec.Code, Body: rec.Body.String()}.json(t)
+			for k, w := range tt.want {
+				if got, present := body[k]; !present || got != w {
+					t.Errorf("%s = %v (present %v), want %v", k, got, present, w)
+				}
+			}
+			if _, present := body["simulated"]; present {
+				t.Error("rules carry simulated; they are real Binance rules")
+			}
+		})
+	}
+}
+
+func TestGetSymbolRulesRejectsSymbolsTheUniverseCannotTrade(t *testing.T) {
+	tests := []struct {
+		name   string
+		path   string
+		mutate func(*dbgen.GetTradableSymbolRow)
+	}{
+		{"unknown symbol", "/v1/paper/rules/NOPEUSDT", nil},
+		{"not eligible", "/v1/paper/rules/BTCUSDT", func(r *dbgen.GetTradableSymbolRow) { r.Eligible = false }},
+		{"not a USDT pair", "/v1/paper/rules/BTCUSDT", func(r *dbgen.GetTradableSymbolRow) { r.QuoteAsset = "BUSD" }},
+		{"no min notional", "/v1/paper/rules/BTCUSDT", func(r *dbgen.GetTradableSymbolRow) { r.MinNotional = decimal.NullDecimal{} }},
+		{"zero tick size", "/v1/paper/rules/BTCUSDT", func(r *dbgen.GetTradableSymbolRow) { r.TickSize = nullDec("0") }},
+		{"unsafe symbol", "/v1/paper/rules/BTC%20USDT", nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ev := newEnv(t)
+			if tt.mutate != nil {
+				row := btcRow()
+				tt.mutate(&row)
+				ev.symbols.rows["BTCUSDT"] = row
+			}
+
+			req := httptest.NewRequest(http.MethodGet, tt.path, nil)
+			req.Header.Set("X-Test-User", testOwner)
+			rec := httptest.NewRecorder()
+			ev.e.ServeHTTP(rec, req)
+
+			res := response{Code: rec.Code, Body: rec.Body.String()}
+			if res.Code != http.StatusBadRequest || res.errorCode(t) != "PAPER_SYMBOL_UNAVAILABLE" {
+				t.Errorf("= %d %s, want 400 PAPER_SYMBOL_UNAVAILABLE", res.Code, res.Body)
+			}
+			// A rejection must not be cached as if it were the symbol's rules.
+			if got := rec.Header().Get("Cache-Control"); got != "" {
+				t.Errorf("Cache-Control on a rejection = %q, want none", got)
+			}
+		})
+	}
+}
+
+func TestGetSymbolRulesLookupFailureIs500(t *testing.T) {
+	ev := newEnv(t)
+	ev.symbols.err = errors.New("db down: secret-detail")
+	res := ev.do(http.MethodGet, "/v1/paper/rules/BTCUSDT", testOwner, "")
+	if res.Code != http.StatusInternalServerError || strings.Contains(res.Body, "secret-detail") {
+		t.Errorf("= %d %s, want a 500 that hides the cause", res.Code, res.Body)
 	}
 }
 

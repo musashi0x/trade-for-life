@@ -89,7 +89,12 @@ func TestPlanPlacement(t *testing.T) {
 		},
 		{
 			name: "quote buys less than one step", req: quoteReq("0.05"),
-			bal: usdt("100"), ref: ref("100"), wantErr: ErrInvalidQuantity,
+			filters: with(func(f *Filters) { f.MinNotional = decimal.Zero }),
+			bal:     usdt("100"), ref: ref("100"), wantErr: ErrInvalidQuantity,
+		},
+		{
+			name: "quote below the minimum notional is rejected before pricing", req: quoteReq("1"),
+			bal: usdt("100"), ref: ref("100"), wantErr: ErrMinNotional,
 		},
 		{
 			name: "quote derived quantity below minimum", req: quoteReq("0.5"),

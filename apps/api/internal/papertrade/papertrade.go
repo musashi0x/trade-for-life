@@ -89,6 +89,20 @@ type Filters struct {
 	MinNotional decimal.Decimal
 }
 
+// TrailingDeltaBounds are the basis-point ranges a trailingDelta must lie in, from the
+// symbol's TRAILING_DELTA filter. Above applies to trailing orders whose stop sits above the
+// market, Below to those whose stop sits below it.
+type TrailingDeltaBounds struct {
+	MinAbove int32
+	MaxAbove int32
+	MinBelow int32
+	MaxBelow int32
+}
+
+// DefaultTrailingDeltaBounds apply to a symbol that publishes no TRAILING_DELTA filter:
+// 10 to 2000 basis points (0.1% to 20%) in both directions.
+var DefaultTrailingDeltaBounds = TrailingDeltaBounds{MinAbove: 10, MaxAbove: 2000, MinBelow: 10, MaxBelow: 2000}
+
 // FeeSchedule is server configuration, never client input. Maker and Taker are rates
 // (0.001 is 0.1%), and SlippageBps pads market fills against the user because the
 // reference is the last trade price, not the best bid or ask.

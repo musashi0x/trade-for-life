@@ -499,6 +499,13 @@ export interface PaperAccount {
   equity: DecimalString;
   /** True when at least one holding was valued with a stale price. */
   equityStale: boolean;
+  /** Virtual USDT topped up since the last reset. A reset zeroes it. */
+  netDeposits: DecimalString;
+  /**
+   * `equity - startingBalance - netDeposits`, computed by the server so a top-up never reads
+   * as profit. Valued with the same marks as `equity`, so it is approximate when `equityStale`.
+   */
+  totalPnl: DecimalString;
   openOrderCount: number;
   createdAt: string;
 }
@@ -559,6 +566,48 @@ export interface PaperActivityEntry {
 export interface PaperEquityPoint {
   takenAt: string;
   equity: DecimalString;
+  /** The account's `netDeposits` at the moment of the snapshot. */
+  netDeposits: DecimalString;
+  /** `equity - startingBalance - netDeposits`: what to plot, since a deposit moves `equity`. */
+  pnl: DecimalString;
+}
+
+/**
+ * `GET /v1/paper/rules/:symbol` (cacheable for an hour).
+ *
+ * The rules the server validates an order against, for display-time help only: snapping
+ * inputs to the grid, sizing the slider, showing the minimum order value. The server stays
+ * authoritative and re-validates every order. An untradable symbol is a `400`
+ * `PAPER_SYMBOL_UNAVAILABLE`.
+ */
+export interface PaperSymbolRules {
+  symbol: string;
+  baseAsset: string;
+  quoteAsset: string;
+  /** Price grid (`PRICE_FILTER.tickSize`); applies to `price` and `stopPrice`. */
+  tickSize: DecimalString;
+  /** Quantity grid (`LOT_SIZE.stepSize`). */
+  stepSize: DecimalString;
+  minQty: DecimalString;
+  /** Null when the symbol publishes no maximum quantity. */
+  maxQty: DecimalString | null;
+  /** Minimum order value in USDT, measured at the limit price for limit-style orders. */
+  minNotional: DecimalString;
+  /**
+   * `trailingDelta` bounds in basis points: the symbol's `TRAILING_DELTA` filter, or 10–2000
+   * when it publishes none. "Above" bounds apply when the stop sits above the market, "below"
+   * bounds when it sits below.
+   */
+  minTrailingAboveDelta: number;
+  maxTrailingAboveDelta: number;
+  minTrailingBelowDelta: number;
+  maxTrailingBelowDelta: number;
+  /** Binance's per-symbol permissions; false when exchangeInfo did not say. */
+  allowTrailingStop: boolean;
+  ocoAllowed: boolean;
+  /** The server's fee rates as fractions (`"0.001"` is 0.1%). */
+  makerFee: DecimalString;
+  takerFee: DecimalString;
 }
 
 /**
@@ -619,7 +668,13 @@ export type PaperErrorCode =
   | 'PAPER_PRICE_UNAVAILABLE'
   | 'PAPER_TOO_MANY_OPEN_ORDERS'
   | 'PAPER_ORDER_NOT_OPEN'
-  | 'PAPER_INVALID_ORDER';
+  | 'PAPER_INVALID_ORDER'
+  | 'PAPER_WOULD_TRIGGER_IMMEDIATELY'
+  | 'PAPER_WOULD_MATCH_IMMEDIATELY'
+  | 'PAPER_INVALID_STOP_PRICE'
+  | 'PAPER_INVALID_TRAILING_DELTA'
+  | 'PAPER_INVALID_OCO_PRICES'
+  | 'PAPER_DEPOSIT_LIMIT';
 
 /**
  * Market signals (`GET /v1/signals`, public market data).

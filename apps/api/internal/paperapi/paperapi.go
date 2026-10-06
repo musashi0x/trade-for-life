@@ -8,6 +8,7 @@
 //	GET    /fills            fill history (?cursor=)
 //	GET    /activity         change feed (?after=<seq>&limit=)
 //	GET    /equity           hourly equity snapshots (?from=&to=, RFC 3339)
+//	GET    /rules/:symbol    a symbol's trading rules and the server's fee rates
 //
 // Everything here is simulated: no handler talks to Binance, and every account, order and
 // fill carries `simulated: true`. The wire shapes are the Paper* types in
@@ -21,19 +22,23 @@ package paperapi
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/labstack/echo/v4"
 	"github.com/shopspring/decimal"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/auth"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/binance"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/config"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/paperbus"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/papertrade"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/prices"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store/dbgen"
@@ -49,6 +54,12 @@ const (
 	defaultEquityWindow = 7 * 24 * time.Hour
 	maxEquityWindow     = 90 * 24 * time.Hour
 )
+
+// rulesCacheControl lets the browser reuse a symbol's rules for an hour. Binance changes
+// filters rarely and every order is re-validated against the stored rules, so a stale copy can
+// only make a display hint wrong, never let a bad order through. private because the response
+// sits behind auth.
+const rulesCacheControl = "private, max-age=3600"
 
 // publishTimeout bounds the Redis publish that follows a committed change. It is deliberately
 // short: the order is already durable, and the matcher's periodic reload is the backstop.
@@ -170,6 +181,7 @@ func (h *Handlers) Register(g *echo.Group) {
 	g.GET("/paper/fills", h.ListFills)
 	g.GET("/paper/activity", h.GetActivity)
 	g.GET("/paper/equity", h.GetEquity)
+	g.GET("/paper/rules/:symbol", h.GetSymbolRules)
 }
 
 // begin resolves the owner and makes sure their account exists, so that any route can be the
@@ -353,9 +365,39 @@ func (h *Handlers) GetEquity(c echo.Context) error {
 	}
 	out := make([]equityPointDTO, len(points))
 	for i, p := range points {
-		out[i] = equityPointDTO{TakenAt: p.TakenAt.UTC(), Equity: decStr(p.Equity)}
+		out[i] = toEquityPointDTO(p)
 	}
 	return c.JSON(http.StatusOK, equityResponse{Points: out})
+}
+
+// GetSymbolRules serves the rules an order on the symbol is validated against: the stored
+// Binance filters, the trailing-delta bounds, the symbol's trailing and OCO permissions, and
+// the server's fee rates. A symbol PlaceOrder would refuse as unavailable (unknown, delisted,
+// not a USDT pair, or missing a required filter) is refused here the same way, so the web
+// never shows rules for a pair it cannot trade.
+func (h *Handlers) GetSymbolRules(c echo.Context) error {
+	if _, err := h.begin(c); err != nil {
+		return err
+	}
+
+	symbol := normalizeSymbol(c.Param("symbol"))
+	if !binance.IsSafeSymbol(symbol) {
+		return mapError(reject(papertrade.ErrSymbolUnavailable, "symbol is not valid"))
+	}
+	row, err := h.symbols.GetTradableSymbol(c.Request().Context(), symbol)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return mapError(reject(papertrade.ErrSymbolUnavailable, "symbol %q is not available for paper trading", symbol))
+	}
+	if err != nil {
+		return mapError(err)
+	}
+	filters, ok := filtersFor(row)
+	if !ok {
+		return mapError(reject(papertrade.ErrSymbolUnavailable, "symbol %q is not available for paper trading", symbol))
+	}
+
+	c.Response().Header().Set(echo.HeaderCacheControl, rulesCacheControl)
+	return c.JSON(http.StatusOK, toSymbolRulesDTO(row, filters, trailingBoundsFor(row), h.cfg))
 }
 
 // CancelOrder cancels one of the caller's open orders and answers with the cancelled order.

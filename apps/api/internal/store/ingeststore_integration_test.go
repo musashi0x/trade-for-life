@@ -32,15 +32,20 @@ func TestSymbolFiltersRoundTrip_Integration(t *testing.T) {
 	valid := func(v string) decimal.NullDecimal {
 		return decimal.NullDecimal{Decimal: decimal.RequireFromString(v), Valid: true}
 	}
+	i32 := func(v int32) *int32 { return &v }
+	yes, no := true, false
 
 	if err := queries.UpsertSymbol(ctx, dbgen.UpsertSymbolParams{
 		Symbol: "ZZFILTERSUSDT", BaseAsset: "ZZFILTERS", QuoteAsset: "USDT",
 		QuoteVolume24h: 1, LastPrice: 1, Eligible: true,
-		TickSize:    valid("0.01000000"),
-		StepSize:    valid("0.00001000"),
-		MinQty:      valid("0.00001000"),
-		MaxQty:      valid("9000.00000000"),
-		MinNotional: valid("5.00000000"),
+		TickSize:              valid("0.01000000"),
+		StepSize:              valid("0.00001000"),
+		MinQty:                valid("0.00001000"),
+		MaxQty:                valid("9000.00000000"),
+		MinNotional:           valid("5.00000000"),
+		MinTrailingAboveDelta: i32(10), MaxTrailingAboveDelta: i32(2000),
+		MinTrailingBelowDelta: i32(15), MaxTrailingBelowDelta: i32(2500),
+		AllowTrailingStop: &yes, OcoAllowed: &no,
 	}); err != nil {
 		t.Fatalf("upsert: %v", err)
 	}
@@ -63,6 +68,20 @@ func TestSymbolFiltersRoundTrip_Integration(t *testing.T) {
 			t.Errorf("%s = %v, want %s", name, pair[0], pair[1].Decimal)
 		}
 	}
+	for name, pair := range map[string][2]any{
+		"min trailing above": {row.MinTrailingAboveDelta, int32(10)},
+		"max trailing above": {row.MaxTrailingAboveDelta, int32(2000)},
+		"min trailing below": {row.MinTrailingBelowDelta, int32(15)},
+		"max trailing below": {row.MaxTrailingBelowDelta, int32(2500)},
+	} {
+		got, _ := pair[0].(*int32)
+		if got == nil || *got != pair[1].(int32) {
+			t.Errorf("%s = %v, want %v", name, got, pair[1])
+		}
+	}
+	if row.AllowTrailingStop == nil || !*row.AllowTrailingStop || row.OcoAllowed == nil || *row.OcoAllowed {
+		t.Errorf("allowTrailingStop/ocoAllowed = %v/%v, want true/false", row.AllowTrailingStop, row.OcoAllowed)
+	}
 
 	// A refresh that no longer carries a rule overwrites it with NULL rather than keeping
 	// the stale value.
@@ -79,6 +98,11 @@ func TestSymbolFiltersRoundTrip_Integration(t *testing.T) {
 	}
 	if row.StepSize.Valid || row.MinQty.Valid || row.MaxQty.Valid || row.MinNotional.Valid {
 		t.Errorf("filters survived a refresh that dropped them: %+v", row)
+	}
+	if row.MinTrailingAboveDelta != nil || row.MaxTrailingAboveDelta != nil ||
+		row.MinTrailingBelowDelta != nil || row.MaxTrailingBelowDelta != nil ||
+		row.AllowTrailingStop != nil || row.OcoAllowed != nil {
+		t.Errorf("trailing rules or permission flags survived a refresh that dropped them: %+v", row)
 	}
 }
 

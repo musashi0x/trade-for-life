@@ -10,6 +10,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/papertrade"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/prices"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/store/dbgen"
 )
 
 // This file is the one place store types become wire JSON. The shapes are the binding
@@ -44,8 +45,12 @@ type accountDTO struct {
 	Positions       []positionDTO `json:"positions"`
 	Equity          string        `json:"equity"`
 	EquityStale     bool          `json:"equityStale"`
-	OpenOrderCount  int           `json:"openOrderCount"`
-	CreatedAt       time.Time     `json:"createdAt"`
+	// NetDeposits is the virtual USDT topped up this epoch; TotalPnl is equity minus the
+	// starting balance minus NetDeposits, computed here so the browser does no money math.
+	NetDeposits    string    `json:"netDeposits"`
+	TotalPnl       string    `json:"totalPnl"`
+	OpenOrderCount int       `json:"openOrderCount"`
+	CreatedAt      time.Time `json:"createdAt"`
 }
 
 type orderDTO struct {
@@ -89,8 +94,37 @@ type activityEntryDTO struct {
 }
 
 type equityPointDTO struct {
-	TakenAt time.Time `json:"takenAt"`
-	Equity  string    `json:"equity"`
+	TakenAt     time.Time `json:"takenAt"`
+	Equity      string    `json:"equity"`
+	NetDeposits string    `json:"netDeposits"`
+	Pnl         string    `json:"pnl"`
+}
+
+// symbolRulesDTO is GET /rules/:symbol (PaperSymbolRules): the filters the server validates
+// orders against, and the fee rates it charges, so the web can snap inputs and show the
+// minimum before submit. These are real Binance rules, so the DTO carries no `simulated`.
+type symbolRulesDTO struct {
+	Symbol     string `json:"symbol"`
+	BaseAsset  string `json:"baseAsset"`
+	QuoteAsset string `json:"quoteAsset"`
+	TickSize   string `json:"tickSize"`
+	StepSize   string `json:"stepSize"`
+	MinQty     string `json:"minQty"`
+	// MaxQty is null when the symbol publishes no maximum, rather than a "0" a client could
+	// mistake for a real cap.
+	MaxQty      *string `json:"maxQty"`
+	MinNotional string  `json:"minNotional"`
+	// Trailing-delta bounds in basis points: the symbol's TRAILING_DELTA filter, or the
+	// 10-2000 fallback when it publishes none.
+	MinTrailingAboveDelta int32 `json:"minTrailingAboveDelta"`
+	MaxTrailingAboveDelta int32 `json:"maxTrailingAboveDelta"`
+	MinTrailingBelowDelta int32 `json:"minTrailingBelowDelta"`
+	MaxTrailingBelowDelta int32 `json:"maxTrailingBelowDelta"`
+	// The symbol's Binance permissions; an unknown (NULL) flag is reported as false.
+	AllowTrailingStop bool   `json:"allowTrailingStop"`
+	OcoAllowed        bool   `json:"ocoAllowed"`
+	MakerFee          string `json:"makerFee"`
+	TakerFee          string `json:"takerFee"`
 }
 
 // placeOrderResponse is POST /orders. Fill is an explicit null (never omitted) while a limit
@@ -153,6 +187,45 @@ func toOrderDTO(o store.PaperOrder) orderDTO {
 		CancelReason:  o.CancelReason,
 		AcceptedAt:    o.AcceptedAt.UTC(),
 		UpdatedAt:     o.UpdatedAt.UTC(),
+	}
+}
+
+func toEquityPointDTO(p store.EquityPoint) equityPointDTO {
+	return equityPointDTO{
+		TakenAt:     p.TakenAt.UTC(),
+		Equity:      decStr(p.Equity),
+		NetDeposits: decStr(p.NetDeposits),
+		Pnl:         decStr(p.PnL),
+	}
+}
+
+// toSymbolRulesDTO renders a tradable symbol's rules. filters is what filtersFor accepted,
+// so every required rule is present; only MaxQty may be absent (zero).
+func toSymbolRulesDTO(
+	row dbgen.GetTradableSymbolRow, filters papertrade.Filters, trailing papertrade.TrailingDeltaBounds, cfg Config,
+) symbolRulesDTO {
+	var maxQty *string
+	if filters.MaxQty.IsPositive() {
+		s := decStr(filters.MaxQty)
+		maxQty = &s
+	}
+	return symbolRulesDTO{
+		Symbol:                row.Symbol,
+		BaseAsset:             row.BaseAsset,
+		QuoteAsset:            row.QuoteAsset,
+		TickSize:              decStr(filters.TickSize),
+		StepSize:              decStr(filters.StepSize),
+		MinQty:                decStr(filters.MinQty),
+		MaxQty:                maxQty,
+		MinNotional:           decStr(filters.MinNotional),
+		MinTrailingAboveDelta: trailing.MinAbove,
+		MaxTrailingAboveDelta: trailing.MaxAbove,
+		MinTrailingBelowDelta: trailing.MinBelow,
+		MaxTrailingBelowDelta: trailing.MaxBelow,
+		AllowTrailingStop:     row.AllowTrailingStop != nil && *row.AllowTrailingStop,
+		OcoAllowed:            row.OcoAllowed != nil && *row.OcoAllowed,
+		MakerFee:              decStr(cfg.MakerFee),
+		TakerFee:              decStr(cfg.TakerFee),
 	}
 }
 
@@ -271,6 +344,8 @@ func toAccountDTO(
 		Positions:       positions,
 		Equity:          decStr(equity),
 		EquityStale:     equityStale,
+		NetDeposits:     decStr(state.Account.NetDeposits),
+		TotalPnl:        decStr(papertrade.TotalPnL(equity, state.Account.StartingBalance, state.Account.NetDeposits)),
 		OpenOrderCount:  state.OpenOrderCount,
 		CreatedAt:       state.Account.CreatedAt.UTC(),
 	}

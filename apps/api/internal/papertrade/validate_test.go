@@ -1,6 +1,7 @@
 package papertrade
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/shopspring/decimal"
@@ -180,6 +181,8 @@ func TestValidateOrder(t *testing.T) {
 		// PAPER_MIN_NOTIONAL.
 		{name: "limit notional below minimum", req: limitReq(SideBuy, "100", "0.049"), filters: btcFilters(), wantErr: ErrMinNotional},
 		{name: "limit sell notional below minimum", req: limitReq(SideSell, "4.99", "1"), filters: btcFilters(), wantErr: ErrMinNotional},
+		{name: "quote quantity below minimum", req: quoteReq("4.99"), filters: btcFilters(), wantErr: ErrMinNotional},
+		{name: "quote quantity exactly at minimum", req: quoteReq("5"), filters: btcFilters()},
 	}
 
 	for _, tt := range tests {
@@ -187,6 +190,74 @@ func TestValidateOrder(t *testing.T) {
 			t.Parallel()
 
 			assertPaperErr(t, ValidateOrder(tt.req, tt.filters), tt.wantErr)
+		})
+	}
+}
+
+// The web shows these messages verbatim, so each must name the offending value and the limit
+// it broke. Checked as exact strings: a loose "contains 1" would pass on almost anything.
+func TestValidationMessagesNameTheValueAndTheLimit(t *testing.T) {
+	t.Parallel()
+
+	noMinNotional := btcFilters()
+	noMinNotional.MinNotional = decimal.Zero
+	usdt := Balances{QuoteAsset: {Free: d("1000")}}
+	ref := PriceSample{Price: d("100"), EventTime: 1}
+	fees := FeeSchedule{Maker: d("0.001"), Taker: d("0.001"), SlippageBps: 5}
+
+	tests := []struct {
+		name    string
+		req     OrderRequest
+		filters Filters
+		want    *Error
+		message string
+	}{
+		{
+			name: "price off the tick grid", req: limitReq(SideBuy, "100.005", "1"), filters: btcFilters(),
+			want: ErrInvalidPrice, message: "price 100.005 is not a multiple of tick size 0.01",
+		},
+		{
+			name: "zero price", req: limitReq(SideBuy, "0", "1"), filters: btcFilters(),
+			want: ErrInvalidPrice, message: "price 0 must be greater than zero",
+		},
+		{
+			name: "quantity off the step grid", req: limitReq(SideBuy, "100", "0.0015"), filters: btcFilters(),
+			want: ErrInvalidQuantity, message: "quantity 0.0015 is not a multiple of step size 0.001",
+		},
+		{
+			name: "quantity above the maximum", req: limitReq(SideBuy, "100", "100.001"), filters: btcFilters(),
+			want: ErrInvalidQuantity, message: "quantity 100.001 is above the maximum 100",
+		},
+		{
+			name: "limit notional below the minimum", req: limitReq(SideBuy, "100", "0.049"), filters: btcFilters(),
+			want: ErrMinNotional, message: "order value 4.9 USDT is below the minimum 5 USDT",
+		},
+		{
+			// The spec's scenario: a 1 USDT market buy against a 5 USDT minimum.
+			name: "quote amount below the minimum", req: quoteReq("1"), filters: btcFilters(),
+			want: ErrMinNotional, message: "order value 1 USDT is below the minimum 5 USDT",
+		},
+		{
+			name: "market notional below the minimum at the fill price", req: marketReq(SideBuy, "0.049"), filters: btcFilters(),
+			want: ErrMinNotional, message: "order value 4.90245 USDT is below the minimum 5 USDT",
+		},
+		{
+			name: "quote amount below one step", req: quoteReq("0.05"), filters: noMinNotional,
+			want: ErrInvalidQuantity, message: "amount 0.05 USDT buys less than the step size 0.001 BTC at price 100.05",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// PlanPlacement runs ValidateOrder first, so it covers both layers.
+			_, err := PlanPlacement(tt.req, tt.filters, usdt, ref, fees)
+			assertPaperErr(t, err, tt.want)
+			var pe *Error
+			if errors.As(err, &pe) && pe.Message != tt.message {
+				t.Errorf("message = %q, want %q", pe.Message, tt.message)
+			}
 		})
 	}
 }

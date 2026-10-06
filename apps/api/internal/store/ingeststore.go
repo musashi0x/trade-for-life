@@ -47,7 +47,7 @@ func (s *IngestStore) ReplaceUniverse(
 	symbols := make([]string, len(universe))
 	for i, info := range universe {
 		symbols[i] = info.Symbol
-		if err := queries.UpsertSymbol(ctx, dbgen.UpsertSymbolParams{
+		params := dbgen.UpsertSymbolParams{
 			Symbol:                info.Symbol,
 			BaseAsset:             info.BaseAsset,
 			QuoteAsset:            info.QuoteAsset,
@@ -60,7 +60,18 @@ func (s *IngestStore) ReplaceUniverse(
 			MinQty:                info.Filters.MinQty,
 			MaxQty:                info.Filters.MaxQty,
 			MinNotional:           info.Filters.MinNotional,
-		}); err != nil {
+			AllowTrailingStop:     info.Filters.AllowTrailingStop,
+			OcoAllowed:            info.Filters.OCOAllowed,
+		}
+		// The four bounds are written together or left NULL together; the parser already
+		// refuses a partial filter, and this keeps the columns from ever holding one.
+		if td := info.Filters.TrailingDelta; td != nil {
+			params.MinTrailingAboveDelta = &td.MinAbove
+			params.MaxTrailingAboveDelta = &td.MaxAbove
+			params.MinTrailingBelowDelta = &td.MinBelow
+			params.MaxTrailingBelowDelta = &td.MaxBelow
+		}
+		if err := queries.UpsertSymbol(ctx, params); err != nil {
 			return nil, fmt.Errorf("upsert %s: %w", info.Symbol, err)
 		}
 	}

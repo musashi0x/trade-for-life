@@ -20,6 +20,8 @@ type Querier interface {
 	// itself are unchanged either way; only the timestamp moves, which is why the add stays a
 	// no-op from the caller's point of view.
 	AddWatchlistSymbol(ctx context.Context, arg AddWatchlistSymbolParams) error
+	// A reset zeroes net_deposits along with the epoch: top-ups belong to the epoch they were made
+	// in, so the deposit cap and the PnL baseline both start over.
 	BumpPaperAccountEpoch(ctx context.Context, arg BumpPaperAccountEpochParams) (PaperAccount, error)
 	// Reset path. Locks are not released order by order because the same transaction deletes
 	// every balance row.
@@ -169,6 +171,9 @@ type Querier interface {
 	// A rerun of the same hour (worker restart) is a no-op rather than an error.
 	InsertPaperEquitySnapshot(ctx context.Context, arg InsertPaperEquitySnapshotParams) (int64, error)
 	InsertPaperFill(ctx context.Context, arg InsertPaperFillParams) (PaperFill, error)
+	// The trigger columns are NULL for MARKET, LIMIT and LIMIT_MAKER. working_time is not here: an
+	// order is never triggered at placement (a stop that would trigger immediately is rejected), so
+	// only the worker's trigger path ever sets it.
 	InsertPaperOrder(ctx context.Context, arg InsertPaperOrderParams) (PaperOrder, error)
 	// Returns the watchlist row, or no rows if the symbol is not on the user's
 	// watchlist. The handler uses this to validate PUT
@@ -204,7 +209,8 @@ type Querier interface {
 	// one row more than it serves to learn whether an older page exists.
 	ListNewsItems(ctx context.Context, arg ListNewsItemsParams) ([]NewsItem, error)
 	// Every open order, for the matcher's startup load and its periodic safety-net reload. Served
-	// by the partial index on status = 'NEW'.
+	// by the partial index on status = 'NEW'. The column list must stay identical to
+	// ListOpenPaperOrdersForSymbols: the store converts one row type into the other.
 	ListOpenPaperOrders(ctx context.Context) ([]ListOpenPaperOrdersRow, error)
 	// Open orders on symbols that just left the universe, for the delisting cancel.
 	ListOpenPaperOrdersForSymbols(ctx context.Context, symbols []string) ([]ListOpenPaperOrdersForSymbolsRow, error)
@@ -216,6 +222,8 @@ type Querier interface {
 	ListPaperActivityAfter(ctx context.Context, arg ListPaperActivityAfterParams) ([]PaperActivity, error)
 	ListPaperBalances(ctx context.Context, accountID pgtype.UUID) ([]PaperBalance, error)
 	ListPaperBalancesForAccounts(ctx context.Context, accountIds []pgtype.UUID) ([]PaperBalance, error)
+	// starting_balance is the account's current one, which is the baseline of every snapshot the
+	// epoch join lets through: a reset is the only thing that changes it, and it bumps the epoch.
 	ListPaperEquity(ctx context.Context, arg ListPaperEquityParams) ([]ListPaperEquityRow, error)
 	// One page of the owner's current-epoch fills, newest first; keyset as for ListPaperOrders.
 	// Symbol and side live on the order, so they are joined in rather than duplicated per fill.
@@ -317,7 +325,7 @@ type Querier interface {
 	// a filter over them at read time. Nothing here is scoped by account, because nothing here
 	// is per-account.
 	UpsertScanResult(ctx context.Context, arg UpsertScanResultParams) error
-	// The trading filters are overwritten on every refresh, including with NULL: exchangeInfo is
+	// The trading rules are overwritten on every refresh, including with NULL: exchangeInfo is
 	// the source of truth, and a rule Binance stopped publishing must not linger as a stale
 	// value that paper trading would keep validating against.
 	UpsertSymbol(ctx context.Context, arg UpsertSymbolParams) error

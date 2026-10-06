@@ -30,9 +30,9 @@ func (e *Error) Is(target error) bool {
 	return t.Code == e.Code
 }
 
-// Sentinels for every PAPER_* code. The engine returns most of them; ErrTooManyOpenOrders
-// and ErrOrderNotOpen depend on stored order state and are returned by the persistence
-// layer, but live here so every code has exactly one definition.
+// Sentinels for every PAPER_* code. The engine returns most of them; ErrTooManyOpenOrders,
+// ErrOrderNotOpen and ErrDepositLimit depend on stored account state and are returned by the
+// persistence layer, but live here so every code has exactly one definition.
 var (
 	ErrSymbolUnavailable = &Error{
 		Code:    "PAPER_SYMBOL_UNAVAILABLE",
@@ -69,6 +69,30 @@ var (
 	ErrInvalidOrder = &Error{
 		Code:    "PAPER_INVALID_ORDER",
 		Message: "order request is malformed",
+	}
+	ErrWouldTriggerImmediately = &Error{
+		Code:    "PAPER_WOULD_TRIGGER_IMMEDIATELY",
+		Message: "the stop price would trigger immediately",
+	}
+	ErrWouldMatchImmediately = &Error{
+		Code:    "PAPER_WOULD_MATCH_IMMEDIATELY",
+		Message: "a post-only order would match immediately",
+	}
+	ErrInvalidStopPrice = &Error{
+		Code:    "PAPER_INVALID_STOP_PRICE",
+		Message: "stop price is not valid for this symbol",
+	}
+	ErrInvalidTrailingDelta = &Error{
+		Code:    "PAPER_INVALID_TRAILING_DELTA",
+		Message: "trailing delta is outside the symbol's allowed range",
+	}
+	ErrInvalidOCOPrices = &Error{
+		Code:    "PAPER_INVALID_OCO_PRICES",
+		Message: "the OCO prices are not on the correct sides of the market price",
+	}
+	ErrDepositLimit = &Error{
+		Code:    "PAPER_DEPOSIT_LIMIT",
+		Message: "the deposit exceeds the allowed top-up",
 	}
 )
 
