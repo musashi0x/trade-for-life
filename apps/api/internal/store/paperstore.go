@@ -430,6 +430,55 @@ func placeResting(ctx context.Context, q *dbgen.Queries, p pendingOrder, bal pap
 }
 
 // replayPlacement answers a duplicate clientOrderId with the stored order and its fill.
+// FindPlacedOrder answers an idempotent retry without touching the order path: it returns
+// the order (and its fill, if any) already placed under clientOrderID in the account's
+// current epoch. found is false when the id is unused.
+//
+// The handler calls it before checking the symbol and the price feed, because a retry of an
+// order that already exists must return that order even if the symbol has since been delisted
+// or the price has gone stale; those checks only matter for an order that has yet to be
+// placed. PlaceOrder still repeats the lookup under the account lock, so a retry racing the
+// original request is resolved there. An id used only before the last reset is rejected the
+// same way PlaceOrder rejects it.
+func (s *PaperStore) FindPlacedOrder(ctx context.Context, clerkUserID, clientOrderID string) (PlaceResult, bool, error) {
+	var (
+		res   PlaceResult
+		found bool
+	)
+	err := s.readTx(ctx, func(q *dbgen.Queries) error {
+		acct, err := q.GetPaperAccountByUser(ctx, clerkUserID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("get paper account: %w", err)
+		}
+		row, err := q.GetPaperOrderByClientID(ctx, dbgen.GetPaperOrderByClientIDParams{
+			AccountID:     acct.ID,
+			ClientOrderID: clientOrderID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("look up client order id: %w", err)
+		}
+		if row.Epoch != acct.Epoch {
+			return &papertrade.Error{
+				Code:    papertrade.ErrInvalidOrder.Code,
+				Message: "clientOrderId was already used before the account was reset",
+			}
+		}
+		res, err = replayPlacement(ctx, q, row)
+		found = err == nil
+		return err
+	})
+	if err != nil {
+		return PlaceResult{}, false, err
+	}
+	return res, found, nil
+}
+
 func replayPlacement(ctx context.Context, q *dbgen.Queries, row dbgen.PaperOrder) (PlaceResult, error) {
 	res := PlaceResult{Order: orderFromRow(row)}
 	if row.Status != string(papertrade.StatusFilled) {

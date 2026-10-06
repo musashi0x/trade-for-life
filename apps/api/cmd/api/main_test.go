@@ -13,12 +13,16 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/labstack/echo/v4"
 	redisclient "github.com/redis/go-redis/v9"
+	"github.com/shopspring/decimal"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/auth/authtest"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/health"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/paperapi"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/papertrade"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/prices"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
 )
 
 // The unauthenticated path must still throttle, otherwise the limiter the rest of the
@@ -170,5 +174,100 @@ func TestReadinessReportsAStalePriceFeedWithoutFailing(t *testing.T) {
 				t.Errorf("degraded = %v, want price_feed listed: %v", body.Degraded, tt.wantDegraded)
 			}
 		})
+	}
+}
+
+// paperStub serves GET /v1/paper/account with an empty account. The embedded interface is
+// nil on purpose: any other store method a request reached would panic, which is the signal
+// that the route set changed.
+type paperStub struct{ paperapi.Store }
+
+func (paperStub) EnsureAccount(context.Context, string, decimal.Decimal) (store.PaperAccount, error) {
+	return store.PaperAccount{}, nil
+}
+
+func (paperStub) AccountState(context.Context, string) (store.PaperAccountState, error) {
+	return store.PaperAccountState{
+		Account:  store.PaperAccount{Epoch: 1, StartingBalance: decimal.NewFromInt(10000)},
+		Balances: papertrade.Balances{"USDT": {Free: decimal.NewFromInt(10000)}},
+	}, nil
+}
+
+type noPrices struct{ paperapi.Prices }
+
+func (noPrices) GetMany(context.Context, []string) (map[string]prices.Sample, error) {
+	return nil, nil
+}
+
+// With the flag off the routes must not exist: a signed-in caller gets Echo's 404, rendered in
+// the standard error envelope, and no paper dependency is ever constructed.
+func TestPaperRoutesAreAbsentWhenDisabled(t *testing.T) {
+	e, g := newGroup(t, "user_paper")
+
+	built := false
+	mounted := mountPaperTrading(g, false, func() *paperapi.Handlers {
+		built = true
+		return nil
+	})
+	if mounted || built {
+		t.Fatalf("mounted = %v, built = %v, want neither with the flag off", mounted, built)
+	}
+
+	for _, route := range []struct{ method, path string }{
+		{http.MethodGet, "/v1/paper/account"},
+		{http.MethodPost, "/v1/paper/orders"},
+		{http.MethodDelete, "/v1/paper/orders/11111111-1111-1111-1111-111111111111"},
+		{http.MethodGet, "/v1/paper/equity"},
+	} {
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, httptest.NewRequest(route.method, route.path, nil))
+
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("%s %s status = %d, want 404", route.method, route.path, rec.Code)
+		}
+		var body struct {
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("%s %s body is not the error envelope: %v\n%s", route.method, route.path, err, rec.Body.String())
+		}
+		if body.Error.Code != httpx.CodeNotFound || body.Error.Message == "" {
+			t.Errorf("%s %s envelope = %+v, want code %q and a message", route.method, route.path, body.Error, httpx.CodeNotFound)
+		}
+	}
+}
+
+// The counterpart: with the flag on the same request reaches the handler.
+func TestPaperRoutesAreMountedWhenEnabled(t *testing.T) {
+	e, g := newGroup(t, "user_paper")
+
+	mounted := mountPaperTrading(g, true, func() *paperapi.Handlers {
+		return paperapi.New(paperapi.Options{
+			Store:  paperStub{},
+			Prices: noPrices{},
+			Config: paperapi.Config{StartingBalance: decimal.NewFromInt(10000), PriceStaleAfter: 10 * time.Second},
+		})
+	})
+	if !mounted {
+		t.Fatal("mountPaperTrading reported not mounted with the flag on")
+	}
+
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/paper/account", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Simulated bool   `json:"simulated"`
+		Equity    string `json:"equity"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !body.Simulated || body.Equity != "10000" {
+		t.Errorf("body = %+v, want simulated true and equity 10000", body)
 	}
 }

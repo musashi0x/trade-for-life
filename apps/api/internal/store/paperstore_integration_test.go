@@ -836,3 +836,42 @@ func TestPaperStore_EquityJobAndPrune(t *testing.T) {
 		t.Errorf("current feed after prune = %+v (err %v), want the ACCOUNT_RESET entry kept", feed, err)
 	}
 }
+
+// FindPlacedOrder lets the handler answer a retry before the symbol and price checks. It
+// must find a current-epoch order with its fill, report an unused id as not found, and reject
+// an id that was used only before the last reset.
+func TestPaperStore_FindPlacedOrder(t *testing.T) {
+	s := NewPaperStore(openPaperTestDB(t))
+	user := newPaperUser(t, s)
+	ctx := t.Context()
+
+	if _, found, err := s.FindPlacedOrder(ctx, "test-paper-nobody-"+uuid.NewString(), "x"); err != nil || found {
+		t.Fatalf("FindPlacedOrder(no account) = found %v err %v, want not found and no error", found, err)
+	}
+	if _, found, err := s.FindPlacedOrder(ctx, user, "unused"); err != nil || found {
+		t.Fatalf("FindPlacedOrder(unused id) = found %v err %v, want not found and no error", found, err)
+	}
+
+	p := market(papertrade.SideBuy, "1", "100", paperTestFees)
+	p.ClientOrderID = "find-1"
+	placed, err := s.PlaceOrder(ctx, user, p)
+	if err != nil {
+		t.Fatalf("place: %v", err)
+	}
+
+	got, found, err := s.FindPlacedOrder(ctx, user, "find-1")
+	if err != nil || !found {
+		t.Fatalf("FindPlacedOrder(find-1) = found %v err %v, want the placed order", found, err)
+	}
+	if got.Order.ID != placed.Order.ID || got.Fill == nil || got.Fill.ID != placed.Fill.ID || got.Created {
+		t.Fatalf("FindPlacedOrder = %+v, want order %v with fill %v and Created=false", got, placed.Order.ID, placed.Fill.ID)
+	}
+
+	if _, err := s.ResetAccount(ctx, user, paperStarting); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	_, found, err = s.FindPlacedOrder(ctx, user, "find-1")
+	if !errors.Is(err, papertrade.ErrInvalidOrder) || found {
+		t.Fatalf("FindPlacedOrder(pre-reset id) = found %v err %v, want PAPER_INVALID_ORDER", found, err)
+	}
+}

@@ -31,6 +31,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/marketdata"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/paperapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/prices"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/scanapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
@@ -123,9 +124,12 @@ func run() error {
 			Degraded: budget.Degraded,
 		},
 	)
+	// One price store serves both the readiness detail and the paper endpoints. It is only
+	// built when the feature is on, so a deployment with the flag off carries no trace of it.
+	var priceStore *prices.Store
 	if cfg.PaperTradingEnabled {
-		checker.WithDegradations(priceFeedDegradation(
-			prices.NewStore(redis.Client, time.Now), cfg.PaperPriceStaleAfter))
+		priceStore = prices.NewStore(redis.Client, time.Now)
+		checker.WithDegradations(priceFeedDegradation(priceStore, cfg.PaperPriceStaleAfter))
 	}
 	checker.Register(e)
 
@@ -271,6 +275,19 @@ func run() error {
 			Enabled: cfg.TelegramEnabled,
 			Logger:  logger,
 		}).Register(authenticated)
+
+		// Paper trading. Mounted on the same authenticated group, so it inherits Clerk
+		// verification and the per-account rate limiter, and only when the flag is on.
+		mountPaperTrading(authenticated, cfg.PaperTradingEnabled, func() *paperapi.Handlers {
+			return paperapi.New(paperapi.Options{
+				Store:     store.NewPaperStore(db),
+				Symbols:   dbgen.New(db.Pool),
+				Prices:    priceStore,
+				Publisher: paperapi.NewBusPublisher(redis.Client),
+				Config:    paperapi.ConfigFrom(cfg),
+				Logger:    logger,
+			})
+		})
 	} else {
 		logger.Warn("clerk is not configured; account endpoints are not mounted",
 			slog.String("variable", "CLERK_SECRET_KEY"))
@@ -416,6 +433,19 @@ func (a *telegramStoreAdapter) IsWatchlistSymbol(ctx context.Context, userID, sy
 
 func (a *telegramStoreAdapter) EnsureUserSettings(ctx context.Context, userID string) error {
 	return a.account.EnsureUserSettings(ctx, userID)
+}
+
+// mountPaperTrading registers the /v1/paper routes on the authenticated group when enabled.
+//
+// With the flag off nothing is registered and build is never called, so the paths fall
+// through to Echo's router and answer 404 in the standard error envelope, and no paper
+// dependency is constructed. It reports whether it mounted, for the startup log and tests.
+func mountPaperTrading(g *echo.Group, enabled bool, build func() *paperapi.Handlers) bool {
+	if !enabled {
+		return false
+	}
+	build().Register(g)
+	return true
 }
 
 // rateLimitByAddressExceptAccount applies the per-address limit only to a caller that has
