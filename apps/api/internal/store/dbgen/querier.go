@@ -20,6 +20,10 @@ type Querier interface {
 	// itself are unchanged either way; only the timestamp moves, which is why the add stays a
 	// no-op from the caller's point of view.
 	AddWatchlistSymbol(ctx context.Context, arg AddWatchlistSymbolParams) error
+	BumpPaperAccountEpoch(ctx context.Context, arg BumpPaperAccountEpochParams) (PaperAccount, error)
+	// Reset path. Locks are not released order by order because the same transaction deletes
+	// every balance row.
+	CancelOpenPaperOrders(ctx context.Context, arg CancelOpenPaperOrdersParams) (int64, error)
 	// Atomic claim-and-update: the bot's /start handler runs this to swap the token for
 	// the chat_id in a single statement. WHERE link_token = $2 keeps a stale or stolen
 	// token from completing the link.
@@ -32,6 +36,8 @@ type Querier interface {
 	// link_token, which is one-time and expires from Redis after ten minutes.
 	ConsumeTelegramLinkToken(ctx context.Context, arg ConsumeTelegramLinkTokenParams) (ConsumeTelegramLinkTokenRow, error)
 	CountEligibleSymbols(ctx context.Context) (int64, error)
+	// No epoch filter needed: a reset cancels every NEW order, so all open orders are current.
+	CountOpenPaperOrders(ctx context.Context, accountID pgtype.UUID) (int64, error)
 	// Used to enforce the 500-symbol cap before the diff is applied.
 	CountOptOut(ctx context.Context, clerkUserID string) (int64, error)
 	CountScanResults(ctx context.Context) (int64, error)
@@ -49,9 +55,19 @@ type Querier interface {
 	// one enormous WAL record while the worker is trying to insert into the same table. Oldest
 	// first so each batch stays contiguous in alerts_fired_at_idx.
 	DeleteAlertsOlderThan(ctx context.Context, arg DeleteAlertsOlderThanParams) (int64, error)
+	DeletePaperBalances(ctx context.Context, accountID pgtype.UUID) error
+	DeletePaperEquitySnapshotsBefore(ctx context.Context, takenAt pgtype.Timestamptz) (int64, error)
+	DeletePaperPositions(ctx context.Context, accountID pgtype.UUID) error
 	// Drops rows for symbols no longer in the scan set, so a delisted pair stops appearing in
 	// the screener rather than sitting there frozen at its last computed state.
 	DeleteScanResultsOutsideSet(ctx context.Context, dollar_1 []string) error
+	// Old-epoch rows are invisible to every read, so deleting them needs no account lock: no
+	// writer touches them and no cursor can point into them. Activity goes first because it
+	// references fills and orders; the FKs cascade anyway, but explicit deletes keep the counts
+	// honest. An order's updated_at is its last state change, which is never earlier than its fill.
+	DeleteStalePaperActivity(ctx context.Context, createdAt pgtype.Timestamptz) (int64, error)
+	DeleteStalePaperFills(ctx context.Context, filledAt pgtype.Timestamptz) (int64, error)
+	DeleteStalePaperOrders(ctx context.Context, updatedAt pgtype.Timestamptz) (int64, error)
 	// The retention sweep, one bounded batch at a time.
 	//
 	// An unbounded DELETE over an expired set would hold row locks across all of it while ingest
@@ -61,6 +77,17 @@ type Querier interface {
 	// The row-value IN keeps the batch limit meaningful: watchlists is keyed by
 	// (clerk_user_id, symbol) and has no surrogate id, so the subquery selects the pair.
 	DeleteWatchlistRowsOlderThan(ctx context.Context, arg DeleteWatchlistRowsOlderThanParams) (int64, error)
+	GetPaperAccountByUser(ctx context.Context, clerkUserID string) (PaperAccount, error)
+	// Orders fill in full, so there is at most one fill per order. Used by the idempotent replay.
+	GetPaperFillByOrder(ctx context.Context, orderID pgtype.UUID) (PaperFill, error)
+	// Advisory only: the worker learns which account to lock from it, then re-reads the order
+	// under that lock. Nothing decided from this row survives into the transaction.
+	GetPaperOrderAccountID(ctx context.Context, id pgtype.UUID) (pgtype.UUID, error)
+	// Deliberately not filtered on epoch: the unique constraint spans epochs, so the idempotency
+	// check has to see an old-epoch row to tell a replay from a reuse that would violate it.
+	GetPaperOrderByClientID(ctx context.Context, arg GetPaperOrderByClientIDParams) (PaperOrder, error)
+	GetPaperOrderForAccount(ctx context.Context, arg GetPaperOrderForAccountParams) (PaperOrder, error)
+	GetPaperPosition(ctx context.Context, arg GetPaperPositionParams) (PaperPosition, error)
 	GetScanResult(ctx context.Context, symbol string) (ScanResult, error)
 	// Queries for the shared symbol universe.
 	//
@@ -109,11 +136,38 @@ type Querier interface {
 	// is what history is ordered and expired by, and a writer with a skewed clock supplying its
 	// own would reorder a user's feed and hide rows behind the retention cutoff early.
 	InsertAlert(ctx context.Context, arg InsertAlertParams) (Alert, error)
+	// Queries backing paper trading: simulated spot orders against live prices, per Clerk user.
+	//
+	// Two rules shape every statement here.
+	//
+	// Mutations are serialised per account by the account row lock (LockPaperAccountBy*), which
+	// the store takes first in every write transaction. Nothing below takes that lock implicitly;
+	// a statement that changes balances, orders, fills or activity is only correct when run after
+	// it, inside the same transaction.
+	//
+	// Reads that a handler serves filter on the owner (clerk_user_id) and on the account's current
+	// epoch in the statement itself, by joining paper_accounts. A reset bumps the epoch instead of
+	// deleting history, so a read that forgot the epoch would show pre-reset orders as current, and
+	// one that forgot the owner would be a data leak. Keeping both in the SQL means a caller cannot
+	// forget either.
+	// Returns no row when the account already exists, which is how the caller knows whether to
+	// seed the starting balance. Concurrent first calls are safe: the loser blocks on the unique
+	// index until the winner commits and then takes the DO NOTHING branch.
+	InsertPaperAccount(ctx context.Context, arg InsertPaperAccountParams) (PaperAccount, error)
+	// Only ever called under the account lock; that is what makes the per-account seq gap-free.
+	InsertPaperActivity(ctx context.Context, arg InsertPaperActivityParams) (PaperActivity, error)
+	// A rerun of the same hour (worker restart) is a no-op rather than an error.
+	InsertPaperEquitySnapshot(ctx context.Context, arg InsertPaperEquitySnapshotParams) (int64, error)
+	InsertPaperFill(ctx context.Context, arg InsertPaperFillParams) (PaperFill, error)
+	InsertPaperOrder(ctx context.Context, arg InsertPaperOrderParams) (PaperOrder, error)
 	// Returns the watchlist row, or no rows if the symbol is not on the user's
 	// watchlist. The handler uses this to validate PUT
 	// /v1/watchlist/:symbol/telegram-direction: a direction set on a non-watchlist
 	// symbol would silently never fire, so the API refuses the request.
 	IsWatchlistSymbol(ctx context.Context, arg IsWatchlistSymbolParams) (string, error)
+	// Accounts the hourly equity job should value: touched recently (created or reset) or with
+	// recent activity. Paged by id so one run never holds a huge result set.
+	ListActivePaperAccounts(ctx context.Context, arg ListActivePaperAccountsParams) ([]ListActivePaperAccountsRow, error)
 	// One page of history, newest first.
 	//
 	// The keyset is (fired_at, id) — the sort key itself, compared as a row. Paginating on a
@@ -131,9 +185,32 @@ type Querier interface {
 	// GetSymbol per symbol, so a batch of misses costs one query however large it is.
 	ListEligibleAmong(ctx context.Context, symbols []string) ([]string, error)
 	ListEligibleSymbols(ctx context.Context, arg ListEligibleSymbolsParams) ([]Symbol, error)
+	// Every open order, for the matcher's startup load and its periodic safety-net reload. Served
+	// by the partial index on status = 'NEW'.
+	ListOpenPaperOrders(ctx context.Context) ([]ListOpenPaperOrdersRow, error)
+	// Open orders on symbols that just left the universe, for the delisting cancel.
+	ListOpenPaperOrdersForSymbols(ctx context.Context, symbols []string) ([]ListOpenPaperOrdersForSymbolsRow, error)
 	// Returns every symbol the user has muted for GENERAL_CROSSOVER, sorted for stable
 	// UI rendering.
 	ListOptOut(ctx context.Context, clerkUserID string) ([]ListOptOutRow, error)
+	// Entries after the client's cursor, oldest first, current epoch only. The ACCOUNT_RESET entry
+	// is written under the new epoch, so a client polling across a reset still sees it.
+	ListPaperActivityAfter(ctx context.Context, arg ListPaperActivityAfterParams) ([]PaperActivity, error)
+	ListPaperBalances(ctx context.Context, accountID pgtype.UUID) ([]PaperBalance, error)
+	ListPaperBalancesForAccounts(ctx context.Context, accountIds []pgtype.UUID) ([]PaperBalance, error)
+	ListPaperEquity(ctx context.Context, arg ListPaperEquityParams) ([]ListPaperEquityRow, error)
+	// One page of the owner's current-epoch fills, newest first; keyset as for ListPaperOrders.
+	// Symbol and side live on the order, so they are joined in rather than duplicated per fill.
+	ListPaperFills(ctx context.Context, arg ListPaperFillsParams) ([]ListPaperFillsRow, error)
+	ListPaperFillsByIDs(ctx context.Context, arg ListPaperFillsByIDsParams) ([]ListPaperFillsByIDsRow, error)
+	// One page of the owner's current-epoch orders, newest first. The keyset is the sort key
+	// itself, (accepted_at, id): accepted_at alone is not unique, because NOW() is the
+	// transaction start time and a burst of placements can share it.
+	ListPaperOrders(ctx context.Context, arg ListPaperOrdersParams) ([]PaperOrder, error)
+	// Orders referenced by a page of activity. Owner-scoped like every other read even though the
+	// ids came from the owner's own feed, so a bug upstream cannot turn into a cross-account read.
+	ListPaperOrdersByIDs(ctx context.Context, arg ListPaperOrdersByIDsParams) ([]PaperOrder, error)
+	ListPaperPositions(ctx context.Context, accountID pgtype.UUID) ([]PaperPosition, error)
 	// Reads the whole screener. The set is a few hundred rows, so it is returned in one query
 	// and filtered per account in the API rather than paginated — pagination over a list the
 	// client re-sorts locally would just move the sort server-side without saving anything.
@@ -164,12 +241,20 @@ type Querier interface {
 	// timeframes. Accounts that have never saved settings fall back to the default set rather
 	// than being dropped, or their watchlist would silently receive no live updates.
 	ListWatchlistSubscriptions(ctx context.Context) ([]ListWatchlistSubscriptionsRow, error)
+	// The same lock for worker paths, which know the order but not its owner.
+	LockPaperAccountByID(ctx context.Context, id pgtype.UUID) (PaperAccount, error)
+	// The serialisation point for every user-initiated mutation (place, cancel, reset).
+	LockPaperAccountByUser(ctx context.Context, clerkUserID string) (PaperAccount, error)
 	// COALESCE rather than a read_at IS NULL guard, so a repeated mark-read is a no-op that
 	// still reports the row as found. Without it a retry could not be told apart from an id
 	// belonging to somebody else, which is the one case that must answer 404.
 	MarkAlertRead(ctx context.Context, arg MarkAlertReadParams) (pgtype.UUID, error)
 	MarkAlertsRead(ctx context.Context, arg MarkAlertsReadParams) (int64, error)
 	MarkAllAlertsRead(ctx context.Context, clerkUserID string) (int64, error)
+	MarkPaperOrderCanceled(ctx context.Context, arg MarkPaperOrderCanceledParams) (PaperOrder, error)
+	// Conditional transitions. No row back means the order was no longer NEW: another writer
+	// filled or cancelled it first, which the caller treats as a lost race, not a failure.
+	MarkPaperOrderFilled(ctx context.Context, id pgtype.UUID) (PaperOrder, error)
 	// Delisted pairs are marked ineligible rather than deleted, so historical alerts that
 	// reference them still resolve.
 	//
@@ -195,6 +280,10 @@ type Querier interface {
 	// Taken by the sweep so that several API replicas running the same ticker do not delete the
 	// same rows at once. Transaction-scoped, so a replica that dies mid-sweep releases it.
 	TryWatchlistRetentionLock(ctx context.Context, lockKey int64) (bool, error)
+	// The row is written whole: the engine returns the complete post-trade balance, so there is no
+	// increment here that could double-apply on a retry.
+	UpsertPaperBalance(ctx context.Context, arg UpsertPaperBalanceParams) error
+	UpsertPaperPosition(ctx context.Context, arg UpsertPaperPositionParams) error
 	// Queries backing server-side scanning.
 	//
 	// Results are shared: one row per symbol, with each account's enabled timeframes applied as

@@ -1,0 +1,269 @@
+-- Queries backing paper trading: simulated spot orders against live prices, per Clerk user.
+--
+-- Two rules shape every statement here.
+--
+-- Mutations are serialised per account by the account row lock (LockPaperAccountBy*), which
+-- the store takes first in every write transaction. Nothing below takes that lock implicitly;
+-- a statement that changes balances, orders, fills or activity is only correct when run after
+-- it, inside the same transaction.
+--
+-- Reads that a handler serves filter on the owner (clerk_user_id) and on the account's current
+-- epoch in the statement itself, by joining paper_accounts. A reset bumps the epoch instead of
+-- deleting history, so a read that forgot the epoch would show pre-reset orders as current, and
+-- one that forgot the owner would be a data leak. Keeping both in the SQL means a caller cannot
+-- forget either.
+
+-- Returns no row when the account already exists, which is how the caller knows whether to
+-- seed the starting balance. Concurrent first calls are safe: the loser blocks on the unique
+-- index until the winner commits and then takes the DO NOTHING branch.
+-- name: InsertPaperAccount :one
+INSERT INTO paper_accounts (clerk_user_id, starting_balance)
+VALUES ($1, $2)
+ON CONFLICT (clerk_user_id) DO NOTHING
+RETURNING *;
+
+-- name: GetPaperAccountByUser :one
+SELECT * FROM paper_accounts WHERE clerk_user_id = $1;
+
+-- The serialisation point for every user-initiated mutation (place, cancel, reset).
+-- name: LockPaperAccountByUser :one
+SELECT * FROM paper_accounts WHERE clerk_user_id = $1 FOR UPDATE;
+
+-- The same lock for worker paths, which know the order but not its owner.
+-- name: LockPaperAccountByID :one
+SELECT * FROM paper_accounts WHERE id = $1 FOR UPDATE;
+
+-- name: BumpPaperAccountEpoch :one
+UPDATE paper_accounts
+SET epoch = epoch + 1, starting_balance = $2, updated_at = NOW()
+WHERE id = $1
+RETURNING *;
+
+-- name: ListPaperBalances :many
+SELECT * FROM paper_balances WHERE account_id = $1 ORDER BY asset;
+
+-- The row is written whole: the engine returns the complete post-trade balance, so there is no
+-- increment here that could double-apply on a retry.
+-- name: UpsertPaperBalance :exec
+INSERT INTO paper_balances (account_id, asset, free, locked)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (account_id, asset) DO UPDATE SET
+    free   = EXCLUDED.free,
+    locked = EXCLUDED.locked;
+
+-- name: DeletePaperBalances :exec
+DELETE FROM paper_balances WHERE account_id = $1;
+
+-- name: ListPaperPositions :many
+SELECT * FROM paper_positions WHERE account_id = $1 ORDER BY asset;
+
+-- name: GetPaperPosition :one
+SELECT * FROM paper_positions WHERE account_id = $1 AND asset = $2;
+
+-- name: UpsertPaperPosition :exec
+INSERT INTO paper_positions (account_id, asset, avg_cost, realized_pnl)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (account_id, asset) DO UPDATE SET
+    avg_cost     = EXCLUDED.avg_cost,
+    realized_pnl = EXCLUDED.realized_pnl;
+
+-- name: DeletePaperPositions :exec
+DELETE FROM paper_positions WHERE account_id = $1;
+
+-- name: InsertPaperOrder :one
+INSERT INTO paper_orders (
+    account_id, epoch, client_order_id, symbol, side, type, price, quantity,
+    quote_quantity, status, locked_asset, locked_amount, accepted_price_time
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+RETURNING *;
+
+-- Deliberately not filtered on epoch: the unique constraint spans epochs, so the idempotency
+-- check has to see an old-epoch row to tell a replay from a reuse that would violate it.
+-- name: GetPaperOrderByClientID :one
+SELECT * FROM paper_orders WHERE account_id = $1 AND client_order_id = $2;
+
+-- Advisory only: the worker learns which account to lock from it, then re-reads the order
+-- under that lock. Nothing decided from this row survives into the transaction.
+-- name: GetPaperOrderAccountID :one
+SELECT account_id FROM paper_orders WHERE id = $1;
+
+-- name: GetPaperOrderForAccount :one
+SELECT * FROM paper_orders WHERE id = $1 AND account_id = $2;
+
+-- No epoch filter needed: a reset cancels every NEW order, so all open orders are current.
+-- name: CountOpenPaperOrders :one
+SELECT COUNT(*) FROM paper_orders WHERE account_id = $1 AND status = 'NEW';
+
+-- Conditional transitions. No row back means the order was no longer NEW: another writer
+-- filled or cancelled it first, which the caller treats as a lost race, not a failure.
+-- name: MarkPaperOrderFilled :one
+UPDATE paper_orders SET status = 'FILLED', updated_at = NOW()
+WHERE id = $1 AND status = 'NEW'
+RETURNING *;
+
+-- name: MarkPaperOrderCanceled :one
+UPDATE paper_orders SET status = 'CANCELED', cancel_reason = $2, updated_at = NOW()
+WHERE id = $1 AND status = 'NEW'
+RETURNING *;
+
+-- Reset path. Locks are not released order by order because the same transaction deletes
+-- every balance row.
+-- name: CancelOpenPaperOrders :execrows
+UPDATE paper_orders SET status = 'CANCELED', cancel_reason = $2, updated_at = NOW()
+WHERE account_id = $1 AND status = 'NEW';
+
+-- One page of the owner's current-epoch orders, newest first. The keyset is the sort key
+-- itself, (accepted_at, id): accepted_at alone is not unique, because NOW() is the
+-- transaction start time and a burst of placements can share it.
+-- name: ListPaperOrders :many
+SELECT o.*
+FROM paper_orders o
+JOIN paper_accounts a ON a.id = o.account_id AND a.epoch = o.epoch
+WHERE a.clerk_user_id = sqlc.arg(clerk_user_id)
+  AND (NOT sqlc.arg(open_only)::BOOLEAN OR o.status = 'NEW')
+  AND (
+      sqlc.narg(cursor_accepted_at)::TIMESTAMPTZ IS NULL
+      OR (o.accepted_at, o.id) < (
+          sqlc.narg(cursor_accepted_at)::TIMESTAMPTZ,
+          sqlc.narg(cursor_id)::UUID
+      )
+  )
+ORDER BY o.accepted_at DESC, o.id DESC
+LIMIT sqlc.arg(row_limit);
+
+-- Orders referenced by a page of activity. Owner-scoped like every other read even though the
+-- ids came from the owner's own feed, so a bug upstream cannot turn into a cross-account read.
+-- name: ListPaperOrdersByIDs :many
+SELECT o.*
+FROM paper_orders o
+JOIN paper_accounts a ON a.id = o.account_id
+WHERE a.clerk_user_id = sqlc.arg(clerk_user_id)
+  AND o.id = ANY(sqlc.arg(ids)::UUID[]);
+
+-- Every open order, for the matcher's startup load and its periodic safety-net reload. Served
+-- by the partial index on status = 'NEW'.
+-- name: ListOpenPaperOrders :many
+SELECT id, account_id, symbol, side, price, quantity, accepted_price_time
+FROM paper_orders
+WHERE status = 'NEW'
+ORDER BY accepted_at, id;
+
+-- Open orders on symbols that just left the universe, for the delisting cancel.
+-- name: ListOpenPaperOrdersForSymbols :many
+SELECT id, account_id, symbol, side, price, quantity, accepted_price_time
+FROM paper_orders
+WHERE status = 'NEW'
+  AND symbol = ANY(sqlc.arg(symbols)::TEXT[])
+ORDER BY accepted_at, id;
+
+-- name: InsertPaperFill :one
+INSERT INTO paper_fills (
+    order_id, account_id, epoch, price, quantity, quote_amount, fee, fee_rate,
+    liquidity, reference_price, reference_time
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+RETURNING *;
+
+-- Orders fill in full, so there is at most one fill per order. Used by the idempotent replay.
+-- name: GetPaperFillByOrder :one
+SELECT * FROM paper_fills WHERE order_id = $1 ORDER BY filled_at, id LIMIT 1;
+
+-- One page of the owner's current-epoch fills, newest first; keyset as for ListPaperOrders.
+-- Symbol and side live on the order, so they are joined in rather than duplicated per fill.
+-- name: ListPaperFills :many
+SELECT f.*, o.symbol, o.side
+FROM paper_fills f
+JOIN paper_orders o ON o.id = f.order_id
+JOIN paper_accounts a ON a.id = f.account_id AND a.epoch = f.epoch
+WHERE a.clerk_user_id = sqlc.arg(clerk_user_id)
+  AND (
+      sqlc.narg(cursor_filled_at)::TIMESTAMPTZ IS NULL
+      OR (f.filled_at, f.id) < (
+          sqlc.narg(cursor_filled_at)::TIMESTAMPTZ,
+          sqlc.narg(cursor_id)::UUID
+      )
+  )
+ORDER BY f.filled_at DESC, f.id DESC
+LIMIT sqlc.arg(row_limit);
+
+-- name: ListPaperFillsByIDs :many
+SELECT f.*, o.symbol, o.side
+FROM paper_fills f
+JOIN paper_orders o ON o.id = f.order_id
+JOIN paper_accounts a ON a.id = f.account_id
+WHERE a.clerk_user_id = sqlc.arg(clerk_user_id)
+  AND f.id = ANY(sqlc.arg(ids)::UUID[]);
+
+-- Only ever called under the account lock; that is what makes the per-account seq gap-free.
+-- name: InsertPaperActivity :one
+INSERT INTO paper_activity (account_id, epoch, type, order_id, fill_id)
+VALUES ($1, $2, $3, $4, $5)
+RETURNING *;
+
+-- Entries after the client's cursor, oldest first, current epoch only. The ACCOUNT_RESET entry
+-- is written under the new epoch, so a client polling across a reset still sees it.
+-- name: ListPaperActivityAfter :many
+SELECT act.*
+FROM paper_activity act
+JOIN paper_accounts a ON a.id = act.account_id AND a.epoch = act.epoch
+WHERE a.clerk_user_id = sqlc.arg(clerk_user_id)
+  AND act.seq > sqlc.arg(after_seq)
+ORDER BY act.seq
+LIMIT sqlc.arg(row_limit);
+
+-- Accounts the hourly equity job should value: touched recently (created or reset) or with
+-- recent activity. Paged by id so one run never holds a huge result set.
+-- name: ListActivePaperAccounts :many
+SELECT a.id, a.epoch
+FROM paper_accounts a
+WHERE a.id > sqlc.arg(after_id)::UUID
+  AND (
+      a.updated_at >= sqlc.arg(since)::TIMESTAMPTZ
+      OR EXISTS (
+          SELECT 1 FROM paper_activity act
+          WHERE act.account_id = a.id AND act.created_at >= sqlc.arg(since)::TIMESTAMPTZ
+      )
+  )
+ORDER BY a.id
+LIMIT sqlc.arg(row_limit);
+
+-- name: ListPaperBalancesForAccounts :many
+SELECT * FROM paper_balances
+WHERE account_id = ANY(sqlc.arg(account_ids)::UUID[])
+ORDER BY account_id, asset;
+
+-- A rerun of the same hour (worker restart) is a no-op rather than an error.
+-- name: InsertPaperEquitySnapshot :execrows
+INSERT INTO paper_equity_snapshots (account_id, epoch, taken_at, equity)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (account_id, taken_at) DO NOTHING;
+
+-- name: ListPaperEquity :many
+SELECT s.taken_at, s.equity
+FROM paper_equity_snapshots s
+JOIN paper_accounts a ON a.id = s.account_id AND a.epoch = s.epoch
+WHERE a.clerk_user_id = sqlc.arg(clerk_user_id)
+  AND s.taken_at >= sqlc.arg(from_time)::TIMESTAMPTZ
+  AND s.taken_at <= sqlc.arg(to_time)::TIMESTAMPTZ
+ORDER BY s.taken_at;
+
+-- name: DeletePaperEquitySnapshotsBefore :execrows
+DELETE FROM paper_equity_snapshots WHERE taken_at < $1;
+
+-- Old-epoch rows are invisible to every read, so deleting them needs no account lock: no
+-- writer touches them and no cursor can point into them. Activity goes first because it
+-- references fills and orders; the FKs cascade anyway, but explicit deletes keep the counts
+-- honest. An order's updated_at is its last state change, which is never earlier than its fill.
+-- name: DeleteStalePaperActivity :execrows
+DELETE FROM paper_activity act
+USING paper_accounts a
+WHERE act.account_id = a.id AND act.epoch < a.epoch AND act.created_at < $1;
+
+-- name: DeleteStalePaperFills :execrows
+DELETE FROM paper_fills f
+USING paper_accounts a
+WHERE f.account_id = a.id AND f.epoch < a.epoch AND f.filled_at < $1;
+
+-- name: DeleteStalePaperOrders :execrows
+DELETE FROM paper_orders o
+USING paper_accounts a
+WHERE o.account_id = a.id AND o.epoch < a.epoch AND o.updated_at < $1;
