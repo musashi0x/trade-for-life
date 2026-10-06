@@ -1,17 +1,24 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/labstack/echo/v4"
+	redisclient "github.com/redis/go-redis/v9"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/auth/authtest"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/health"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/prices"
 )
 
 // The unauthenticated path must still throttle, otherwise the limiter the rest of the
@@ -106,3 +113,62 @@ func doRequest(e *echo.Echo, remoteAddr string) *httptest.ResponseRecorder {
 }
 
 func okHandler(c echo.Context) error { return c.NoContent(http.StatusOK) }
+
+// A stale price feed is reported on readiness without failing it: the replica keeps serving
+// everything that does not need a live price.
+func TestReadinessReportsAStalePriceFeedWithoutFailing(t *testing.T) {
+	now := time.UnixMilli(1_700_000_100_000)
+	staleAfter := 10 * time.Second
+
+	tests := []struct {
+		name         string
+		lastEventMs  string // "" leaves the timestamp unset
+		wantStatus   string
+		wantDegraded bool
+	}{
+		{name: "stale timestamp", lastEventMs: "1700000060000", wantStatus: "degraded", wantDegraded: true},
+		{name: "no timestamp yet", lastEventMs: "", wantStatus: "degraded", wantDegraded: true},
+		{name: "fresh timestamp", lastEventMs: "1700000099000", wantStatus: "ok", wantDegraded: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mr := miniredis.RunT(t)
+			client := redisclient.NewClient(&redisclient.Options{Addr: mr.Addr()})
+			t.Cleanup(func() { _ = client.Close() })
+			if tt.lastEventMs != "" {
+				if err := mr.Set(prices.LastKey, tt.lastEventMs); err != nil {
+					t.Fatalf("seed: %v", err)
+				}
+			}
+
+			checker := health.New("api", "test",
+				health.Check{Name: "redis", Probe: func(context.Context) error { return nil }},
+			).WithDegradations(priceFeedDegradation(
+				prices.NewStore(client, func() time.Time { return now }), staleAfter))
+
+			e := echo.New()
+			checker.Register(e)
+			recorder := httptest.NewRecorder()
+			e.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 — the price feed must not fail readiness", recorder.Code)
+			}
+			var body struct {
+				Status   string   `json:"status"`
+				Degraded []string `json:"degraded"`
+			}
+			if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if body.Status != tt.wantStatus {
+				t.Errorf("status = %q, want %q", body.Status, tt.wantStatus)
+			}
+			gotDegraded := len(body.Degraded) == 1 && body.Degraded[0] == prices.DegradationPriceFeed
+			if gotDegraded != tt.wantDegraded {
+				t.Errorf("degraded = %v, want price_feed listed: %v", body.Degraded, tt.wantDegraded)
+			}
+		})
+	}
+}

@@ -26,6 +26,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/ingest"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/prices"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/scanloop"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/scanner"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
@@ -154,11 +155,40 @@ func run() error {
 		MinQuoteVolume24h: minQuoteVolume24h,
 	})
 
+	ingestStore := store.NewIngestStore(db)
+
+	// The live price feed exists only for paper trading. Off means no connection at all
+	// rather than a feed whose prices nobody reads, so the cost of the default is zero.
+	var pipeline *pricePipeline
+	var onUniverseRefreshed func(context.Context, []string, []string)
+	if cfg.PaperTradingEnabled {
+		pipeline = newPricePipeline(pricePipelineOptions{
+			Store:      prices.NewStore(redis.Client, time.Now),
+			Logger:     logger,
+			StaleAfter: cfg.PaperPriceStaleAfter,
+		})
+		// Every eligible symbol, not just the scan set's volume floor: the universe marks
+		// eligibility, and paper trading may trade any eligible pair.
+		pipeline.Seed(ctx, func(ctx context.Context) ([]string, error) {
+			return ingestStore.ScanSymbols(ctx, 0, 0)
+		})
+		onUniverseRefreshed = pipeline.OnUniverseRefreshed
+		logger.Info("price feed enabled",
+			slog.String("stream", binance.MiniTickerStreamPath),
+			slog.String("hash", prices.HashKey),
+			slog.Int("eligible_symbols", pipeline.eligible.Len()),
+		)
+	} else {
+		logger.Info("price feed disabled",
+			slog.String("enable_with", "PAPER_TRADING_ENABLED=true"),
+		)
+	}
+
 	service := ingest.New(ingest.Options{
 		Client:            client,
 		Cache:             klineCache,
 		Budget:            budget,
-		Store:             store.NewIngestStore(db),
+		Store:             ingestStore,
 		Logger:            logger,
 		ScanTimeframes:    scanTimeframes,
 		MinQuoteVolume24h: minQuoteVolume24h,
@@ -177,6 +207,7 @@ func run() error {
 				slog.Int64("candle_open_time", event.Candle.OpenTime),
 			)
 		},
+		OnUniverseRefreshed: onUniverseRefreshed,
 	})
 
 	logger.Info("ready",
@@ -204,6 +235,16 @@ func run() error {
 		}
 	}()
 
+	// The price feed is independent of ingestion's own connections. Closed at once when
+	// paper trading is off, so the shutdown path waits on it unconditionally.
+	priceDone := make(chan struct{})
+	go func() {
+		defer close(priceDone)
+		if pipeline != nil {
+			pipeline.Run(ctx)
+		}
+	}()
+
 	select {
 	case err := <-done:
 		if err != nil && !errors.Is(err, context.Canceled) {
@@ -216,10 +257,16 @@ func run() error {
 		logger.Info("shutdown signal received")
 	}
 
-	// Both unwind with the context; this bounds how long that may take before the process
-	// exits anyway. One deadline covers the pair, because a shutdown that waited the full
-	// timeout for each could take twice as long as the platform allows.
-	deadline := time.After(shutdownTimeout)
+	// All three unwind with the context; this bounds how long that may take before the
+	// process exits anyway. One deadline covers them all, because a shutdown that waited the
+	// full timeout for each could take three times as long as the platform allows.
+	//
+	// A context rather than time.After: its Done channel stays closed once the deadline
+	// passes, so every wait below sees it. A time.After channel delivers once, and the wait
+	// that consumed it would leave the next one blocked with no deadline at all.
+	deadlineCtx, cancelDeadline := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancelDeadline()
+	deadline := deadlineCtx.Done()
 	select {
 	case <-done:
 	case <-deadline:
@@ -230,6 +277,12 @@ func run() error {
 	case <-scanDone:
 	case <-deadline:
 		logger.Warn("the scan loop did not stop within the shutdown timeout",
+			slog.Int64("timeout_ms", shutdownTimeout.Milliseconds()))
+	}
+	select {
+	case <-priceDone:
+	case <-deadline:
+		logger.Warn("the price feed did not stop within the shutdown timeout",
 			slog.Int64("timeout_ms", shutdownTimeout.Milliseconds()))
 	}
 

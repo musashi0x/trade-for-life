@@ -31,6 +31,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/marketdata"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/prices"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/scanapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store/dbgen"
@@ -122,6 +123,10 @@ func run() error {
 			Degraded: budget.Degraded,
 		},
 	)
+	if cfg.PaperTradingEnabled {
+		checker.WithDegradations(priceFeedDegradation(
+			prices.NewStore(redis.Client, time.Now), cfg.PaperPriceStaleAfter))
+	}
 	checker.Register(e)
 
 	v1 := httpx.V1(e)
@@ -438,5 +443,21 @@ func rateLimitByAddressExceptAccount(limiter *httpx.RateLimiter) echo.Middleware
 			}
 			return limited(next)(c)
 		}
+	}
+}
+
+// priceFeedDegradation reports the worker's price feed on this replica's readiness probe.
+//
+// The feed runs in the worker, but only the API serves /readyz, so freshness is read from
+// the timestamp the worker writes to Redis with every batch. A stale feed is a degradation
+// and not a readiness failure: every endpoint except paper market orders still works, and
+// those refuse on their own with a stale-price error. Pulling the replica out of rotation
+// would take the whole API down for a condition only one feature depends on.
+func priceFeedDegradation(store *prices.Store, staleAfter time.Duration) health.Degradation {
+	return health.Degradation{
+		Name: prices.DegradationPriceFeed,
+		DegradedContext: func(ctx context.Context) bool {
+			return store.FeedDegraded(ctx, staleAfter)
+		},
 	}
 }
