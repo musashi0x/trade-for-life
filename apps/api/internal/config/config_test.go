@@ -283,3 +283,80 @@ func TestWatchlistRetentionDryRun(t *testing.T) {
 		})
 	}
 }
+
+func TestPaperTradingDefaults(t *testing.T) {
+	setValid(t)
+
+	cfg, err := config.Load("api")
+	if err != nil {
+		t.Fatalf("Load() = %v, want no error", err)
+	}
+	if cfg.PaperTradingEnabled {
+		t.Error("PaperTradingEnabled = true, want off by default")
+	}
+	checks := []struct {
+		name string
+		got  string
+		want string
+	}{
+		{"PaperStartingBalance", cfg.PaperStartingBalance.String(), "10000"},
+		{"PaperMakerFee", cfg.PaperMakerFee.String(), "0.001"},
+		{"PaperTakerFee", cfg.PaperTakerFee.String(), "0.001"},
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Errorf("%s = %s, want %s", c.name, c.got, c.want)
+		}
+	}
+	if cfg.PaperSlippageBps != 5 {
+		t.Errorf("PaperSlippageBps = %d, want 5", cfg.PaperSlippageBps)
+	}
+	if cfg.PaperPriceStaleAfter != 10*time.Second {
+		t.Errorf("PaperPriceStaleAfter = %v, want 10s", cfg.PaperPriceStaleAfter)
+	}
+	if cfg.PaperMaxOpenOrders != 50 {
+		t.Errorf("PaperMaxOpenOrders = %d, want 50", cfg.PaperMaxOpenOrders)
+	}
+}
+
+func TestPaperTradingSettingsValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		key     string
+		raw     string
+		wantErr bool
+	}{
+		{name: "zero fee is allowed", key: "PAPER_TAKER_FEE", raw: "0"},
+		{name: "a percentage written as a fraction", key: "PAPER_MAKER_FEE", raw: "0.00075"},
+		{name: "a percentage written as a percent is refused", key: "PAPER_TAKER_FEE", raw: "0.1", wantErr: true},
+		{name: "a negative fee is refused", key: "PAPER_MAKER_FEE", raw: "-0.001", wantErr: true},
+		{name: "a fee must be a number", key: "PAPER_MAKER_FEE", raw: "cheap", wantErr: true},
+		{name: "zero slippage is allowed", key: "PAPER_SLIPPAGE_BPS", raw: "0"},
+		{name: "slippage above 10% is refused", key: "PAPER_SLIPPAGE_BPS", raw: "1001", wantErr: true},
+		{name: "a zero starting balance is refused", key: "PAPER_STARTING_BALANCE", raw: "0", wantErr: true},
+		{name: "a custom starting balance", key: "PAPER_STARTING_BALANCE", raw: "2500.50"},
+		{name: "a stale window must be a duration", key: "PAPER_PRICE_STALE_AFTER", raw: "10", wantErr: true},
+		{name: "zero open orders is refused", key: "PAPER_MAX_OPEN_ORDERS", raw: "0", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setValid(t)
+			t.Setenv(tt.key, tt.raw)
+
+			_, err := config.Load("api")
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("Load() = nil error for %s=%q, want a refusal", tt.key, tt.raw)
+				}
+				if !strings.Contains(err.Error(), tt.key) {
+					t.Errorf("error does not name %s: %v", tt.key, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() = %v, want no error", err)
+			}
+		})
+	}
+}

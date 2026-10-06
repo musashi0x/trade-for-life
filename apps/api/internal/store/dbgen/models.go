@@ -6,6 +6,7 @@ package dbgen
 
 import (
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/shopspring/decimal"
 )
 
 type Alert struct {
@@ -26,6 +27,82 @@ type Alert struct {
 	SuppressedReason *string
 	CycleID          *string
 	ReadAt           pgtype.Timestamptz
+}
+
+type PaperAccount struct {
+	ID              pgtype.UUID
+	ClerkUserID     string
+	Epoch           int32
+	StartingBalance decimal.Decimal
+	CreatedAt       pgtype.Timestamptz
+	UpdatedAt       pgtype.Timestamptz
+}
+
+type PaperActivity struct {
+	Seq       int64
+	AccountID pgtype.UUID
+	Epoch     int32
+	Type      string
+	OrderID   pgtype.UUID
+	FillID    pgtype.UUID
+	CreatedAt pgtype.Timestamptz
+}
+
+type PaperBalance struct {
+	AccountID pgtype.UUID
+	Asset     string
+	Free      decimal.Decimal
+	Locked    decimal.Decimal
+}
+
+type PaperEquitySnapshot struct {
+	AccountID pgtype.UUID
+	Epoch     int32
+	TakenAt   pgtype.Timestamptz
+	Equity    decimal.Decimal
+}
+
+type PaperFill struct {
+	ID             pgtype.UUID
+	OrderID        pgtype.UUID
+	AccountID      pgtype.UUID
+	Epoch          int32
+	Price          decimal.Decimal
+	Quantity       decimal.Decimal
+	QuoteAmount    decimal.Decimal
+	Fee            decimal.Decimal
+	FeeRate        decimal.Decimal
+	Liquidity      string
+	ReferencePrice decimal.Decimal
+	ReferenceTime  int64
+	FilledAt       pgtype.Timestamptz
+}
+
+type PaperOrder struct {
+	ID                pgtype.UUID
+	AccountID         pgtype.UUID
+	Epoch             int32
+	ClientOrderID     string
+	Symbol            string
+	Side              string
+	Type              string
+	Price             decimal.NullDecimal
+	Quantity          decimal.Decimal
+	QuoteQuantity     decimal.NullDecimal
+	Status            string
+	CancelReason      *string
+	LockedAsset       *string
+	LockedAmount      decimal.Decimal
+	AcceptedAt        pgtype.Timestamptz
+	AcceptedPriceTime int64
+	UpdatedAt         pgtype.Timestamptz
+}
+
+type PaperPosition struct {
+	AccountID   pgtype.UUID
+	Asset       string
+	AvgCost     decimal.Decimal
+	RealizedPnl decimal.Decimal
 }
 
 type ScanResult struct {
@@ -51,6 +128,11 @@ type Symbol struct {
 	PriceChangePercent24h float64
 	Eligible              bool
 	UpdatedAt             pgtype.Timestamptz
+	TickSize              decimal.NullDecimal
+	StepSize              decimal.NullDecimal
+	MinQty                decimal.NullDecimal
+	MaxQty                decimal.NullDecimal
+	MinNotional           decimal.NullDecimal
 }
 
 type TelegramLink struct {

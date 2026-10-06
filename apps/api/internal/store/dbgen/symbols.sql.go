@@ -22,7 +22,7 @@ func (q *Queries) CountEligibleSymbols(ctx context.Context) (int64, error) {
 
 const getSymbol = `-- name: GetSymbol :one
 
-SELECT symbol, base_asset, quote_asset, quote_volume_24h, last_price, price_change_percent_24h, eligible, updated_at FROM symbols WHERE symbol = $1
+SELECT symbol, base_asset, quote_asset, quote_volume_24h, last_price, price_change_percent_24h, eligible, updated_at, tick_size, step_size, min_qty, max_qty, min_notional FROM symbols WHERE symbol = $1
 `
 
 // Queries for the shared symbol universe.
@@ -42,6 +42,11 @@ func (q *Queries) GetSymbol(ctx context.Context, symbol string) (Symbol, error) 
 		&i.PriceChangePercent24h,
 		&i.Eligible,
 		&i.UpdatedAt,
+		&i.TickSize,
+		&i.StepSize,
+		&i.MinQty,
+		&i.MaxQty,
+		&i.MinNotional,
 	)
 	return i, err
 }
@@ -91,7 +96,7 @@ func (q *Queries) ListEligibleAmong(ctx context.Context, symbols []string) ([]st
 }
 
 const listEligibleSymbols = `-- name: ListEligibleSymbols :many
-SELECT symbol, base_asset, quote_asset, quote_volume_24h, last_price, price_change_percent_24h, eligible, updated_at
+SELECT symbol, base_asset, quote_asset, quote_volume_24h, last_price, price_change_percent_24h, eligible, updated_at, tick_size, step_size, min_qty, max_qty, min_notional
 FROM symbols
 WHERE eligible
   AND quote_volume_24h >= $1
@@ -122,6 +127,11 @@ func (q *Queries) ListEligibleSymbols(ctx context.Context, arg ListEligibleSymbo
 			&i.PriceChangePercent24h,
 			&i.Eligible,
 			&i.UpdatedAt,
+			&i.TickSize,
+			&i.StepSize,
+			&i.MinQty,
+			&i.MaxQty,
+			&i.MinNotional,
 		); err != nil {
 			return nil, err
 		}

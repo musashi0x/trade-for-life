@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/shopspring/decimal"
+
 	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
 )
@@ -63,6 +65,18 @@ const DefaultAlertRetentionDays = 30
 // that a list curated last weekend is still there, short enough that a symbol added once and
 // forgotten stops costing a stream subscription.
 const RecommendedWatchlistRetention = 7 * 24 * time.Hour
+
+// Paper trading defaults. Fees match Binance's base spot tier (0.1% maker and taker) so a
+// result on paper is comparable to what the same trades would have cost without a BNB
+// discount. Slippage pads the gap between the sampled last price and the price a real market
+// order would get from the book; five basis points is about the spread of a liquid USDT pair.
+const (
+	DefaultPaperStartingBalance = "10000"
+	DefaultPaperFeeRate         = "0.001"
+	DefaultPaperSlippageBps     = 5
+	DefaultPaperPriceStaleAfter = 10 * time.Second
+	DefaultPaperMaxOpenOrders   = 50
+)
 
 // Config is the fully validated configuration for either binary.
 type Config struct {
@@ -158,6 +172,22 @@ type Config struct {
 	// how a rollout verifies the detection rate against the live market before any user
 	// receives a notification.
 	CrossoverEnabled bool
+
+	// PaperTradingEnabled gates simulated trading in both binaries. Off, the API does not
+	// mount /v1/paper and the worker builds neither the price feed nor the matcher, so the
+	// feature costs nothing until a deployment opts in.
+	//
+	// The remaining Paper* settings are server policy, never client input: a fee or slippage
+	// a caller could choose would make every result on paper meaningless.
+	PaperTradingEnabled  bool
+	PaperStartingBalance decimal.Decimal
+	PaperMakerFee        decimal.Decimal
+	PaperTakerFee        decimal.Decimal
+	PaperSlippageBps     int
+	// PaperPriceStaleAfter is how old a sampled price may be before a market order refuses to
+	// fill against it.
+	PaperPriceStaleAfter time.Duration
+	PaperMaxOpenOrders   int
 }
 
 // AuthEnabled reports whether the authenticated endpoints can be served.
@@ -207,6 +237,13 @@ func (c *Config) LogValue() slog.Value {
 		slog.String("telegram_bot_username", c.TelegramBotUsername),
 		slog.Int("telegram_dispatch_rate_per_sec", c.TelegramDispatchRatePerSecond),
 		slog.Bool("crossover_enabled", c.CrossoverEnabled),
+		slog.Bool("paper_trading_enabled", c.PaperTradingEnabled),
+		slog.String("paper_starting_balance", c.PaperStartingBalance.String()),
+		slog.String("paper_maker_fee", c.PaperMakerFee.String()),
+		slog.String("paper_taker_fee", c.PaperTakerFee.String()),
+		slog.Int("paper_slippage_bps", c.PaperSlippageBps),
+		slog.Int64("paper_price_stale_after_ms", c.PaperPriceStaleAfter.Milliseconds()),
+		slog.Int("paper_max_open_orders", c.PaperMaxOpenOrders),
 	)
 }
 
@@ -341,6 +378,47 @@ func Load(service string) (*Config, error) {
 	// deployment opts in. It is read by cmd/worker only; the API and the dispatcher ignore
 	// it.
 	cfg.CrossoverEnabled = strings.EqualFold(os.Getenv("CROSSOVER_ENABLED"), "true")
+
+	// Paper trading. Every setting has a working default, and the values are validated even
+	// with the flag off so a bad setting surfaces at deploy time rather than the day the flag
+	// is flipped.
+	cfg.PaperTradingEnabled = strings.EqualFold(os.Getenv("PAPER_TRADING_ENABLED"), "true")
+
+	cfg.PaperStartingBalance, err = decimalInRange(
+		"PAPER_STARTING_BALANCE", DefaultPaperStartingBalance, decimal.Zero, false, decimal.New(1, 12))
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+
+	// A fee is a fraction, so 0.1% is written 0.001. The 5% ceiling exists to catch someone
+	// writing the percentage instead, which would otherwise quietly charge 10% per trade.
+	maxFee := decimal.RequireFromString("0.05")
+	cfg.PaperMakerFee, err = decimalInRange("PAPER_MAKER_FEE", DefaultPaperFeeRate, decimal.Zero, true, maxFee)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+	cfg.PaperTakerFee, err = decimalInRange("PAPER_TAKER_FEE", DefaultPaperFeeRate, decimal.Zero, true, maxFee)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+
+	cfg.PaperSlippageBps, err = intInRange("PAPER_SLIPPAGE_BPS", DefaultPaperSlippageBps, 0, 1000)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+
+	cfg.PaperPriceStaleAfter, err = optionalDuration("PAPER_PRICE_STALE_AFTER")
+	switch {
+	case err != nil:
+		problems = append(problems, err.Error())
+	case cfg.PaperPriceStaleAfter == 0:
+		cfg.PaperPriceStaleAfter = DefaultPaperPriceStaleAfter
+	}
+
+	cfg.PaperMaxOpenOrders, err = positiveInt("PAPER_MAX_OPEN_ORDERS", DefaultPaperMaxOpenOrders)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
 
 	cfg.ClerkSecretKey = os.Getenv("CLERK_SECRET_KEY")
 	cfg.ClerkAuthorizedParties = csvList("CLERK_AUTHORIZED_PARTIES")
@@ -498,6 +576,41 @@ func optionalDuration(key string) (time.Duration, error) {
 	}
 	if value < 0 {
 		return 0, fmt.Errorf("%s must not be negative, got %q", key, raw)
+	}
+	return value, nil
+}
+
+// decimalInRange reads an optional decimal bounded below by min (inclusive when
+// minInclusive) and above by max (inclusive).
+func decimalInRange(
+	key, fallback string, minimum decimal.Decimal, minInclusive bool, maximum decimal.Decimal,
+) (decimal.Decimal, error) {
+	raw := getenvDefault(key, fallback)
+	value, err := decimal.NewFromString(strings.TrimSpace(raw))
+	if err != nil {
+		return decimal.Zero, fmt.Errorf("%s must be a decimal number, got %q", key, raw)
+	}
+	belowMin := value.LessThan(minimum) || (!minInclusive && value.Equal(minimum))
+	if belowMin || value.GreaterThan(maximum) {
+		bound := ">"
+		if minInclusive {
+			bound = ">="
+		}
+		return decimal.Zero, fmt.Errorf("%s must be %s %s and <= %s, got %q", key, bound, minimum, maximum, raw)
+	}
+	return value, nil
+}
+
+// intInRange reads an optional integer within [minimum, maximum]. Unlike positiveInt it
+// accepts zero when the range does, because zero slippage is a legitimate setting.
+func intInRange(key string, fallback, minimum, maximum int) (int, error) {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < minimum || value > maximum {
+		return 0, fmt.Errorf("%s must be an integer between %d and %d, got %q", key, minimum, maximum, raw)
 	}
 	return value, nil
 }

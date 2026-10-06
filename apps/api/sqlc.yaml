@@ -19,3 +19,11 @@ sql:
           # infer something that invites accidental timezone handling.
           - column: alerts.candle_open_time
             go_type: int64
+          # Money and quantities (paper trading, symbol filters) are exact decimals. NUMERIC is
+          # used only where float rounding would be a bug, so the override is safe to apply to
+          # the type as a whole; DOUBLE PRECISION columns keep mapping to float64.
+          - db_type: pg_catalog.numeric
+            go_type: github.com/shopspring/decimal.Decimal
+          - db_type: pg_catalog.numeric
+            nullable: true
+            go_type: github.com/shopspring/decimal.NullDecimal
