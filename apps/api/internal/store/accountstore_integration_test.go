@@ -25,7 +25,9 @@ func TestAccountStore_EnsureUserSettings(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unreachable: %v", err)
 	}
-	defer pool.Close()
+	// A cleanup rather than a defer: cleanups run after the test function returns, so a
+	// deferred Close would shut the pool before the user_settings cleanup could delete the row.
+	t.Cleanup(pool.Close)
 	if err := pool.Ping(context.Background()); err != nil {
 		t.Skipf("postgres ping failed: %v", err)
 	}
@@ -92,7 +94,9 @@ func TestAccountStore_EnsureUserSettings_AllowsLinkInsert(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unreachable: %v", err)
 	}
-	defer pool.Close()
+	// A cleanup rather than a defer: cleanups run after the test function returns, so a
+	// deferred Close would shut the pool before the user_settings cleanup could delete the row.
+	t.Cleanup(pool.Close)
 	if err := pool.Ping(context.Background()); err != nil {
 		t.Skipf("postgres ping failed: %v", err)
 	}
