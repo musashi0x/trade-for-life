@@ -5,8 +5,9 @@
 // setState calls are guarded and non-cascading.
 /* eslint-disable react-hooks/set-state-in-effect */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { useAuth } from '@clerk/nextjs';
 import type {
   PaperAccount,
@@ -14,54 +15,98 @@ import type {
   PaperEquityPoint,
   PaperFill,
   PaperOrder,
+  Timeframe,
 } from '@trade-for-life/contracts';
-import { EquitySparkline } from '@/components/paper/EquitySparkline';
-import { OrderTicket } from '@/components/paper/OrderTicket';
-import {
-  BalancesTable,
-  FillsTable,
-  OpenOrdersTable,
-  PositionsTable,
-} from '@/components/paper/PaperTables';
-import { Skeleton } from '@/components/ui/Skeleton';
+import { BottomTabs } from '@/components/trade/BottomTabs';
+import { ChartPanel } from '@/components/trade/ChartPanel';
+import { OrderBook } from '@/components/trade/OrderBook';
+import { OrderPanel, type OrderPanelHandle } from '@/components/trade/OrderPanel';
+import { PairHeader } from '@/components/trade/PairHeader';
+import { RecentTrades } from '@/components/trade/RecentTrades';
+import { SymbolPicker } from '@/components/trade/SymbolPicker';
+import { TopUpDialog } from '@/components/trade/TopUpDialog';
+import { TradeLayout } from '@/components/trade/TradeLayout';
+import { useMarketDataClient } from '@/hooks/useMarketDataClient';
+import { useMarketStream } from '@/hooks/useMarketStream';
 import { usePaperActivity } from '@/hooks/usePaperActivity';
 import { usePaperClient } from '@/hooks/usePaperClient';
+import { useSymbolRules } from '@/hooks/useSymbolRules';
+import { useUniverse } from '@/hooks/useUniverse';
 import { ApiError } from '@/lib/api/marketData';
-import { formatQuote } from '@/lib/paper/decimal';
 import { describePaperError } from '@/lib/paper/errors';
+import { baseOf } from '@/lib/trade/display';
 
 /** The label the product promises on this page; kept verbatim. */
 const SIMULATED_LABEL = 'Simulated — fills use 1-second price samples';
 
+const DEFAULT_SYMBOL = 'BTCUSDT';
+const DEFAULT_INTERVAL: Timeframe = '15m';
+const SYMBOL_PARAM = /^[A-Z0-9]{2,20}$/;
+
 type Availability = 'loading' | 'ready' | 'disabled' | 'failed';
 
-const BUTTON =
-  'rounded border border-[var(--color-border-subtle)] px-3 py-1.5 text-sm hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] disabled:opacity-50';
+/** `?symbol=` normalised; anything that cannot be a Binance symbol falls back to BTCUSDT. */
+function symbolFrom(param: string | null): string {
+  const s = (param ?? '').trim().toUpperCase();
+  return SYMBOL_PARAM.test(s) ? s : DEFAULT_SYMBOL;
+}
 
 /**
- * Paper trading: simulated Binance spot orders against live prices with virtual USDT.
+ * Paper trading: a Binance-style spot workspace for one pair at a time, simulated against live
+ * prices with virtual USDT.
  *
- * Server state is the source of truth. The page loads account, open orders, fills and the
- * equity series, then polls the activity feed and refetches whenever an entry arrives, so a
- * limit order that fills while the tab is open shows up without a click. A 404 from the
- * account endpoint means the API has the feature switched off (the route is not mounted),
- * which is a state to explain rather than an error to show.
+ * The pair lives in the URL (`/paper?symbol=ETHUSDT`) so the scanner can link straight to it.
+ * Wrapped in Suspense because the URL is read on the client with `useSearchParams`, which a
+ * statically rendered route must bail out of.
  */
 export default function PaperTradingPage() {
+  return (
+    <Suspense fallback={null}>
+      <PaperWorkspace />
+    </Suspense>
+  );
+}
+
+/**
+ * Server state is the source of truth. The page loads the account, open orders, order history,
+ * fills and the PnL series, then polls the activity feed and refetches whenever an entry
+ * arrives, so a limit order that fills in the worker shows up without a click. A 404 from the
+ * account endpoint means the API has the feature switched off (the route is not mounted),
+ * which is a state to explain rather than an error to show.
+ *
+ * Market data (book, tape, ticker, forming candle) comes from the live stream and never blocks
+ * trading: with the stream off or stale the panels say so and the forms keep working.
+ */
+function PaperWorkspace() {
   const { isLoaded, isSignedIn, userId } = useAuth();
+  const router = useRouter();
+  const symbol = symbolFrom(useSearchParams().get('symbol'));
+  const [chartInterval, setChartInterval] = useState<Timeframe>(DEFAULT_INTERVAL);
+
   const client = usePaperClient();
+  const marketClient = useMarketDataClient();
+  const universe = useUniverse(marketClient);
+  const { rules, status: rulesStatus } = useSymbolRules(client, symbol);
 
   const [availability, setAvailability] = useState<Availability>('loading');
   const [account, setAccount] = useState<PaperAccount | null>(null);
   const [orders, setOrders] = useState<PaperOrder[]>([]);
+  const [history, setHistory] = useState<PaperOrder[]>([]);
+  const [historyCursor, setHistoryCursor] = useState<string | null>(null);
+  const [loadingMoreHistory, setLoadingMoreHistory] = useState(false);
   const [fills, setFills] = useState<PaperFill[]>([]);
   const [fillsCursor, setFillsCursor] = useState<string | null>(null);
   const [loadingMoreFills, setLoadingMoreFills] = useState(false);
   const [equity, setEquity] = useState<PaperEquityPoint[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [cancelingId, setCancelingId] = useState<string | null>(null);
-  const [confirmingReset, setConfirmingReset] = useState(false);
-  const [resetting, setResetting] = useState(false);
+
+  const store = useMarketStream({
+    symbol,
+    interval: chartInterval,
+    enabled: isLoaded === true && isSignedIn === true && availability !== 'disabled',
+  });
+  const orderPanel = useRef<OrderPanelHandle>(null);
 
   // Overlapping refreshes (a placement, then the activity poll it triggers) can finish out
   // of order; only the newest one is allowed to write state.
@@ -80,14 +125,17 @@ export default function PaperTradingPage() {
     if (!client) return;
     const mine = (refreshSeq.current += 1);
     try {
-      const [acct, open, recentFills] = await Promise.all([
+      const [acct, open, all, recentFills] = await Promise.all([
         client.getAccount(),
         client.listOrders({ status: 'open' }),
+        client.listOrders({ status: 'all' }),
         client.listFills(),
       ]);
       if (mine !== refreshSeq.current) return;
       setAccount(acct);
       setOrders(open.orders);
+      setHistory(all.orders);
+      setHistoryCursor(all.nextCursor);
       setFills(recentFills.fills);
       setFillsCursor(recentFills.nextCursor);
       setAvailability('ready');
@@ -116,8 +164,14 @@ export default function PaperTradingPage() {
 
   const onActivity = useCallback(
     (entries: PaperActivityEntry[]) => {
+      // Every entry refetches: a fill, a cancel, a stop triggering (ORDER_TRIGGERED, which
+      // flips it to working) and the losing OCO leg expiring (ORDER_EXPIRED) all move orders
+      // between Open orders and the histories.
       void refresh();
-      if (entries.some((e) => e.type === 'ACCOUNT_RESET')) void refreshEquity();
+      // A reset restarts the curve and a top-up moves equity (not PnL); both redraw it.
+      if (entries.some((e) => e.type === 'ACCOUNT_RESET' || e.type === 'ACCOUNT_DEPOSIT')) {
+        void refreshEquity();
+      }
     },
     [refresh, refreshEquity],
   );
@@ -147,6 +201,23 @@ export default function PaperTradingPage() {
     [client, refresh],
   );
 
+  const handleCancelList = useCallback(
+    async (listId: string) => {
+      if (!client) return;
+      setCancelingId(listId);
+      setError(null);
+      try {
+        await client.cancelOrderList(listId);
+      } catch (err) {
+        setError(describePaperError(err));
+      } finally {
+        setCancelingId(null);
+        void refresh();
+      }
+    },
+    [client, refresh],
+  );
+
   const handleLoadMoreFills = useCallback(async () => {
     if (!client || !fillsCursor) return;
     setLoadingMoreFills(true);
@@ -161,253 +232,210 @@ export default function PaperTradingPage() {
     }
   }, [client, fillsCursor]);
 
-  const handleReset = useCallback(async () => {
-    if (!client) return;
-    setResetting(true);
-    setError(null);
+  const handleLoadMoreHistory = useCallback(async () => {
+    if (!client || !historyCursor) return;
+    setLoadingMoreHistory(true);
     try {
-      await client.resetAccount();
-      setConfirmingReset(false);
-      await Promise.all([refresh(), refreshEquity()]);
+      const next = await client.listOrders({ status: 'all', cursor: historyCursor });
+      setHistory((prev) => [...prev, ...next.orders]);
+      setHistoryCursor(next.nextCursor);
     } catch (err) {
       setError(describePaperError(err));
     } finally {
-      setResetting(false);
+      setLoadingMoreHistory(false);
+    }
+  }, [client, historyCursor]);
+
+  const handleReset = useCallback(async (): Promise<string | null> => {
+    if (!client) return 'Not signed in.';
+    try {
+      await client.resetAccount();
+      await Promise.all([refresh(), refreshEquity()]);
+      return null;
+    } catch (err) {
+      return describePaperError(err);
     }
   }, [client, refresh, refreshEquity]);
 
+  const handleDeposited = useCallback(() => {
+    void refresh();
+    void refreshEquity();
+  }, [refresh, refreshEquity]);
+
+  const handlePlaced = useCallback(() => void refresh(), [refresh]);
+
+  const handlePickPrice = useCallback((price: string) => {
+    orderPanel.current?.applyPrice(price);
+  }, []);
+
+  const selectSymbol = useCallback(
+    (next: string) => router.replace(`/paper?symbol=${encodeURIComponent(next)}`, { scroll: false }),
+    [router],
+  );
+
+  if (availability === 'disabled') return <NotEnabled />;
+
+  const info = universe.bySymbol.get(symbol);
+  const baseAsset = rules?.baseAsset ?? info?.baseAsset ?? baseOf(symbol);
+  const quoteAsset = rules?.quoteAsset ?? info?.quoteAsset ?? 'USDT';
+  const tickSize = rules?.tickSize ?? null;
+  const stepSize = rules?.stepSize ?? null;
   const loading = !isLoaded || availability === 'loading';
 
   return (
-    <main className="h-full min-h-0 overflow-y-auto">
-      <div className="mx-auto max-w-6xl px-4 pb-16 pt-6 sm:px-6">
-        <Link
-          href="/"
-          className="inline-flex items-center gap-1.5 rounded text-sm text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+    <TradeLayout
+      header={
+        <PairHeader
+          store={store}
+          info={info}
+          baseAsset={baseAsset}
+          tickSize={tickSize}
+          picker={
+            <div className="flex items-center gap-1">
+              <Link
+                href="/"
+                aria-label="Back to the scanner"
+                className="rounded p-1 text-[var(--color-text-dim)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+              >
+                <svg aria-hidden="true" viewBox="0 0 16 16" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.75">
+                  <path d="M10 3 5 8l5 5" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </Link>
+              <SymbolPicker
+                symbol={symbol}
+                baseAsset={baseAsset}
+                quoteAsset={quoteAsset}
+                universe={universe.symbols}
+                universeStatus={universe.status}
+                onSelect={selectSymbol}
+              />
+            </div>
+          }
         >
-          <svg
-            aria-hidden="true"
-            viewBox="0 0 16 16"
-            className="h-3.5 w-3.5"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.75"
-          >
-            <path d="M10 3 5 8l5 5" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-          Scanner
-        </Link>
-
-        <header className="mt-5 flex flex-wrap items-start justify-between gap-4 border-b border-[var(--color-border-subtle)] pb-6">
-          <div className="max-w-2xl">
-            <h1 className="text-[1.75rem] font-semibold leading-tight tracking-[-0.01em] text-[var(--color-text-primary)]">
-              Paper trading
-            </h1>
-            <p className="mt-2 text-[0.9375rem] leading-relaxed text-[var(--color-text-secondary)]">
-              Try a signal with virtual USDT. Orders are matched by our own simulator against live
-              Binance spot prices; nothing is ever sent to an exchange.
-            </p>
-          </div>
           <span
             data-testid="simulated-label"
-            className="inline-flex items-center gap-2 rounded-full border border-[var(--color-warn-border)] bg-[var(--color-warn-bg)] px-3 py-1.5 text-sm font-medium text-[var(--color-warn)]"
+            className="inline-flex items-center rounded-full border border-[var(--color-warn-border)] bg-[var(--color-warn-bg)] px-2.5 py-1 text-[12px] font-medium text-[var(--color-warn)]"
           >
             {SIMULATED_LABEL}
           </span>
-        </header>
-
-        {error && (
+          <TopUpDialog account={account} client={client} onDeposited={handleDeposited} />
+        </PairHeader>
+      }
+      notice={
+        error ? (
           <div
             role="alert"
-            className="mt-6 flex items-start justify-between gap-3 rounded-md border border-[color-mix(in_srgb,var(--color-down)_45%,transparent)] bg-[color-mix(in_srgb,var(--color-down)_10%,var(--color-surface))] px-4 py-3 text-sm text-[var(--color-text-primary)]"
+            className="flex shrink-0 items-start justify-between gap-3 border-l-2 border-[var(--color-ask)] bg-[var(--color-desk-panel)] px-3 py-2 text-[13px] text-[var(--color-text-primary)]"
           >
             <span>{error}</span>
-            <button
-              type="button"
-              onClick={() => setError(null)}
-              className="shrink-0 rounded text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
-            >
-              Dismiss
-            </button>
+            <span className="flex shrink-0 gap-3">
+              {availability === 'failed' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void refresh();
+                    void refreshEquity();
+                  }}
+                  className="rounded text-[var(--color-accent)] hover:text-[var(--color-accent-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+                >
+                  Retry
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setError(null)}
+                className="rounded text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+              >
+                Dismiss
+              </button>
+            </span>
           </div>
-        )}
-
-        {availability === 'disabled' ? (
-          <NotEnabled />
-        ) : availability === 'failed' ? (
-          <div className="mt-8">
-            <button
-              type="button"
-              className={BUTTON}
-              onClick={() => {
-                void refresh();
-                void refreshEquity();
-              }}
-            >
-              Retry
-            </button>
-          </div>
-        ) : (
-          <div className="mt-8 grid gap-10 lg:grid-cols-[minmax(0,1fr)_20rem] lg:gap-12">
-            <div className="min-w-0 space-y-10">
-              <section aria-labelledby="pt-equity">
-                <SectionHeading id="pt-equity" title="Equity" />
-                {loading || !account ? (
-                  <Skeleton className="h-36" />
-                ) : (
-                  <>
-                    <p className="mb-3 flex flex-wrap items-baseline gap-x-3 gap-y-1">
-                      <span className="text-3xl font-semibold tabular-nums text-[var(--color-text-primary)]">
-                        {formatQuote(account.equity)}
-                      </span>
-                      <span className="text-sm text-[var(--color-text-muted)]">USDT</span>
-                      {account.equityStale && (
-                        <span
-                          title="At least one holding was valued with a price older than the staleness limit."
-                          className="rounded border border-[var(--color-warn-border)] bg-[var(--color-warn-bg)] px-1.5 text-xs text-[var(--color-warn)]"
-                        >
-                          includes stale prices
-                        </span>
-                      )}
-                      <span className="text-sm text-[var(--color-text-dim)]">
-                        Started with {formatQuote(account.startingBalance)} USDT
-                      </span>
-                    </p>
-                    <EquitySparkline points={equity} />
-                  </>
-                )}
-              </section>
-
-              <section aria-labelledby="pt-positions">
-                <SectionHeading id="pt-positions" title="Positions" />
-                {loading || !account ? (
-                  <Skeleton className="h-24" />
-                ) : (
-                  <PositionsTable positions={account.positions} />
-                )}
-              </section>
-
-              <section aria-labelledby="pt-orders">
-                <SectionHeading
-                  id="pt-orders"
-                  title="Open orders"
-                  aside={account ? `${account.openOrderCount} open` : undefined}
-                />
-                {loading ? (
-                  <Skeleton className="h-24" />
-                ) : (
-                  <OpenOrdersTable
-                    orders={orders}
-                    cancelingId={cancelingId}
-                    onCancel={handleCancel}
-                  />
-                )}
-              </section>
-
-              <section aria-labelledby="pt-fills">
-                <SectionHeading id="pt-fills" title="Fill history" />
-                {loading ? (
-                  <Skeleton className="h-32" />
-                ) : (
-                  <FillsTable
-                    fills={fills}
-                    hasMore={fillsCursor !== null}
-                    loadingMore={loadingMoreFills}
-                    onLoadMore={handleLoadMoreFills}
-                  />
-                )}
-              </section>
-
-              <section aria-labelledby="pt-balances">
-                <SectionHeading id="pt-balances" title="Balances" />
-                {loading || !account ? (
-                  <Skeleton className="h-20" />
-                ) : (
-                  <BalancesTable balances={account.balances} />
-                )}
-              </section>
-            </div>
-
-            <aside className="space-y-8 lg:sticky lg:top-6 lg:self-start">
-              <section aria-labelledby="pt-ticket">
-                <SectionHeading id="pt-ticket" title="Order ticket" />
-                <OrderTicket client={client} onPlaced={() => void refresh()} />
-              </section>
-
-              <section aria-labelledby="pt-reset">
-                <SectionHeading id="pt-reset" title="Reset account" />
-                {confirmingReset ? (
-                  <div
-                    role="alertdialog"
-                    aria-label="Confirm account reset"
-                    className="rounded-md border border-[var(--color-warn-border)] bg-[var(--color-warn-bg)] p-3 text-sm"
-                  >
-                    <p className="text-[var(--color-text-primary)]">
-                      This cancels every open order, clears positions and fill history, and restores{' '}
-                      {account
-                        ? `${formatQuote(account.startingBalance)} USDT`
-                        : 'the starting balance'}
-                      . It cannot be undone.
-                    </p>
-                    <div className="mt-3 flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void handleReset()}
-                        disabled={resetting}
-                        className="rounded bg-[var(--color-down)] px-3 py-1.5 text-sm font-semibold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] disabled:opacity-50"
-                      >
-                        {resetting ? 'Resetting…' : 'Yes, reset account'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmingReset(false)}
-                        disabled={resetting}
-                        className={BUTTON}
-                      >
-                        Keep my account
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => setConfirmingReset(true)}
-                    disabled={!account}
-                    className={BUTTON}
-                  >
-                    Reset account…
-                  </button>
-                )}
-              </section>
-            </aside>
-          </div>
-        )}
-      </div>
-    </main>
+        ) : null
+      }
+      chart={
+        <ChartPanel
+          client={marketClient}
+          store={store}
+          symbol={symbol}
+          interval={chartInterval}
+          onIntervalChange={setChartInterval}
+          tickSize={tickSize}
+        />
+      }
+      book={
+        <OrderBook store={store} tickSize={tickSize} stepSize={stepSize} onPickPrice={handlePickPrice} />
+      }
+      trades={<RecentTrades store={store} tickSize={tickSize} stepSize={stepSize} />}
+      orders={
+        <OrderPanel
+          key={symbol}
+          ref={orderPanel}
+          store={store}
+          symbol={symbol}
+          baseAsset={baseAsset}
+          quoteAsset={quoteAsset}
+          rules={rules}
+          rulesStatus={rulesStatus}
+          account={account}
+          fallbackPrice={info ? info.lastPrice.toFixed(8) : null}
+          client={client}
+          onPlaced={handlePlaced}
+        />
+      }
+      dock={
+        <BottomTabs
+          loading={loading}
+          account={account}
+          openOrders={orders}
+          cancelingId={cancelingId}
+          onCancel={handleCancel}
+          onCancelList={handleCancelList}
+          history={{
+            items: history,
+            hasMore: historyCursor !== null,
+            loadingMore: loadingMoreHistory,
+            onLoadMore: handleLoadMoreHistory,
+          }}
+          fills={{
+            items: fills,
+            hasMore: fillsCursor !== null,
+            loadingMore: loadingMoreFills,
+            onLoadMore: handleLoadMoreFills,
+          }}
+          equity={equity}
+          onReset={handleReset}
+        />
+      }
+    />
   );
 }
 
 function NotEnabled() {
   return (
-    <div className="mt-8 max-w-xl rounded-md border border-[var(--color-border-subtle)] px-5 py-6">
-      <h2 className="text-base font-semibold text-[var(--color-text-primary)]">
-        Paper trading is not enabled
-      </h2>
-      <p className="mt-2 text-sm leading-relaxed text-[var(--color-text-muted)]">
-        This deployment has paper trading switched off. Nothing is wrong with your account. Come
-        back after it has been turned on.
-      </p>
-    </div>
-  );
-}
-
-function SectionHeading({ id, title, aside }: { id: string; title: string; aside?: string }) {
-  return (
-    <div className="mb-4 flex items-baseline justify-between gap-3">
-      <h2 id={id} className="text-base font-semibold text-[var(--color-text-primary)]">
-        {title}
-      </h2>
-      {aside && <span className="text-sm text-[var(--color-text-dim)]">{aside}</span>}
-    </div>
+    <main className="h-full min-h-0 overflow-y-auto">
+      <div className="mx-auto max-w-xl px-4 pb-16 pt-10 sm:px-6">
+        <Link
+          href="/"
+          className="inline-flex items-center gap-1.5 rounded text-sm text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+        >
+          ← Scanner
+        </Link>
+        <div className="mt-6 rounded-md border border-[var(--color-border-subtle)] px-5 py-6">
+          <h1 className="text-base font-semibold text-[var(--color-text-primary)]">
+            Paper trading is not enabled
+          </h1>
+          <p className="mt-2 text-sm leading-relaxed text-[var(--color-text-muted)]">
+            This deployment has paper trading switched off. Nothing is wrong with your account. Come
+            back after it has been turned on.
+          </p>
+          <p
+            data-testid="simulated-label"
+            className="mt-4 inline-flex rounded-full border border-[var(--color-warn-border)] bg-[var(--color-warn-bg)] px-2.5 py-1 text-[12px] font-medium text-[var(--color-warn)]"
+          >
+            {SIMULATED_LABEL}
+          </p>
+        </div>
+      </div>
+    </main>
   );
 }

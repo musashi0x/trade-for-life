@@ -1,13 +1,18 @@
 import { useId } from 'react';
 import type { PaperEquityPoint } from '@trade-for-life/contracts';
-import { formatQuote } from '@/lib/paper/decimal';
+import { decimalSign, formatQuote } from '@/lib/paper/decimal';
 
 const W = 640;
 const H = 140;
 const PAD = 6;
 
 /**
- * Equity over time as a small inline-SVG line.
+ * Profit and loss over time as a small inline-SVG line.
+ *
+ * It plots each snapshot's server-computed `pnl` (equity minus the starting balance minus net
+ * top-ups), not `equity`: a top-up raises equity without being profit, and plotting equity
+ * would draw it as a gain. The line is coloured by the sign of the latest PnL, and a zero line
+ * is drawn when the range crosses it.
  *
  * `Number()` appears here for pixel coordinates only. The values shown as text (first, last,
  * high, low) are the server's strings, picked by comparing coordinates but never recomputed.
@@ -17,13 +22,13 @@ export function EquitySparkline({ points }: { points: readonly PaperEquityPoint[
 
   if (points.length < 2) {
     return (
-      <p className="rounded-md border border-dashed border-[var(--color-border-subtle)] px-4 py-6 text-sm text-[var(--color-text-muted)]">
-        The equity curve appears after the first hourly snapshots. Equity right now is shown above.
+      <p className="px-3 py-6 text-[12px] text-[var(--color-text-dim)]">
+        The PnL curve appears after the first hourly snapshots. Total PnL right now is shown above.
       </p>
     );
   }
 
-  const ys = points.map((p) => Number(p.equity));
+  const ys = points.map((p) => Number(p.pnl));
   let lo = 0;
   let hi = 0;
   ys.forEach((y, i) => {
@@ -35,8 +40,9 @@ export function EquitySparkline({ points }: { points: readonly PaperEquityPoint[
   const x = (i: number) => PAD + (i / (points.length - 1)) * (W - 2 * PAD);
   const y = (v: number) => H - PAD - ((v - min) / span) * (H - 2 * PAD);
   const line = ys.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
-  const rising = ys[ys.length - 1]! >= ys[0]!;
-  const tone = rising ? 'var(--color-up)' : 'var(--color-down)';
+  const last = points[points.length - 1]!;
+  const tone = decimalSign(last.pnl) < 0 ? 'var(--color-down)' : 'var(--color-up)';
+  const zeroInRange = min < 0 && ys[hi]! > 0;
 
   return (
     <figure>
@@ -45,14 +51,26 @@ export function EquitySparkline({ points }: { points: readonly PaperEquityPoint[
         aria-labelledby={titleId}
         viewBox={`0 0 ${W} ${H}`}
         preserveAspectRatio="none"
-        className="h-36 w-full"
+        className="h-28 w-full"
       >
         <title id={titleId}>
-          {`Simulated equity from ${formatQuote(points[0]!.equity)} to ${formatQuote(
-            points[points.length - 1]!.equity,
+          {`Simulated PnL from ${formatQuote(points[0]!.pnl, true)} to ${formatQuote(
+            last.pnl,
+            true,
           )} USDT over ${points.length} snapshots`}
         </title>
         <line x1={PAD} x2={W - PAD} y1={H - PAD} y2={H - PAD} stroke="var(--color-chart-grid)" />
+        {zeroInRange && (
+          <line
+            x1={PAD}
+            x2={W - PAD}
+            y1={y(0)}
+            y2={y(0)}
+            stroke="var(--color-border-strong)"
+            strokeDasharray="4 4"
+            vectorEffect="non-scaling-stroke"
+          />
+        )}
         <polyline
           points={line}
           fill="none"
@@ -63,12 +81,12 @@ export function EquitySparkline({ points }: { points: readonly PaperEquityPoint[
           vectorEffect="non-scaling-stroke"
         />
       </svg>
-      <figcaption className="mt-1 flex flex-wrap justify-between gap-x-4 text-xs text-[var(--color-text-dim)]">
+      <figcaption className="mt-1 flex flex-wrap justify-between gap-x-4 text-[11px] text-[var(--color-text-dim)]">
         <span>{new Date(points[0]!.takenAt).toLocaleDateString()}</span>
         <span>
-          Low {formatQuote(points[lo]!.equity)} · High {formatQuote(points[hi]!.equity)} USDT
+          Low {formatQuote(points[lo]!.pnl, true)} · High {formatQuote(points[hi]!.pnl, true)} USDT
         </span>
-        <span>{new Date(points[points.length - 1]!.takenAt).toLocaleDateString()}</span>
+        <span>{new Date(last.takenAt).toLocaleDateString()}</span>
       </figcaption>
     </figure>
   );
