@@ -42,6 +42,8 @@ const SIMULATED_LABEL = 'Simulated — fills use 1-second price samples';
 const DEFAULT_SYMBOL = 'BTCUSDT';
 const DEFAULT_INTERVAL: Timeframe = '15m';
 const SYMBOL_PARAM = /^[A-Z0-9]{2,20}$/;
+/** How often open orders are refetched while a trailing stop is open (its high/low moves). */
+const TRAILING_REFRESH_MS = 10_000;
 
 type Availability = 'loading' | 'ready' | 'disabled' | 'failed';
 
@@ -175,6 +177,26 @@ function PaperWorkspace() {
     },
     [refresh, refreshEquity],
   );
+
+  // A trailing stop's tracked high or low (`trailingExtreme`) is checkpointed on the server
+  // without an activity entry, so the poller never sees it move. While one is open, refetch the
+  // open orders on a light interval (visible tab only) so "trail … off high" stays current.
+  const hasTrailing = orders.some((o) => o.trailingDelta !== null);
+  useEffect(() => {
+    if (!client || !hasTrailing) return;
+    const id = window.setInterval(async () => {
+      if (document.visibilityState === 'hidden') return;
+      const seq = refreshSeq.current;
+      try {
+        const open = await client.listOrders({ status: 'open' });
+        // A full refresh that started meanwhile carries these orders too, and is newer.
+        if (seq === refreshSeq.current) setOrders(open.orders);
+      } catch {
+        // The next tick or activity poll tries again; a failed refresh says so already.
+      }
+    }, TRAILING_REFRESH_MS);
+    return () => window.clearInterval(id);
+  }, [client, hasTrailing]);
 
   usePaperActivity({
     client,

@@ -1,6 +1,6 @@
 'use client';
 
-import { useImperativeHandle, useState } from 'react';
+import { useId, useImperativeHandle, useState } from 'react';
 import type { PaperAccount, PaperSide, PaperSymbolRules } from '@trade-for-life/contracts';
 import { useMarketSlice } from '@/hooks/useMarketStream';
 import type { SymbolRulesStatus } from '@/hooks/useSymbolRules';
@@ -126,7 +126,7 @@ export function OrderPanel({
             label="Trailing"
             title={
               trailingAllowed
-                ? 'Trail the market by a percentage; the stop field becomes an optional activation price.'
+                ? 'Trail the market by a percentage, starting now or from an optional activation price.'
                 : 'Trailing stops are not allowed for this pair.'
             }
             checked={trailing && trailingAllowed}
@@ -195,6 +195,11 @@ export function OrderPanel({
   );
 }
 
+/**
+ * A form option checkbox. The label is tied to the input by id, and the explanation is the
+ * input's accessible description, so assistive tech announces "Post-only, checkbox" plus what
+ * it does rather than the checkbox's value.
+ */
 function Option({
   label,
   title,
@@ -208,23 +213,29 @@ function Option({
   onChange: (checked: boolean) => void;
   disabled?: boolean;
 }) {
+  const id = useId();
   return (
-    <label
+    <div
       title={title}
-      className={`flex items-center gap-1.5 py-2 text-[12px] ${
-        disabled
-          ? 'cursor-not-allowed text-[var(--color-text-faint)]'
-          : 'cursor-pointer text-[var(--color-text-secondary)]'
+      className={`relative flex items-center gap-1.5 py-2 text-[12px] ${
+        disabled ? 'text-[var(--color-text-faint)]' : 'text-[var(--color-text-secondary)]'
       }`}
     >
       <input
+        id={id}
         type="checkbox"
         checked={checked}
         disabled={disabled}
         onChange={(e) => onChange(e.target.checked)}
-        className="accent-[var(--color-warn)]"
+        aria-describedby={`${id}-why`}
+        className="accent-[var(--color-warn)] disabled:cursor-not-allowed"
       />
-      {label}
-    </label>
+      <label htmlFor={id} className={disabled ? 'cursor-not-allowed' : 'cursor-pointer'}>
+        {label}
+      </label>
+      <span id={`${id}-why`} className="sr-only">
+        {title}
+      </span>
+    </div>
   );
 }

@@ -53,7 +53,7 @@ export interface OrderFormProps {
   tab: Exclude<OrderTab, 'OCO'>;
   /** Limit tab: send `LIMIT_MAKER` instead of `LIMIT`. */
   postOnly: boolean;
-  /** Stop-limit tab: trail by a percentage, with the stop field as an optional activation price. */
+  /** Stop-limit tab: trail by a percentage, with an optional activation price in place of the stop. */
   trailing: boolean;
   symbol: string;
   baseAsset: string;
@@ -85,8 +85,9 @@ export interface OrderFormProps {
  *
  * Stop-limit sends `STOP_LOSS_LIMIT` when the stop is on the protective side of the last price
  * (a SELL stop below it, a BUY stop above it) and `TAKE_PROFIT_LIMIT` otherwise. Trailing sends
- * `trailingDelta` in basis points, typed as a percentage, with the stop field as an optional
- * activation price; without one it trails as a stop-loss from now.
+ * `trailingDelta` in basis points, typed as a percentage, with an optional activation price
+ * (kept apart from the stop price) sent as `stopPrice`; without one it trails as a stop-loss
+ * from now.
  */
 export function OrderForm({
   side,
@@ -109,6 +110,7 @@ export function OrderForm({
   const [qty, setQty] = useState('');
   const [quote, setQuote] = useState('');
   const [stop, setStop] = useState('');
+  const [activation, setActivation] = useState('');
   const [trailPct, setTrailPct] = useState('');
   const [pct, setPct] = useState(0);
   const [submitting, setSubmitting] = useState(false);
@@ -121,6 +123,11 @@ export function OrderForm({
   const isStop = tab === 'STOP_LIMIT';
   const usesQuote = isMarket && isBuy;
   const trails = isStop && trailing;
+  // The trigger field holds the stop price, or with Trailing on the optional activation price.
+  // They are separate values, so switching Trailing on never turns a typed stop into an
+  // activation price the user did not ask for (and switching it off brings the stop back).
+  const trigger = trails ? activation : stop;
+  const setTrigger = trails ? setActivation : setStop;
 
   const tick = rules?.tickSize ?? null;
   const step = rules?.stepSize ?? null;
@@ -130,9 +137,9 @@ export function OrderForm({
 
   // Stop-limit: which stop type, and the trailing distance and its bounds.
   const stopType = isStop
-    ? trails && stop === ''
+    ? trails && trigger === ''
       ? 'STOP_LOSS_LIMIT'
-      : stopOrderType(side, stop, lastPrice)
+      : stopOrderType(side, trigger, lastPrice)
     : null;
   const trailBips = trails ? percentToBips(trailPct) : null;
   const bounds = trails && rules && stopType ? trailingBounds(rules, side, stopType) : null;
@@ -208,16 +215,18 @@ export function OrderForm({
     if (!client || submitting) return;
 
     const sentPrice = isMarket ? '' : snapPrice(price.trim(), tick);
-    const sentStop = isStop && stop.trim() ? snapPrice(stop.trim(), tick) : '';
+    const sentStop = isStop && trigger.trim() ? snapPrice(trigger.trim(), tick) : '';
     const size = usesQuote ? quote.trim() : snapQuantity(qty.trim(), step);
     if (!isMarket) {
       if (!isPositiveDecimal(sentPrice)) return setError('Enter a limit price above zero.');
       if (sentPrice !== price) onPriceChange(sentPrice);
     }
     if (isStop) {
-      if (sentStop && !isPositiveDecimal(sentStop)) return setError('Enter a stop price above zero.');
+      if (sentStop && !isPositiveDecimal(sentStop)) {
+        return setError(trails ? 'Enter an activation price above zero, or leave it empty.' : 'Enter a stop price above zero.');
+      }
       if (!trails && !sentStop) return setError('Enter the stop price that triggers the order.');
-      if (sentStop !== stop) setStop(sentStop);
+      if (sentStop !== trigger) setTrigger(sentStop);
       if (trails && trailBips === null) return setError('Enter the trailing distance as a percentage.');
       if (!type) {
         return setError('Waiting for the last price, which decides stop-loss or take-profit.');
@@ -276,12 +285,12 @@ export function OrderForm({
         <TradeField
           label={trails ? 'Activation' : 'Stop'}
           unit={quoteAsset}
-          value={stop}
+          value={trigger}
           onChange={(raw) => {
             clearMessages();
-            setStop(clampInputDecimals(raw, tickDecimals));
+            setTrigger(clampInputDecimals(raw, tickDecimals));
           }}
-          onBlur={() => stop && setStop(snapPrice(stop, tick))}
+          onBlur={() => trigger && setTrigger(snapPrice(trigger, tick))}
           placeholder={trails ? 'Optional' : '0.00'}
         />
       )}
@@ -350,7 +359,7 @@ export function OrderForm({
         />
       )}
 
-      {isStop && stopType && (stop || trails) && (
+      {isStop && stopType && (trigger || trails) && (
         <FormNote>
           {`Places a ${ORDER_TYPE_LABEL[stopType].toLowerCase()}`}
           {trails && trailBips !== null ? ` trailing ${bipsToPercent(trailBips)}%` : ''}
