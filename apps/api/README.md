@@ -77,6 +77,12 @@ go run ./cmd/telegram-dispatcher  # only with TELEGRAM_ENABLED=true and a bot to
 | `TELEGRAM_BOT_USERNAME`       | no       | —             | The bot's handle without the `@`, used to build the deep link.                               |
 | `TELEGRAM_DISPATCH_RATE_PER_SEC`| no     | `25`          | Process-local ceiling on outbound messages, kept below Telegram's 30/s global limit.         |
 | `CROSSOVER_ENABLED`           | no       | `false`       | Worker only. Runs the EMA7×EMA25 cross+confirm detector that feeds Telegram.                 |
+| `SIGNALS_ENABLED`             | no       | `false`       | Off, `/v1/signals` is not mounted and the worker records nothing. The worker needs `CROSSOVER_ENABLED` too. |
+| `SIGNALS_RETENTION`           | no       | `720h`        | Worker only. How long a recorded signal is kept, as a Go duration (minimum `24h`).          |
+| `NEWS_ENABLED`                | no       | `false`       | Off, `/v1/news` is not mounted and the worker polls no news source.                          |
+| `NEWS_SOURCES`                | no       | all five      | Worker only. Comma list of `binance`, `decrypt`, `bitcoinmagazine`, `coindesk`, `cointelegraph`. |
+| `NEWS_POLL_INTERVAL`          | no       | `5m`          | Worker only. How often the sources are polled, as a Go duration (minimum `1m`).              |
+| `NEWS_RETENTION`              | no       | `720h`        | Worker only. Items published longer ago are skipped and pruned (minimum `24h`).              |
 | `PAPER_TRADING_ENABLED`       | no       | `false`       | Off, `/v1/paper` is not mounted and the worker runs neither the price feed nor the matcher.  |
 | `PAPER_STARTING_BALANCE`      | no       | `10000`       | USDT balance of a new or reset paper account. Must be above zero.                            |
 | `PAPER_MAKER_FEE`             | no       | `0.001`       | Maker fee as a fraction, so 0.1% is `0.001`. At most `0.05`.                                  |

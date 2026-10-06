@@ -242,6 +242,50 @@ Env vars (`internal/config/config.go`): `PAPER_TRADING_ENABLED`, `PAPER_STARTING
 
 Endpoints (all under `/v1/paper`, Clerk-gated): `GET /account`, `POST /account/reset`, `POST /orders`, `GET /orders`, `DELETE /orders/:id`, `GET /fills`, `GET /activity?after=`, `GET /equity`.
 
+### Signals feed (`apps/api/internal/signalapi`)
+
+A public, market-wide feed of confirmed EMA7×EMA25 crossovers, gated by `SIGNALS_ENABLED` (default `false`). Off, `/v1/signals` is not mounted, so the page shows "not enabled", and the worker records nothing.
+
+- **Recording.** `crossover.Publisher` takes an optional `Recorder`, which the worker sets to `store.SignalStore`. `publishOne` records each confirmed cross before publishing it. The two outputs are independent: a DB failure never costs a Telegram alert, and the reverse holds too. Record failures appear as `record_failures` in the `telegram.cross.cycle` summary.
+- **Store.** Table `market_signals` (migration `00006`) is unique on the producer's `event_id`, and the insert is `ON CONFLICT DO NOTHING`. `seq` is the paging cursor, which is safe only while the single-instance worker is the only writer. Prices are `NUMERIC(38,18)`.
+- **Retention.** The worker prunes rows older than `SIGNALS_RETENTION` (Go duration, default `720h`, minimum `24h`). It runs on start and then hourly, in batches of 500, under advisory lock `4_820_117`.
+- **Config.** The worker refuses to start with `SIGNALS_ENABLED=true` and `CROSSOVER_ENABLED=false` (`Config.CheckWorker`). The API does not read `CROSSOVER_ENABLED`.
+- **Endpoint.** `GET /v1/signals` sits on the public group, with the same access rule and rate limit as `/v1/scan`. It returns signals newest first. Optional filters: `timeframe` (`1h|4h|1d`), `direction` (`UP|DOWN`), `symbol` (comma list, ≤ 50), `before` (cursor) and `limit` (1–100). The response is `{ signals, nextBefore }`.
+- **Web.** `/signals` is a tab shell; tabs are data in `app/signals/page.tsx`. The Signals tab polls every 30 s while visible. "Watchlist only" sends the watchlist as the `symbol` filter, so the API never needs the caller's identity.
+
+### News feed (`apps/api/internal/news`, `apps/api/internal/newsapi`)
+
+The worker polls public news sources and stores headlines tagged with the USDT pairs they name. It is gated by `NEWS_ENABLED` (default `false`). Off, `/v1/news` is not mounted and the worker polls nothing.
+
+- **Sources** (`NEWS_SOURCES`, default all):
+  - `binance`: Binance's public CMS JSON for the listing, delisting and latest-news catalogs. The endpoint is unofficial, so the source must fail soft.
+  - RSS 2.0 feeds: `decrypt`, `bitcoinmagazine`, `coindesk`, `cointelegraph`. CoinDesk's and Cointelegraph's terms forbid automated collection; the principal accepted that risk, and `NEWS_SOURCES` drops them without a code change.
+- **Stored data.** Only headline, link, publish time, source, category and symbols. Never article bodies.
+- **Links.** A link must be http(s) on the source's own domain; `utm_*` parameters are stripped. The web checks the scheme again (`safeHref`).
+- **Polling** (`news.Poller`, in the single-instance worker):
+  - Polls at start and every `NEWS_POLL_INTERVAL` (default `5m`, minimum `1m`), visiting sources one after another.
+  - Requests are conditional (ETag / Last-Modified).
+  - A failing source does not stop the others.
+  - Each cycle emits one `news.poll` summary line with per-source counts.
+  - If the USDT universe is empty or cannot be loaded, the cycle is skipped. Storing items untagged would be permanent.
+- **Tagging** (`news.Tagger`):
+  - all-uppercase tokens (with optional `$`), minus a stoplist of word-like tickers (`AI`, `ONE`, `ETF`, …);
+  - `(TICKER)` groups in Binance titles, which override the stoplist;
+  - a curated name map for majors ("Bitcoin" → BTC).
+
+  Extend the stoplist and the name map deliberately; never generate them.
+- **Store.**
+  - Table `news_items` (migration `00008`) is unique on `(source, external_id)`.
+  - The feed is ordered and keyset-paged by `(published_at, id)`. The cursor is `<millis>_<id>`.
+  - Symbol filtering uses a GIN index.
+  - Items are pruned by publish time past `NEWS_RETENTION` (default `720h`), hourly, under advisory lock `4_820_118`.
+- **Migration numbering.** `00007` is reserved by the paper-trading-parity change, and `cmd/migrate` runs goose without `allowMissing`. Whichever of the two merges second must renumber its migration to be the highest.
+- **Endpoint.** `GET /v1/news` sits on the public group. Optional filters: `source`, `category` (`news|listing|delisting`), `symbol` (≤ 50), `before` and `limit`. The response is `{ items, nextBefore }`.
+- **Web.**
+  - The News tab of `/signals` polls every 60 s while visible.
+  - `?symbol=` filters the tab, and symbol chips set it.
+  - Each Signals row links to `/signals?tab=news&symbol=<SYMBOL>`.
+
 ### Indicator / scan parity (critical)
 
 1. **Fixtures are the cross-language spec.** Generate once, then freeze (`packages/fixtures/README.md`).
@@ -342,5 +386,10 @@ Before finishing a non-trivial change:
 | Paper matcher / jobs (worker) | `apps/api/internal/papermatch`, `apps/api/internal/paperbus` |
 | Live price feed / price store | `apps/api/internal/binance/pricefeed.go`, `apps/api/internal/prices` |
 | Paper web page / client | `apps/web/src/app/paper`, `apps/web/src/lib/api/paperClient.ts` |
+| Signals API / store | `apps/api/internal/signalapi`, `apps/api/internal/store/signalstore.go` |
+| Signals page / client | `apps/web/src/app/signals`, `apps/web/src/components/signals`, `apps/web/src/lib/api/signalsClient.ts` |
+| News sources / tagger / poller | `apps/api/internal/news` |
+| News API / store | `apps/api/internal/newsapi`, `apps/api/internal/store/newsstore.go` |
+| News tab / client | `apps/web/src/components/signals/NewsTab.tsx`, `apps/web/src/lib/api/newsClient.ts`, `apps/web/src/lib/news` |
 
 When unsure, read `apps/api/README.md` and the active OpenSpec design before inventing new patterns.
