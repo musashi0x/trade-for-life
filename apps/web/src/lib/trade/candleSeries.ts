@@ -93,3 +93,43 @@ export function mergeFrame(
   next.push(merge.bar);
   return { bars: next, merge };
 }
+
+/**
+ * The series to draw for one symbol and interval: closed history plus the latest forming frame,
+ * in time order. Order of arrival does not matter. A frame that came before the history is
+ * applied on top of it here; a frame older than the history's last candle is dropped; the
+ * history alone is drawn when there is no frame or it belongs to another symbol or interval.
+ *
+ * `gap` is true when the forming candle is more than one interval past the last closed one:
+ * the history is stale (a cold backend cache, or a long sleep) and should be fetched again.
+ */
+export function composeSeries(
+  candles: readonly Candle[],
+  frame: MarketKlineFrame | null,
+  expected: { symbol: string; interval: Timeframe },
+): { bars: Bar[]; gap: boolean } {
+  const history = barsFromCandles(candles);
+  if (!frame) return { bars: history, gap: false };
+  const { bars, merge } = mergeFrame(history, frame, expected);
+  return { bars, gap: merge.action === 'append' && merge.gap && history.length > 0 };
+}
+
+/** Bars shown when a series is first drawn, about what Binance shows by default. */
+export const DEFAULT_VISIBLE_BARS = 120;
+/** Empty bars to the right of the forming candle, so it does not sit on the price axis. */
+export const DEFAULT_RIGHT_OFFSET_BARS = 4;
+
+/**
+ * The logical range (bar indexes) for the default view: the last `visible` bars with the
+ * latest at the right, plus a little room after it. Null for an empty series. A short series
+ * starts at bar 0 rather than leaving blank space on the left.
+ */
+export function defaultVisibleRange(
+  count: number,
+  visible = DEFAULT_VISIBLE_BARS,
+  rightOffset = DEFAULT_RIGHT_OFFSET_BARS,
+): { from: number; to: number } | null {
+  if (count <= 0) return null;
+  const last = count - 1;
+  return { from: Math.max(0, last - visible + 1), to: last + rightOffset };
+}

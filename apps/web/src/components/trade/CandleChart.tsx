@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   CandlestickSeries,
   ColorType,
@@ -13,10 +13,22 @@ import {
 } from 'lightweight-charts';
 import type { Candle, Timeframe } from '@trade-for-life/contracts';
 import { useTheme } from '@/hooks/useTheme';
-import { barsFromCandles, mergeFrame, type Bar } from '@/lib/trade/candleSeries';
+import {
+  DEFAULT_RIGHT_OFFSET_BARS,
+  composeSeries,
+  defaultVisibleRange,
+  mergeFrame,
+  type Bar,
+} from '@/lib/trade/candleSeries';
 import { isPositive, parseFixed, toNumber } from '@/lib/trade/fixed';
 import type { MarketStore } from '@/lib/trade/marketStore';
 import { stepDecimals } from '@/lib/trade/orderMath';
+
+/**
+ * Where the workspace switches to its three-column desk (Tailwind's `lg`). Below it the page
+ * scrolls vertically, so the chart leaves the mouse wheel to the page.
+ */
+const WIDE_QUERY = '(min-width: 64rem)';
 
 interface Palette {
   text: string;
@@ -26,7 +38,6 @@ interface Palette {
   ask: string;
   bidVolume: string;
   askVolume: string;
-  crosshair: string;
 }
 
 /**
@@ -44,7 +55,6 @@ function readPalette(): Palette {
     ask: v('--color-ask'),
     bidVolume: v('--color-bid-volume'),
     askVolume: v('--color-ask-volume'),
-    crosshair: v('--color-border-focus'),
   };
 }
 
@@ -77,11 +87,19 @@ function candlePoint(bar: Bar) {
  * Candlesticks with a volume histogram (lightweight-charts, loaded client-only).
  *
  * Closed history comes in as `candles`; the forming candle comes from the stream store's
- * `kline` slice, applied straight to the chart through a store subscription rather than React
- * state, so a frame per trade does not re-render anything. Frames are merged only onto the
- * history they belong to: while a new symbol's or interval's history is loading the chart keeps
- * the old bars (dimmed by the panel) and ignores frames, and the latest frame is applied as soon
- * as the matching history lands.
+ * `kline` slice. Whenever history lands (a new pair or interval, or a reload) the whole series
+ * is rebuilt with `composeSeries` (history plus the latest frame, in time order, whichever
+ * arrived first) and the view is reset to the last ~120 bars with the live candle at the right
+ * edge. That view is set explicitly rather than left to the library's own scroll keeping, which
+ * can strand the view on old bars when a series grows while scrolled. After that, each new frame
+ * goes straight from the store to the chart (`update`), without a React render.
+ *
+ * Sizing is ours, not `autoSize`: the chart is resized from a ResizeObserver, and a zero size
+ * (a collapsed panel, a hidden tab) is ignored, since a zero-width time scale loses its zoom and
+ * scroll. Nothing is drawn until the container has a real size.
+ *
+ * Stale history (the forming candle more than one interval past the last closed one, as on a
+ * cold backend cache) is reported through `onGap`, so the panel can fetch it again.
  *
  * The library's TradingView attribution logo stays on: its NOTICE requires visible attribution.
  */
@@ -107,14 +125,14 @@ export default function CandleChart({
   const containerRef = useRef<HTMLDivElement>(null);
   const handlesRef = useRef<ChartHandles | null>(null);
   const barsRef = useRef<{ key: string; bars: Bar[] } | null>(null);
+  const [sized, setSized] = useState(false);
   const onGapRef = useRef(onGap);
   useEffect(() => {
     onGapRef.current = onGap;
   });
 
-  // Create once, at the container's measured size. Sized explicitly rather than with
-  // `autoSize`, whose first measurement lands a frame later: data set onto a zero-width chart
-  // gets squeezed to the minimum bar spacing and stays that way after the resize.
+  // Create once. The ResizeObserver reports the first real size (and every later one); data
+  // waits for `sized`.
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -132,7 +150,12 @@ export default function CandleChart({
         horzLines: { color: palette.grid },
       },
       rightPriceScale: { borderColor: palette.border },
-      timeScale: { borderColor: palette.border, timeVisible: true, secondsVisible: false, rightOffset: 4 },
+      timeScale: {
+        borderColor: palette.border,
+        timeVisible: true,
+        secondsVisible: false,
+        rightOffset: DEFAULT_RIGHT_OFFSET_BARS,
+      },
       crosshair: { mode: CrosshairMode.Normal },
     });
     const candleSeries = chart.addSeries(CandlestickSeries, {
@@ -151,9 +174,28 @@ export default function CandleChart({
     });
     volumeSeries.priceScale().applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
     handlesRef.current = { chart, candles: candleSeries, volume: volumeSeries, palette };
-    const resize = new ResizeObserver(() => chart.resize(el.clientWidth, el.clientHeight));
+
+    const resize = new ResizeObserver(() => {
+      const width = el.clientWidth;
+      const height = el.clientHeight;
+      if (width <= 0 || height <= 0) return;
+      chart.resize(width, height);
+      setSized(true);
+    });
     resize.observe(el);
+
+    // Wheel zoom on the desk; below it the wheel scrolls the page, not the chart.
+    const wide = window.matchMedia(WIDE_QUERY);
+    const applyWheel = () =>
+      chart.applyOptions({
+        handleScroll: { mouseWheel: wide.matches },
+        handleScale: { mouseWheel: wide.matches },
+      });
+    applyWheel();
+    wide.addEventListener('change', applyWheel);
+
     return () => {
+      wide.removeEventListener('change', applyWheel);
       resize.disconnect();
       handlesRef.current = null;
       barsRef.current = null;
@@ -193,26 +235,22 @@ export default function CandleChart({
     });
   }, [tickSize]);
 
-  // History for this symbol and interval, plus the latest forming frame if the stream has one.
+  // History landed (or was reloaded): rebuild the whole series and reset the view.
   useEffect(() => {
     const h = handlesRef.current;
-    if (!h || !historyReady) return;
-    const key = `${symbol}:${interval}`;
+    if (!h || !historyReady || !sized) return;
     const expected = { symbol, interval };
-    let bars = barsFromCandles(candles);
-    const frame = store.getSnapshot().kline;
-    if (frame) bars = mergeFrame(bars, frame, expected).bars;
+    const { bars, gap } = composeSeries(candles, store.getSnapshot().kline, expected);
 
-    const previousKey = barsRef.current?.key;
-    barsRef.current = { key, bars };
+    barsRef.current = { key: `${symbol}:${interval}`, bars };
     h.candles.setData(bars.map(candlePoint));
     h.volume.setData(bars.map((b) => volumePoint(b, h.palette)));
-    // A new pair or interval starts at the default zoom, latest bar at the right edge. (A
-    // logical range set here could be computed against a not-yet-measured, zero-width canvas.)
-    if (previousKey !== key) h.chart.timeScale().resetTimeScale();
-  }, [symbol, interval, candles, historyReady, store]);
+    const range = defaultVisibleRange(bars.length);
+    if (range) h.chart.timeScale().setVisibleLogicalRange(range);
+    if (gap) onGapRef.current();
+  }, [symbol, interval, candles, historyReady, sized, store]);
 
-  // Forming candle: straight from the store to the chart.
+  // Forming candle: straight from the store to the chart, onto the history it belongs to.
   useEffect(() => {
     const key = `${symbol}:${interval}`;
     const expected = { symbol, interval };
