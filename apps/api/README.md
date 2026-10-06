@@ -83,21 +83,25 @@ go run ./cmd/telegram-dispatcher  # only with TELEGRAM_ENABLED=true and a bot to
 | `NEWS_SOURCES`                | no       | all five      | Worker only. Comma list of `binance`, `decrypt`, `bitcoinmagazine`, `coindesk`, `cointelegraph`. |
 | `NEWS_POLL_INTERVAL`          | no       | `5m`          | Worker only. How often the sources are polled, as a Go duration (minimum `1m`).              |
 | `NEWS_RETENTION`              | no       | `720h`        | Worker only. Items published longer ago are skipped and pruned (minimum `24h`).              |
-| `PAPER_TRADING_ENABLED`       | no       | `false`       | Off, `/v1/paper` is not mounted and the worker runs neither the price feed nor the matcher.  |
+| `PAPER_TRADING_ENABLED`       | no       | `false`       | Off, `/v1/paper` is not mounted and the worker runs neither the price feed nor the matcher. (`MARKET_STREAM_ENABLED` also starts the price feed, never the matcher.) |
 | `PAPER_STARTING_BALANCE`      | no       | `10000`       | USDT balance of a new or reset paper account. Must be above zero.                            |
 | `PAPER_MAKER_FEE`             | no       | `0.001`       | Maker fee as a fraction, so 0.1% is `0.001`. At most `0.05`.                                  |
 | `PAPER_TAKER_FEE`             | no       | `0.001`       | Taker fee as a fraction. At most `0.05`.                                                     |
-| `PAPER_SLIPPAGE_BPS`          | no       | `5`           | Slippage on taker fills (market orders and limits that cross on placement), in basis points (0–1000). |
+| `PAPER_SLIPPAGE_BPS`          | no       | `5`           | Slippage on taker fills (market orders, limits that cross on placement, and stops that trigger into a marketable limit), in basis points (0–1000). |
 | `PAPER_PRICE_STALE_AFTER`     | no       | `10s`         | How old a sampled price may be before an order refuses it, as a Go duration.                 |
-| `PAPER_MAX_OPEN_ORDERS`       | no       | `50`          | Open limit orders allowed per paper account.                                                 |
+| `PAPER_MAX_OPEN_ORDERS`       | no       | `50`          | Open orders allowed per paper account. Each OCO leg counts as one.                           |
 | `PAPER_TOPUP_MAX`             | no       | `100000`      | Most one virtual top-up may add, in USDT. Must not exceed `PAPER_BALANCE_CAP`.               |
 | `PAPER_BALANCE_CAP`           | no       | `1000000`     | Ceiling on starting balance plus top-ups since the last reset, in USDT. Must exceed `PAPER_STARTING_BALANCE`. |
+| `MARKET_STREAM_ENABLED`       | no       | `false`       | Off, `/v1/market/stream` is not mounted (`404`) and the worker opens no focus connection. Also starts the price feed behind the 24h ticker. |
+| `MARKET_STREAM_MAX_SYMBOLS`   | no       | `25`          | Worker only. Symbols focused at once, 1–100; each costs seven streams on one Binance connection. |
+| `MARKET_STREAM_MAX_PER_CALLER`| no       | `4`           | API only. Concurrent streams per signed-in account, or per address when anonymous. Over the cap is `429`. |
+| `MARKET_STREAM_MAX_STREAMS`   | no       | `1000`        | API only. Concurrent streams per replica. Both caps are per process, so they scale with the replica count. |
 
 A Telegram message reaches a user only when both `TELEGRAM_ENABLED` and `CROSSOVER_ENABLED`
 are on: the first gates the consumer, the second the producer. Running the producer alone is
-how a rollout checks the detection rate before anyone is messaged. The paper settings are
-validated even while the flag is off, so a bad value fails the deploy rather than the day the
-flag is flipped.
+how a rollout checks the detection rate before anyone is messaged. The paper and market
+stream settings are validated even while their flags are off, so a bad value fails the deploy
+rather than the day the flag is flipped.
 
 Missing or invalid variables are all reported together at startup, so a misconfigured
 deployment fails once with a complete message rather than one variable at a time.
@@ -117,6 +121,7 @@ not client ones, and must not move when the API version does.
 | `GET /v1/klines?symbol=&timeframe=`     | public | Closed candles, cache-first. Ineligible symbol is `404`.      |
 | `GET /v1/klines/batch?timeframe=&symbol=…` | public | Up to 50 series of one timeframe. Per-symbol failures are items in a `200`. |
 | `GET /v1/status`                        | public | Weight budget, backoff state, degraded subsystems.            |
+| `GET /v1/market/stream?symbol=&interval=` | public | SSE: snapshot, then live book, trades, forming candle, 24h ticker and `stale`/`live` status for one symbol. Bad symbol or interval is `400`, over a stream cap `429`, flag off `404`. |
 | `GET /v1/scan?timeframes=`              | public | The shared screener. `timeframes` filters the stored rows and never triggers a rescan. |
 | `GET/PUT /v1/watchlist`                 | Clerk  | The caller's own watchlist. `PUT` replaces the whole list.    |
 | `PUT/DELETE /v1/watchlist/:symbol`      | Clerk  | Add or remove one symbol. Full list answers `409`.            |
@@ -132,17 +137,21 @@ not client ones, and must not move when the API version does.
 | `GET /v1/paper/account`                 | Clerk  | Balances and equity marked to the latest prices.              |
 | `POST /v1/paper/account/reset`          | Clerk  | Back to the starting balance. Starts a new epoch; history is kept. |
 | `POST /v1/paper/account/deposit`        | Clerk  | Add capped virtual USDT; never counted as profit. `201`, or `200` when `clientRef` replays an earlier deposit. |
-| `POST /v1/paper/orders`                 | Clerk  | Place a market or limit order. `201`, or `200` when `clientOrderId` replays an earlier one. |
+| `POST /v1/paper/orders`                 | Clerk  | Place a `MARKET`, `LIMIT`, `LIMIT_MAKER`, `STOP_LOSS_LIMIT` or `TAKE_PROFIT_LIMIT` order; stops take `stopPrice` and/or `trailingDelta`. `201`, or `200` when `clientOrderId` replays an earlier one. |
 | `GET /v1/paper/orders?status=&limit=&cursor=` | Clerk | The current epoch's orders, newest first. `status` is `open` or `all`. |
-| `DELETE /v1/paper/orders/:id`           | Clerk  | Cancel one open order. Already filled or cancelled is `409`.  |
+| `DELETE /v1/paper/orders/:id`           | Clerk  | Cancel one open order. Already filled or cancelled is `409`. Cancelling an OCO leg cancels the whole list. |
+| `POST /v1/paper/orderList/oco`          | Clerk  | Place an OCO list (legacy body: `price` limit leg, `stopPrice` and `stopLimitPrice` stop leg). `201`, or `200` when `listClientOrderId` replays an earlier one. |
+| `DELETE /v1/paper/orderList/:id`        | Clerk  | Cancel both legs of an OCO list. Already done is `409`.       |
+| `GET /v1/paper/rules/:symbol`           | Clerk  | Tick and step size, quantity and notional limits, trailing bounds, OCO and trailing permissions, fee rates. Cached privately for an hour. |
 | `GET /v1/paper/fills?limit=&cursor=`    | Clerk  | The current epoch's fills, newest first.                      |
 | `GET /v1/paper/activity?after=&limit=`  | Clerk  | Change feed in ascending order; the returned cursor is the next `after`. |
 | `GET /v1/paper/equity?from=&to=`        | Clerk  | Equity snapshots, oldest first. RFC 3339 bounds; defaults to the last seven days. |
 
 "Public" means no session is needed while `REQUIRE_AUTH` is off, which is the development
 default. With it on, as it always is in production, those endpoints need a verified session
-too. The Telegram endpoints answer `503` while `TELEGRAM_ENABLED` is off, and the paper
-endpoints are not mounted at all while `PAPER_TRADING_ENABLED` is off.
+too. The Telegram endpoints answer `503` while `TELEGRAM_ENABLED` is off, the paper
+endpoints are not mounted at all while `PAPER_TRADING_ENABLED` is off, and the market stream
+route is not mounted while `MARKET_STREAM_ENABLED` is off.
 
 The public endpoints carry a per-address token bucket. It is per-process rather than shared
 through Redis: the limiter sits on the hot path of the endpoints that must keep serving when

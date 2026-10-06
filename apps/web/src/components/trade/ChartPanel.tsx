@@ -82,6 +82,19 @@ export function ChartPanel({
           </p>
         )}
       </div>
+      {/* Apache-2.0 attribution notice for lightweight-charts: the NOTICE text verbatim (its "с" is
+          U+0441, as upstream has it) plus the link its README requires on the page. */}
+      <p className="shrink-0 border-t border-[var(--color-desk-border)] px-2 py-0.5 text-[10px] leading-4 text-[var(--color-text-muted)]">
+        TradingView Lightweight Charts™ Copyright (с) 2025 TradingView, Inc.{' '}
+        <a
+          href="https://www.tradingview.com/"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="underline hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+        >
+          https://www.tradingview.com/
+        </a>
+      </p>
     </section>
   );
 }
