@@ -21,21 +21,24 @@ func NewIngestStore(db *DB) *IngestStore {
 }
 
 // ReplaceUniverse persists the discovered universe and marks everything absent from it
-// ineligible.
+// ineligible, returning the symbols this call retired — those that were eligible before
+// and are not in the new universe.
 //
 // It runs in one transaction so a reader never sees a moment where the old set has been
 // retired and the new one not yet written — which would look like the whole market
 // delisting at once.
-func (s *IngestStore) ReplaceUniverse(ctx context.Context, universe []binance.SymbolInfo) error {
+func (s *IngestStore) ReplaceUniverse(
+	ctx context.Context, universe []binance.SymbolInfo,
+) (newlyIneligible []string, err error) {
 	if len(universe) == 0 {
 		// An empty universe is almost certainly an upstream problem rather than every pair
 		// delisting. Retiring the whole set on it would take the screener down.
-		return fmt.Errorf("refusing to replace the universe with an empty set")
+		return nil, fmt.Errorf("refusing to replace the universe with an empty set")
 	}
 
 	tx, err := s.db.Pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("begin universe transaction: %w", err)
+		return nil, fmt.Errorf("begin universe transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -52,21 +55,27 @@ func (s *IngestStore) ReplaceUniverse(ctx context.Context, universe []binance.Sy
 			LastPrice:             info.LastPrice,
 			PriceChangePercent24h: info.PriceChangePercent24h,
 			Eligible:              true,
+			TickSize:              info.Filters.TickSize,
+			StepSize:              info.Filters.StepSize,
+			MinQty:                info.Filters.MinQty,
+			MaxQty:                info.Filters.MaxQty,
+			MinNotional:           info.Filters.MinNotional,
 		}); err != nil {
-			return fmt.Errorf("upsert %s: %w", info.Symbol, err)
+			return nil, fmt.Errorf("upsert %s: %w", info.Symbol, err)
 		}
 	}
 
 	// Delisted or newly ineligible pairs are marked rather than deleted, so historical
 	// alerts referencing them still resolve.
-	if err := queries.MarkSymbolsIneligible(ctx, symbols); err != nil {
-		return fmt.Errorf("retire absent symbols: %w", err)
+	retired, err := queries.MarkSymbolsIneligible(ctx, symbols)
+	if err != nil {
+		return nil, fmt.Errorf("retire absent symbols: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit universe transaction: %w", err)
+		return nil, fmt.Errorf("commit universe transaction: %w", err)
 	}
-	return nil
+	return retired, nil
 }
 
 // ScanSymbols returns the eligible symbols the scan loop covers, highest volume first.

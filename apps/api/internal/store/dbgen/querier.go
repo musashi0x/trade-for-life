@@ -83,6 +83,10 @@ type Querier interface {
 	// started the bot, and revoked_at is non-NULL after a revoke (the row is kept so a
 	// re-link re-uses it).
 	GetTelegramLink(ctx context.Context, clerkUserID string) (GetTelegramLinkRow, error)
+	// What paper trading needs to validate an order on one symbol. Ineligible and filterless
+	// rows are returned rather than filtered out, so the caller can tell "no such symbol" from
+	// "not tradable right now".
+	GetTradableSymbol(ctx context.Context, symbol string) (GetTradableSymbolRow, error)
 	// Queries backing per-account scanner settings.
 	//
 	// Every one of these is scoped by clerk_user_id in the statement itself rather than by the
@@ -168,7 +172,10 @@ type Querier interface {
 	MarkAllAlertsRead(ctx context.Context, clerkUserID string) (int64, error)
 	// Delisted pairs are marked ineligible rather than deleted, so historical alerts that
 	// reference them still resolve.
-	MarkSymbolsIneligible(ctx context.Context, dollar_1 []string) error
+	//
+	// Only rows still eligible are touched, so RETURNING names exactly the symbols this refresh
+	// retired rather than every pair ever delisted. Paper trading cancels open orders on those.
+	MarkSymbolsIneligible(ctx context.Context, dollar_1 []string) ([]string, error)
 	RemoveWatchlistSymbol(ctx context.Context, arg RemoveWatchlistSymbolParams) error
 	// Replaces the user's opt-out list wholesale. The API diffs the incoming list against
 	// the existing one and runs the right INSERT/DELETE pairs in a transaction; this query
@@ -194,6 +201,9 @@ type Querier interface {
 	// a filter over them at read time. Nothing here is scoped by account, because nothing here
 	// is per-account.
 	UpsertScanResult(ctx context.Context, arg UpsertScanResultParams) error
+	// The trading filters are overwritten on every refresh, including with NULL: exchangeInfo is
+	// the source of truth, and a rule Binance stopped publishing must not linger as a stale
+	// value that paper trading would keep validating against.
 	UpsertSymbol(ctx context.Context, arg UpsertSymbolParams) error
 	// Used by the link flow: the user calls POST /v1/telegram/link to mint a token, and
 	// this writes the token to the row. ON CONFLICT keeps the user to a single row even

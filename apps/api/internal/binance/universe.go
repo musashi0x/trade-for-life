@@ -7,11 +7,14 @@
 package binance
 
 import (
+	"encoding/json"
 	"sort"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/shopspring/decimal"
 )
 
 // leveragedTokenSuffixes mark tokens that track a multiple of an underlying asset.
@@ -24,6 +27,13 @@ type RawExchangeSymbol struct {
 	BaseAsset            string `json:"baseAsset"`
 	QuoteAsset           string `json:"quoteAsset"`
 	IsSpotTradingAllowed bool   `json:"isSpotTradingAllowed"`
+
+	// Filters are kept raw and decoded one at a time by ParseSymbolFilters. Binance lists
+	// a dozen filter types with differently typed fields, and decoding them into one
+	// struct here would let a single unexpected field type fail the whole exchangeInfo
+	// payload — taking the universe refresh, and with it the screener, down over a filter
+	// only paper trading reads.
+	Filters []json.RawMessage `json:"filters"`
 }
 
 // RawTicker is the subset of Binance's 24h ticker entry that is actually read.
@@ -52,6 +62,130 @@ type SymbolInfo struct {
 	QuoteVolume24h        float64 `json:"quoteVolume24h"`
 	LastPrice             float64 `json:"lastPrice"`
 	PriceChangePercent24h float64 `json:"priceChangePercent24h"`
+
+	// Filters are persisted with the universe but are not part of the public universe
+	// response: the screener does not use them, and exposing them would change a client
+	// contract that paper trading serves through its own endpoints.
+	Filters SymbolFilters `json:"-"`
+}
+
+// SymbolFilters are the Binance trading rules paper trading validates an order against.
+//
+// Each field is an exact decimal parsed from Binance's string, never a float: tick and step
+// validation is a modulo check, and a float a hair off the grid rejects an order Binance
+// would accept. A field is invalid (null) when its filter is missing or its value will not
+// parse; consumers that need the rules treat any invalid field as "not tradable".
+type SymbolFilters struct {
+	// TickSize is PRICE_FILTER.tickSize, the price grid.
+	TickSize decimal.NullDecimal
+	// StepSize, MinQty and MaxQty come from LOT_SIZE.
+	StepSize decimal.NullDecimal
+	MinQty   decimal.NullDecimal
+	MaxQty   decimal.NullDecimal
+	// MinNotional is NOTIONAL.minNotional, or the legacy MIN_NOTIONAL.minNotional on a
+	// symbol that has not been migrated to NOTIONAL.
+	MinNotional decimal.NullDecimal
+}
+
+// Complete reports whether every rule is present, which is what a consumer needs before it
+// can validate an order: a symbol missing any one of them is screened but not tradable.
+func (f SymbolFilters) Complete() bool {
+	return f.TickSize.Valid && f.StepSize.Valid && f.MinQty.Valid && f.MaxQty.Valid &&
+		f.MinNotional.Valid
+}
+
+// Binance filter types read by ParseSymbolFilters.
+const (
+	filterPrice       = "PRICE_FILTER"
+	filterLotSize     = "LOT_SIZE"
+	filterNotional    = "NOTIONAL"
+	filterMinNotional = "MIN_NOTIONAL"
+)
+
+// rawSymbolFilter is the union of the fields ParseSymbolFilters reads across filter types.
+// Fields a filter does not carry decode as "", which parses as invalid.
+//
+// Unlike the kline frame, no key here collides case-insensitively with another key in the
+// same filter object, so tag-based decoding is safe.
+type rawSymbolFilter struct {
+	FilterType  string `json:"filterType"`
+	TickSize    string `json:"tickSize"`
+	StepSize    string `json:"stepSize"`
+	MinQty      string `json:"minQty"`
+	MaxQty      string `json:"maxQty"`
+	MinNotional string `json:"minNotional"`
+}
+
+// ParseSymbolFilters extracts the trading rules from a symbol's exchangeInfo entry. It is
+// pure so the parsing rules are testable without a network call.
+//
+// A filter that will not decode is skipped, leaving its fields invalid, rather than failing
+// the symbol: the symbol still belongs in the universe for screening. When a filter type
+// appears more than once the first is used.
+//
+// Grid sizes must be strictly positive. Binance documents a zero tickSize as "rule
+// disabled", and a zero grid would be a division by zero in validation, so a zero or
+// negative tick, step or maximum quantity is stored as invalid — the symbol becomes not
+// tradable on paper rather than tradable with no rule. Minimums may be zero.
+func ParseSymbolFilters(raw RawExchangeSymbol) SymbolFilters {
+	byType := make(map[string]rawSymbolFilter, len(raw.Filters))
+	for _, payload := range raw.Filters {
+		var filter rawSymbolFilter
+		if err := json.Unmarshal(payload, &filter); err != nil || filter.FilterType == "" {
+			continue
+		}
+		if _, seen := byType[filter.FilterType]; !seen {
+			byType[filter.FilterType] = filter
+		}
+	}
+
+	var out SymbolFilters
+	if price, ok := byType[filterPrice]; ok {
+		out.TickSize = parsePositive(price.TickSize)
+	}
+	if lot, ok := byType[filterLotSize]; ok {
+		out.StepSize = parsePositive(lot.StepSize)
+		out.MinQty = parseNonNegative(lot.MinQty)
+		out.MaxQty = parsePositive(lot.MaxQty)
+	}
+	// The legacy filter is a fallback for a symbol without NOTIONAL, not for one whose
+	// NOTIONAL will not parse: where both exist NOTIONAL is the rule Binance enforces, and
+	// silently substituting the older figure would validate against the wrong minimum.
+	if notional, ok := byType[filterNotional]; ok {
+		out.MinNotional = parseNonNegative(notional.MinNotional)
+	} else if legacy, ok := byType[filterMinNotional]; ok {
+		out.MinNotional = parseNonNegative(legacy.MinNotional)
+	}
+	return out
+}
+
+// parsePositive parses an exact decimal that must be greater than zero.
+func parsePositive(value string) decimal.NullDecimal {
+	parsed := parseDecimal(value)
+	if parsed.Valid && !parsed.Decimal.IsPositive() {
+		return decimal.NullDecimal{}
+	}
+	return parsed
+}
+
+// parseNonNegative parses an exact decimal that may be zero but not negative.
+func parseNonNegative(value string) decimal.NullDecimal {
+	parsed := parseDecimal(value)
+	if parsed.Valid && parsed.Decimal.IsNegative() {
+		return decimal.NullDecimal{}
+	}
+	return parsed
+}
+
+func parseDecimal(value string) decimal.NullDecimal {
+	if value == "" {
+		return decimal.NullDecimal{}
+	}
+	parsed, err := decimal.NewFromString(value)
+	if err != nil {
+		return decimal.NullDecimal{}
+	}
+	return decimal.NullDecimal{Decimal: parsed, Valid: true}
 }
 
 // MaxSymbolLength bounds a symbol in bytes. Binance's longest pair is well inside this; the
@@ -168,6 +302,7 @@ func BuildUniverse(
 			QuoteVolume24h:        quoteVolume,
 			LastPrice:             lastPrice,
 			PriceChangePercent24h: change,
+			Filters:               ParseSymbolFilters(raw),
 		})
 	}
 

@@ -33,8 +33,8 @@ const (
 // Store is the database surface ingestion needs.
 type Store interface {
 	// ReplaceUniverse persists the discovered universe and marks everything absent from it
-	// ineligible.
-	ReplaceUniverse(ctx context.Context, universe []binance.SymbolInfo) error
+	// ineligible, returning the symbols that were eligible before and no longer are.
+	ReplaceUniverse(ctx context.Context, universe []binance.SymbolInfo) (newlyIneligible []string, err error)
 	// ScanSymbols returns the eligible symbols the scan loop covers.
 	ScanSymbols(ctx context.Context, minQuoteVolume float64, limit int) ([]string, error)
 	// Watchlists returns every account's watched symbols and enabled timeframes.
@@ -71,6 +71,13 @@ type Options struct {
 	// OnCandleClose is called after the cache has been updated, so the scan loop can
 	// recompute. It must not block: it runs on a shard's read loop.
 	OnCandleClose func(binance.CandleCloseEvent)
+
+	// OnUniverseRefreshed is called after a refreshed universe has been persisted, with
+	// every eligible symbol and the symbols this refresh retired. It runs on the ingestion
+	// loop, so it must be quick: a slow hook delays the next reconciliation. It is not
+	// called when the refresh fails, so a consumer keeps its previous view rather than
+	// seeing the market vanish.
+	OnUniverseRefreshed func(ctx context.Context, eligible []string, newlyIneligible []string)
 }
 
 // Service is the ingestion loop.
@@ -89,7 +96,8 @@ type Service struct {
 	universeInterval  time.Duration
 	reconcileInterval time.Duration
 
-	onCandleClose func(binance.CandleCloseEvent)
+	onCandleClose       func(binance.CandleCloseEvent)
+	onUniverseRefreshed func(context.Context, []string, []string)
 
 	// backfill carries reconnect gaps off the read loop. A shard must not block on REST
 	// calls: it would stop consuming frames for every other stream it carries.
@@ -131,21 +139,25 @@ func New(opts Options) *Service {
 	if opts.OnCandleClose == nil {
 		opts.OnCandleClose = func(binance.CandleCloseEvent) {}
 	}
+	if opts.OnUniverseRefreshed == nil {
+		opts.OnUniverseRefreshed = func(context.Context, []string, []string) {}
+	}
 
 	s := &Service{
-		client:            opts.Client,
-		cache:             opts.Cache,
-		store:             opts.Store,
-		budget:            opts.Budget,
-		logger:            opts.Logger,
-		now:               opts.Now,
-		scanTimeframes:    opts.ScanTimeframes,
-		minQuoteVolume:    opts.MinQuoteVolume24h,
-		maxScanSymbols:    opts.MaxScanSymbols,
-		universeInterval:  opts.UniverseRefreshInterval,
-		reconcileInterval: opts.ReconcileInterval,
-		onCandleClose:     opts.OnCandleClose,
-		backfill:          make(chan backfillRequest, backfillQueueSize),
+		client:              opts.Client,
+		cache:               opts.Cache,
+		store:               opts.Store,
+		budget:              opts.Budget,
+		logger:              opts.Logger,
+		now:                 opts.Now,
+		scanTimeframes:      opts.ScanTimeframes,
+		minQuoteVolume:      opts.MinQuoteVolume24h,
+		maxScanSymbols:      opts.MaxScanSymbols,
+		universeInterval:    opts.UniverseRefreshInterval,
+		reconcileInterval:   opts.ReconcileInterval,
+		onCandleClose:       opts.OnCandleClose,
+		onUniverseRefreshed: opts.OnUniverseRefreshed,
+		backfill:            make(chan backfillRequest, backfillQueueSize),
 	}
 
 	streamOpts := opts.StreamOptions
@@ -273,7 +285,8 @@ func (s *Service) refreshUniverse(ctx context.Context) error {
 		return err
 	}
 
-	if err := s.store.ReplaceUniverse(ctx, universe); err != nil {
+	retired, err := s.store.ReplaceUniverse(ctx, universe)
+	if err != nil {
 		cycle.complete(1)
 		return err
 	}
@@ -289,9 +302,14 @@ func (s *Service) refreshUniverse(ctx context.Context) error {
 	s.lastUniverse = s.now()
 	s.mu.Unlock()
 
+	// The hook receives its own copy: symbols is the slice the reconcile path reads, and a
+	// consumer that kept or reordered it would change what gets subscribed.
+	s.onUniverseRefreshed(ctx, append([]string(nil), symbols...), retired)
+
 	cycle.complete(0,
 		slog.Int("symbols", len(symbols)),
 		slog.Int("previous_symbols", previous),
+		slog.Int("symbols_retired", len(retired)),
 		slog.Bool("truncated", truncated),
 	)
 	return nil

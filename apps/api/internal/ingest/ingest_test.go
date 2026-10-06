@@ -47,14 +47,27 @@ type fakeStore struct {
 	replaceErr error
 }
 
-func (s *fakeStore) ReplaceUniverse(_ context.Context, universe []binance.SymbolInfo) error {
+func (s *fakeStore) ReplaceUniverse(_ context.Context, universe []binance.SymbolInfo) ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.replaceErr != nil {
-		return s.replaceErr
+		return nil, s.replaceErr
 	}
+
+	// Mirrors the store: what was eligible before and is absent now has been retired.
+	kept := make(map[string]struct{}, len(universe))
+	for _, info := range universe {
+		kept[info.Symbol] = struct{}{}
+	}
+	var retired []string
+	for _, info := range s.universe {
+		if _, ok := kept[info.Symbol]; !ok {
+			retired = append(retired, info.Symbol)
+		}
+	}
+
 	s.universe = universe
-	return nil
+	return retired, nil
 }
 
 func (s *fakeStore) ScanSymbols(context.Context, float64, int) ([]string, error) {
@@ -424,6 +437,71 @@ func TestUniverseCycleEmitsTheSummaryWithNumericAttributes(t *testing.T) {
 	}
 	if summary["symbols_errored"] != float64(0) {
 		t.Errorf("symbols_errored = %v, want 0", summary["symbols_errored"])
+	}
+}
+
+// Paper trading keeps its eligible-symbol set and its open orders in step with the universe
+// through this hook, so it must see both the new set and exactly what was retired.
+func TestUniverseRefreshReportsEligibleAndRetiredSymbols(t *testing.T) {
+	redisClient := testRedis(t)
+	stub := &binanceStub{}
+	now := func() time.Time { return time.UnixMilli(1_700_000_000_000) }
+
+	store := &fakeStore{universe: []binance.SymbolInfo{
+		{Symbol: "BTCUSDT"}, {Symbol: "ETHUSDT"}, {Symbol: "XRPUSDT"},
+	}}
+	service, _ := newService(t, redisClient, stub, store, now, nil)
+
+	var calls int
+	var gotEligible, gotRetired []string
+	service.onUniverseRefreshed = func(_ context.Context, eligible, retired []string) {
+		calls++
+		gotEligible, gotRetired = eligible, retired
+	}
+
+	if err := service.refreshUniverse(context.Background()); err != nil {
+		t.Fatalf("refresh universe: %v", err)
+	}
+
+	if calls != 1 {
+		t.Fatalf("hook called %d times, want 1", calls)
+	}
+	if fmt.Sprint(gotEligible) != "[BTCUSDT ETHUSDT]" {
+		t.Errorf("eligible = %v, want [BTCUSDT ETHUSDT]", gotEligible)
+	}
+	if fmt.Sprint(gotRetired) != "[XRPUSDT]" {
+		t.Errorf("retired = %v, want [XRPUSDT]", gotRetired)
+	}
+
+	// The hook's slice is a copy: a consumer reordering it must not change what the
+	// reconcile path subscribes to.
+	gotEligible[0] = "MUTATED"
+	service.mu.Lock()
+	first := service.scanSymbols[0]
+	service.mu.Unlock()
+	if first != "BTCUSDT" {
+		t.Errorf("the hook shares the scan set's backing array: scanSymbols[0] = %s", first)
+	}
+}
+
+// A failed refresh must not reach the hook: an empty or partial view would read as every
+// symbol delisting at once.
+func TestFailedUniverseRefreshDoesNotCallTheHook(t *testing.T) {
+	redisClient := testRedis(t)
+	stub := &binanceStub{}
+	now := func() time.Time { return time.UnixMilli(1_700_000_000_000) }
+
+	store := &fakeStore{replaceErr: fmt.Errorf("database unavailable")}
+	service, _ := newService(t, redisClient, stub, store, now, nil)
+
+	called := false
+	service.onUniverseRefreshed = func(context.Context, []string, []string) { called = true }
+
+	if err := service.refreshUniverse(context.Background()); err == nil {
+		t.Fatal("refresh succeeded against a failing store")
+	}
+	if called {
+		t.Error("the hook ran after a failed refresh")
 	}
 }
 
