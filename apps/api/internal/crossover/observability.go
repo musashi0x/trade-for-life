@@ -26,6 +26,10 @@ type CycleSummary struct {
 	// plus detector faults. A non-zero value means alerts were lost: pub/sub has no
 	// persistence, and the detector's state has already advanced past the confirm candle.
 	PublishFailures int `json:"publish_failures"`
+	// RecordFailures counts confirmed crosses the Recorder failed to store, so they are
+	// missing from the signals feed. Counted apart from PublishFailures: the two outputs
+	// fail independently, and a non-zero value here says nothing about Telegram.
+	RecordFailures int `json:"record_failures"`
 }
 
 // EmitCycleSummary writes the per-cycle summary as a single JSON log
@@ -46,6 +50,7 @@ func EmitCycleSummary(logger *slog.Logger, summary CycleSummary) {
 		slog.Int("crosses_detected", summary.CrossesDetected),
 		slog.Int("crosses_confirmed", summary.CrossesConfirmed),
 		slog.Int("publish_failures", summary.PublishFailures),
+		slog.Int("record_failures", summary.RecordFailures),
 	)
 }
 

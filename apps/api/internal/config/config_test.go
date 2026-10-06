@@ -360,3 +360,79 @@ func TestPaperTradingSettingsValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestSignalsSettings(t *testing.T) {
+	tests := []struct {
+		name          string
+		enabled       string
+		retention     string
+		wantEnabled   bool
+		wantRetention time.Duration
+		wantErr       string
+	}{
+		{name: "defaults", wantRetention: 30 * 24 * time.Hour},
+		{name: "enabled", enabled: "true", wantEnabled: true, wantRetention: 30 * 24 * time.Hour},
+		{name: "custom retention", retention: "168h", wantRetention: 168 * time.Hour},
+		{name: "retention at the floor", retention: "24h", wantRetention: 24 * time.Hour},
+		{name: "retention below the floor", retention: "1h", wantErr: "SIGNALS_RETENTION"},
+		{name: "retention not a duration", retention: "30d", wantErr: "SIGNALS_RETENTION"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setValid(t)
+			t.Setenv("SIGNALS_ENABLED", tt.enabled)
+			t.Setenv("SIGNALS_RETENTION", tt.retention)
+
+			cfg, err := config.Load("worker")
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("Load() = %v, want an error naming %s", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() = %v, want no error", err)
+			}
+			if cfg.SignalsEnabled != tt.wantEnabled {
+				t.Errorf("SignalsEnabled = %v, want %v", cfg.SignalsEnabled, tt.wantEnabled)
+			}
+			if cfg.SignalRetention != tt.wantRetention {
+				t.Errorf("SignalRetention = %v, want %v", cfg.SignalRetention, tt.wantRetention)
+			}
+		})
+	}
+}
+
+func TestCheckWorker(t *testing.T) {
+	tests := []struct {
+		name      string
+		signals   bool
+		crossover bool
+		wantErr   bool
+	}{
+		{name: "both off"},
+		{name: "crossover only", crossover: true},
+		{name: "both on", signals: true, crossover: true},
+		{name: "signals without the producer", signals: true, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.Config{SignalsEnabled: tt.signals, CrossoverEnabled: tt.crossover}
+			err := cfg.CheckWorker()
+			if !tt.wantErr {
+				if err != nil {
+					t.Fatalf("CheckWorker() = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("CheckWorker() = nil, want an error")
+			}
+			for _, want := range []string{"SIGNALS_ENABLED", "CROSSOVER_ENABLED"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error does not name %s: %v", want, err)
+				}
+			}
+		})
+	}
+}

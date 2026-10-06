@@ -29,6 +29,23 @@ type Alert struct {
 	ReadAt           pgtype.Timestamptz
 }
 
+type MarketSignal struct {
+	Seq            int64
+	EventID        string
+	Kind           string
+	Symbol         string
+	Timeframe      string
+	Direction      string
+	Price          decimal.Decimal
+	EmaFast        decimal.Decimal
+	EmaSlow        decimal.Decimal
+	CandleOpenTime pgtype.Timestamptz
+	CrossOpenTime  pgtype.Timestamptz
+	DetectedAt     pgtype.Timestamptz
+	CatchUp        bool
+	CreatedAt      pgtype.Timestamptz
+}
+
 type PaperAccount struct {
 	ID              pgtype.UUID
 	ClerkUserID     string

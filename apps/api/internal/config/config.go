@@ -6,6 +6,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -56,6 +57,16 @@ const (
 // account while leaving a quiet year for another, and "why did mine disappear sooner" is a
 // worse thing to have to explain than one rule for everybody.
 const DefaultAlertRetentionDays = 30
+
+// DefaultSignalRetention is how long a market signal stays in the public feed. Thirty days
+// for the reason alerts use the same window: a crossover from two months ago describes a
+// market that has since moved, and the feed is for reading what happened recently.
+const DefaultSignalRetention = 30 * 24 * time.Hour
+
+// MinSignalRetention is the shortest SIGNALS_RETENTION accepted. Anything shorter would
+// delete a 1d crossover before the next 1d candle closes, which is a misread unit rather
+// than a deliberate choice.
+const MinSignalRetention = 24 * time.Hour
 
 // RecommendedWatchlistRetention is the production value for WATCHLIST_RETENTION.
 //
@@ -173,6 +184,15 @@ type Config struct {
 	// receives a notification.
 	CrossoverEnabled bool
 
+	// SignalsEnabled gates the public signals feed in both binaries: the worker records each
+	// confirmed crossover and sweeps old ones, and the API mounts GET /v1/signals. Signals
+	// come from the crossover producer, so the worker refuses to start with this on and
+	// CrossoverEnabled off (see CheckWorker); the API does not read CrossoverEnabled.
+	SignalsEnabled bool
+	// SignalRetention is how long a recorded signal stays before the worker's sweep deletes
+	// it.
+	SignalRetention time.Duration
+
 	// PaperTradingEnabled gates simulated trading in both binaries. Off, the API does not
 	// mount /v1/paper and the worker builds neither the price feed nor the matcher, so the
 	// feature costs nothing until a deployment opts in.
@@ -195,6 +215,20 @@ func (c *Config) AuthEnabled() bool { return c.ClerkSecretKey != "" }
 
 // IsProduction reports whether the process is running in a deployed environment.
 func (c *Config) IsProduction() bool { return c.Env == Production }
+
+// CheckWorker reports settings that are valid on their own but contradictory in the worker.
+//
+// It is separate from Load because the API shares the config but not the producer: the API
+// never reads CROSSOVER_ENABLED, so a deployment should not have to set it there for the API
+// to start.
+func (c *Config) CheckWorker() error {
+	if c.SignalsEnabled && !c.CrossoverEnabled {
+		// The feed is recorded from the crossover producer. With the producer off the
+		// worker would start cleanly and the feed would stay empty forever.
+		return errors.New("SIGNALS_ENABLED=true requires CROSSOVER_ENABLED=true in the worker")
+	}
+	return nil
+}
 
 // String renders the config for logging with the connection strings redacted.
 //
@@ -237,6 +271,8 @@ func (c *Config) LogValue() slog.Value {
 		slog.String("telegram_bot_username", c.TelegramBotUsername),
 		slog.Int("telegram_dispatch_rate_per_sec", c.TelegramDispatchRatePerSecond),
 		slog.Bool("crossover_enabled", c.CrossoverEnabled),
+		slog.Bool("signals_enabled", c.SignalsEnabled),
+		slog.Int64("signal_retention_hours", int64(c.SignalRetention/time.Hour)),
 		slog.Bool("paper_trading_enabled", c.PaperTradingEnabled),
 		slog.String("paper_starting_balance", c.PaperStartingBalance.String()),
 		slog.String("paper_maker_fee", c.PaperMakerFee.String()),
@@ -378,6 +414,20 @@ func Load(service string) (*Config, error) {
 	// deployment opts in. It is read by cmd/worker only; the API and the dispatcher ignore
 	// it.
 	cfg.CrossoverEnabled = strings.EqualFold(os.Getenv("CROSSOVER_ENABLED"), "true")
+
+	// Signals default off. The retention window is validated even with the flag off, so a
+	// bad value surfaces at deploy time rather than the day the flag is flipped.
+	cfg.SignalsEnabled = strings.EqualFold(os.Getenv("SIGNALS_ENABLED"), "true")
+	cfg.SignalRetention, err = optionalDuration("SIGNALS_RETENTION")
+	switch {
+	case err != nil:
+		problems = append(problems, err.Error())
+	case cfg.SignalRetention == 0:
+		cfg.SignalRetention = DefaultSignalRetention
+	case cfg.SignalRetention < MinSignalRetention:
+		problems = append(problems, fmt.Sprintf(
+			"SIGNALS_RETENTION must be at least %s, got %s", MinSignalRetention, cfg.SignalRetention))
+	}
 
 	// Paper trading. Every setting has a working default, and the values are validated even
 	// with the flag off so a bad setting surfaces at deploy time rather than the day the flag

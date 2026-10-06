@@ -34,6 +34,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/paperapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/prices"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/scanapi"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/signalapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store/dbgen"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/telegram"
@@ -191,6 +192,16 @@ func run() error {
 		Store:  store.NewScanStore(db),
 		Logger: logger,
 	}).Register(public)
+
+	// The signals feed. Public for the screener's reason: one recorded set served to
+	// everyone. Not mounted when the flag is off, so the 404 tells the page the feature is
+	// disabled rather than empty.
+	if cfg.SignalsEnabled {
+		signalapi.New(signalapi.Options{
+			Store:  store.NewSignalStore(db),
+			Logger: logger,
+		}).Register(public)
+	}
 
 	// Browser error reports. Reachable without a session even when RequireAuth is set, for a
 	// reason the other endpoints do not share: a signed-out visitor is precisely the case

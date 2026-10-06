@@ -80,6 +80,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if err := cfg.CheckWorker(); err != nil {
+		return err
+	}
 
 	logger := logging.New(logging.Options{Service: cfg.Service, Level: cfg.LogLevel})
 	slog.SetDefault(logger)
@@ -120,15 +123,28 @@ func run() error {
 	// market — accumulating state, reporting cycle counts — while the dispatcher is still
 	// off and nobody is messaged. Off means no detector at all rather than compute and
 	// discard, so the cost of the default is zero.
+	//
+	// With signals on, the same producer also records each confirmed cross for the public
+	// feed. CheckWorker has already refused signals without the producer.
 	var crossSink scanloop.CrossSink
+	var signalStore *store.SignalStore
 	if cfg.CrossoverEnabled {
+		// Assigned only when enabled: a nil *SignalStore stored in the interface would be a
+		// non-nil Recorder, and the publisher would call through it.
+		var recorder crossover.Recorder
+		if cfg.SignalsEnabled {
+			signalStore = store.NewSignalStore(db)
+			recorder = signalStore
+		}
 		crossSink = crossover.NewPublisher(crossover.PublisherOptions{
-			Redis:  redis.Client,
-			Logger: logger,
+			Redis:    redis.Client,
+			Recorder: recorder,
+			Logger:   logger,
 		})
 		logger.Info("crossover producer enabled",
 			slog.String("channel", crossover.ChannelName),
 			slog.Any("timeframes", crossover.SupportedTimeframes),
+			slog.Bool("signals_recorded", cfg.SignalsEnabled),
 		)
 	} else {
 		logger.Info("crossover producer disabled",
@@ -297,6 +313,16 @@ func run() error {
 		wg.Wait()
 	}()
 
+	// The signals retention sweep, likewise closed at once when signals are off.
+	signalsDone := make(chan struct{})
+	go func() {
+		defer close(signalsDone)
+		if signalStore == nil {
+			return
+		}
+		runSignalRetention(ctx, signalStore, cfg.SignalRetention, signalSweepInterval, logger)
+	}()
+
 	select {
 	case err := <-done:
 		if err != nil && !errors.Is(err, context.Canceled) {
@@ -309,9 +335,9 @@ func run() error {
 		logger.Info("shutdown signal received")
 	}
 
-	// All four unwind with the context; this bounds how long that may take before the
+	// All five unwind with the context; this bounds how long that may take before the
 	// process exits anyway. One deadline covers them all, because a shutdown that waited the
-	// full timeout for each could take four times as long as the platform allows.
+	// full timeout for each could take five times as long as the platform allows.
 	//
 	// A context rather than time.After: its Done channel stays closed once the deadline
 	// passes, so every wait below sees it. A time.After channel delivers once, and the wait
@@ -341,6 +367,12 @@ func run() error {
 	case <-paperDone:
 	case <-deadline:
 		logger.Warn("the paper matcher did not stop within the shutdown timeout",
+			slog.Int64("timeout_ms", shutdownTimeout.Milliseconds()))
+	}
+	select {
+	case <-signalsDone:
+	case <-deadline:
+		logger.Warn("the signals retention sweep did not stop within the shutdown timeout",
 			slog.Int64("timeout_ms", shutdownTimeout.Milliseconds()))
 	}
 

@@ -22,10 +22,18 @@ import (
 type Publisher struct {
 	detector *Detector
 	rdb      *redis.Client
+	recorder Recorder
 	logger   *slog.Logger
 
 	mu       sync.Mutex
 	counters map[string]*timeframeCounters
+}
+
+// Recorder stores confirmed crosses durably, for the signals feed. It is the second output
+// of the publisher beside the pub/sub channel, and the two are independent: a failure of
+// either one never skips the other.
+type Recorder interface {
+	Record(ctx context.Context, event *Event) error
 }
 
 // timeframeCounters is one timeframe's tally for the current cycle.
@@ -34,12 +42,15 @@ type timeframeCounters struct {
 	crossesDetected  int
 	crossesConfirmed int
 	publishFailures  int
+	recordFailures   int
 }
 
-// PublisherOptions configures a Publisher. Logger is optional.
+// PublisherOptions configures a Publisher. Logger and Recorder are optional; with no
+// Recorder, confirmed crosses go to the channel only.
 type PublisherOptions struct {
-	Redis  *redis.Client
-	Logger *slog.Logger
+	Redis    *redis.Client
+	Recorder Recorder
+	Logger   *slog.Logger
 }
 
 // NewPublisher builds a publisher and the detector it drives.
@@ -55,6 +66,7 @@ func NewPublisher(opts PublisherOptions) *Publisher {
 	}
 	p := &Publisher{
 		rdb:      opts.Redis,
+		recorder: opts.Recorder,
 		logger:   logger,
 		counters: map[string]*timeframeCounters{},
 	}
@@ -103,6 +115,10 @@ func (p *Publisher) Cross(
 func (p *Publisher) publishOne(ctx context.Context, symbol, tf string, event *Event) {
 	p.tally(tf, func(c *timeframeCounters) { c.crossesConfirmed++ })
 
+	// Recorded before publishing so the durable write never queues behind a slow Redis. The
+	// result does not gate the publish: a database outage must not cost a Telegram alert.
+	p.recordOne(ctx, symbol, tf, event)
+
 	if err := Publish(ctx, p.rdb, event); err != nil {
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 			return
@@ -128,6 +144,27 @@ func (p *Publisher) publishOne(ctx context.Context, symbol, tf string, event *Ev
 	)
 }
 
+// recordOne stores one confirmed cross when a Recorder is configured. Like a publish
+// failure, a record failure is logged and counted and never retried: the detector's state
+// has already advanced past the confirm candle.
+func (p *Publisher) recordOne(ctx context.Context, symbol, tf string, event *Event) {
+	if p.recorder == nil {
+		return
+	}
+	if err := p.recorder.Record(ctx, event); err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			return
+		}
+		p.logger.Warn("crossover.record.failed",
+			slog.String("symbol", symbol),
+			slog.String("timeframe", tf),
+			slog.String("event_id", event.EventID),
+			slog.String("error", err.Error()),
+		)
+		p.tally(tf, func(c *timeframeCounters) { c.recordFailures++ })
+	}
+}
+
 // Snapshot returns one summary per timeframe touched since the last call and resets the
 // counters. The loop calls it once per cycle; the summaries are what EmitCycleSummary logs.
 //
@@ -151,6 +188,7 @@ func (p *Publisher) Snapshot() []CycleSummary {
 			CrossesDetected:  c.crossesDetected,
 			CrossesConfirmed: c.crossesConfirmed,
 			PublishFailures:  c.publishFailures,
+			RecordFailures:   c.recordFailures,
 		})
 	}
 	return out

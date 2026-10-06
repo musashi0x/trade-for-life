@@ -55,6 +55,8 @@ type Querier interface {
 	// one enormous WAL record while the worker is trying to insert into the same table. Oldest
 	// first so each batch stays contiguous in alerts_fired_at_idx.
 	DeleteAlertsOlderThan(ctx context.Context, arg DeleteAlertsOlderThanParams) (int64, error)
+	// Deletes up to batch_size of the oldest rows created before the cutoff.
+	DeleteMarketSignalsOlderThan(ctx context.Context, arg DeleteMarketSignalsOlderThanParams) (int64, error)
 	DeletePaperBalances(ctx context.Context, accountID pgtype.UUID) error
 	DeletePaperEquitySnapshotsBefore(ctx context.Context, takenAt pgtype.Timestamptz) (int64, error)
 	DeletePaperPositions(ctx context.Context, accountID pgtype.UUID) error
@@ -136,6 +138,9 @@ type Querier interface {
 	// is what history is ordered and expired by, and a writer with a skewed clock supplying its
 	// own would reorder a user's feed and hide rows behind the retention cutoff early.
 	InsertAlert(ctx context.Context, arg InsertAlertParams) (Alert, error)
+	// Records one signal. A repeat of an event_id already stored is a no-op: the producer may
+	// hand the same confirm over again after a restart, and that is not an error.
+	InsertMarketSignal(ctx context.Context, arg InsertMarketSignalParams) (int64, error)
 	// Queries backing paper trading: simulated spot orders against live prices, per Clerk user.
 	//
 	// Two rules shape every statement here.
@@ -185,6 +190,10 @@ type Querier interface {
 	// GetSymbol per symbol, so a batch of misses costs one query however large it is.
 	ListEligibleAmong(ctx context.Context, symbols []string) ([]string, error)
 	ListEligibleSymbols(ctx context.Context, arg ListEligibleSymbolsParams) ([]Symbol, error)
+	// One page of the feed, newest first. Every filter is optional: a NULL scalar or an empty
+	// symbol list matches everything. The caller asks for one row more than it serves to learn
+	// whether an older page exists.
+	ListMarketSignals(ctx context.Context, arg ListMarketSignalsParams) ([]MarketSignal, error)
 	// Every open order, for the matcher's startup load and its periodic safety-net reload. Served
 	// by the partial index on status = 'NEW'.
 	ListOpenPaperOrders(ctx context.Context) ([]ListOpenPaperOrdersRow, error)
@@ -277,6 +286,9 @@ type Querier interface {
 	// Taken by the sweep so that several API replicas running the same ticker do not delete the
 	// same rows at once. Transaction-scoped, so a replica that dies mid-sweep releases it.
 	TryAlertRetentionLock(ctx context.Context, lockKey int64) (bool, error)
+	// Taken by the retention sweep. Transaction-scoped, so a process that dies mid-sweep
+	// releases it.
+	TrySignalRetentionLock(ctx context.Context, lockKey int64) (bool, error)
 	// Taken by the sweep so that several API replicas running the same ticker do not delete the
 	// same rows at once. Transaction-scoped, so a replica that dies mid-sweep releases it.
 	TryWatchlistRetentionLock(ctx context.Context, lockKey int64) (bool, error)
