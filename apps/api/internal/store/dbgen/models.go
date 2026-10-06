@@ -46,6 +46,18 @@ type MarketSignal struct {
 	CreatedAt      pgtype.Timestamptz
 }
 
+type NewsItem struct {
+	ID          int64
+	Source      string
+	ExternalID  string
+	Title       string
+	Url         string
+	Category    string
+	Symbols     []string
+	PublishedAt pgtype.Timestamptz
+	CreatedAt   pgtype.Timestamptz
+}
+
 type PaperAccount struct {
 	ID              pgtype.UUID
 	ClerkUserID     string

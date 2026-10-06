@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"sync"
@@ -27,6 +28,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/ingest"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/news"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/papermatch"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/papertrade"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/prices"
@@ -313,6 +315,37 @@ func run() error {
 		wg.Wait()
 	}()
 
+	// The news poller. It lives here because the worker is single-instance: one poller, so
+	// the sources see one reader no matter how many API replicas run. Closed at once when
+	// news is off.
+	var newsPoller *news.Poller
+	if cfg.NewsEnabled {
+		sources, err := news.NewSources(cfg.NewsSources, &http.Client{})
+		if err != nil {
+			return fmt.Errorf("news sources: %w", err)
+		}
+		newsStore := store.NewNewsStore(db)
+		newsPoller = news.NewPoller(news.PollerOptions{
+			Sources:   sources,
+			Store:     newsStore,
+			Universe:  newsStore,
+			Interval:  cfg.NewsPollInterval,
+			Retention: cfg.NewsRetention,
+			Logger:    logger,
+		})
+		logger.Info("news poller enabled",
+			slog.Any("sources", cfg.NewsSources),
+			slog.Int64("interval_s", int64(cfg.NewsPollInterval/time.Second)),
+		)
+	}
+	newsDone := make(chan struct{})
+	go func() {
+		defer close(newsDone)
+		if newsPoller != nil {
+			newsPoller.Run(ctx)
+		}
+	}()
+
 	// The signals retention sweep, likewise closed at once when signals are off.
 	signalsDone := make(chan struct{})
 	go func() {
@@ -335,9 +368,9 @@ func run() error {
 		logger.Info("shutdown signal received")
 	}
 
-	// All five unwind with the context; this bounds how long that may take before the
+	// All six unwind with the context; this bounds how long that may take before the
 	// process exits anyway. One deadline covers them all, because a shutdown that waited the
-	// full timeout for each could take five times as long as the platform allows.
+	// full timeout for each could take six times as long as the platform allows.
 	//
 	// A context rather than time.After: its Done channel stays closed once the deadline
 	// passes, so every wait below sees it. A time.After channel delivers once, and the wait
@@ -373,6 +406,12 @@ func run() error {
 	case <-signalsDone:
 	case <-deadline:
 		logger.Warn("the signals retention sweep did not stop within the shutdown timeout",
+			slog.Int64("timeout_ms", shutdownTimeout.Milliseconds()))
+	}
+	select {
+	case <-newsDone:
+	case <-deadline:
+		logger.Warn("the news poller did not stop within the shutdown timeout",
 			slog.Int64("timeout_ms", shutdownTimeout.Milliseconds()))
 	}
 

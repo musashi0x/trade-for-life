@@ -57,6 +57,8 @@ type Querier interface {
 	DeleteAlertsOlderThan(ctx context.Context, arg DeleteAlertsOlderThanParams) (int64, error)
 	// Deletes up to batch_size of the oldest rows created before the cutoff.
 	DeleteMarketSignalsOlderThan(ctx context.Context, arg DeleteMarketSignalsOlderThanParams) (int64, error)
+	// Deletes up to batch_size of the oldest items published before the cutoff.
+	DeleteNewsItemsPublishedBefore(ctx context.Context, arg DeleteNewsItemsPublishedBeforeParams) (int64, error)
 	DeletePaperBalances(ctx context.Context, accountID pgtype.UUID) error
 	DeletePaperEquitySnapshotsBefore(ctx context.Context, takenAt pgtype.Timestamptz) (int64, error)
 	DeletePaperPositions(ctx context.Context, accountID pgtype.UUID) error
@@ -141,6 +143,9 @@ type Querier interface {
 	// Records one signal. A repeat of an event_id already stored is a no-op: the producer may
 	// hand the same confirm over again after a restart, and that is not an error.
 	InsertMarketSignal(ctx context.Context, arg InsertMarketSignalParams) (int64, error)
+	// Records one headline. A repeat of an item already stored for the same source is a no-op:
+	// every poll re-offers the feed's recent items.
+	InsertNewsItem(ctx context.Context, arg InsertNewsItemParams) (int64, error)
 	// Queries backing paper trading: simulated spot orders against live prices, per Clerk user.
 	//
 	// Two rules shape every statement here.
@@ -194,6 +199,10 @@ type Querier interface {
 	// symbol list matches everything. The caller asks for one row more than it serves to learn
 	// whether an older page exists.
 	ListMarketSignals(ctx context.Context, arg ListMarketSignalsParams) ([]MarketSignal, error)
+	// One page of the feed, newest publish time first, keyset-paged on (published_at, id). Every
+	// filter is optional: an empty list or a NULL scalar matches everything. The caller asks for
+	// one row more than it serves to learn whether an older page exists.
+	ListNewsItems(ctx context.Context, arg ListNewsItemsParams) ([]NewsItem, error)
 	// Every open order, for the matcher's startup load and its periodic safety-net reload. Served
 	// by the partial index on status = 'NEW'.
 	ListOpenPaperOrders(ctx context.Context) ([]ListOpenPaperOrdersRow, error)
@@ -238,6 +247,9 @@ type Querier interface {
 	// kind is always WATCHLIST; the column stays so the dispatcher's row shape does
 	// not change. DISTINCT is the safety net against duplicate watchlist rows.
 	ListTelegramDeliveryTargets(ctx context.Context, arg ListTelegramDeliveryTargetsParams) ([]ListTelegramDeliveryTargetsRow, error)
+	// The USDT universe the tagger matches headlines against. Pairs that stopped being eligible
+	// are included: a delisting headline names exactly such a pair.
+	ListUSDTBaseAssets(ctx context.Context) ([]ListUSDTBaseAssetsRow, error)
 	// Returns one row per watchlist symbol, joined with the per-symbol Telegram
 	// direction preference. The COALESCE keeps the BOTH default visible to the
 	// web app: a row with no entry in telegram_watchlist_direction reads as
@@ -286,6 +298,9 @@ type Querier interface {
 	// Taken by the sweep so that several API replicas running the same ticker do not delete the
 	// same rows at once. Transaction-scoped, so a replica that dies mid-sweep releases it.
 	TryAlertRetentionLock(ctx context.Context, lockKey int64) (bool, error)
+	// Taken by the retention sweep. Transaction-scoped, so a process that dies mid-sweep
+	// releases it.
+	TryNewsRetentionLock(ctx context.Context, lockKey int64) (bool, error)
 	// Taken by the retention sweep. Transaction-scoped, so a process that dies mid-sweep
 	// releases it.
 	TrySignalRetentionLock(ctx context.Context, lockKey int64) (bool, error)

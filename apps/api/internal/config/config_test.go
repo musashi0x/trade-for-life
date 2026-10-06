@@ -436,3 +436,85 @@ func TestCheckWorker(t *testing.T) {
 		})
 	}
 }
+
+func TestNewsSettings(t *testing.T) {
+	tests := []struct {
+		name        string
+		env         map[string]string
+		wantSources []string
+		wantPoll    time.Duration
+		wantRetain  time.Duration
+		wantErr     []string
+	}{
+		{
+			name:        "defaults",
+			wantSources: []string{"binance", "decrypt", "bitcoinmagazine", "coindesk", "cointelegraph"},
+			wantPoll:    5 * time.Minute,
+			wantRetain:  30 * 24 * time.Hour,
+		},
+		{
+			name:        "subset, normalised and de-duplicated",
+			env:         map[string]string{"NEWS_SOURCES": " Binance,decrypt,,decrypt "},
+			wantSources: []string{"binance", "decrypt"},
+			wantPoll:    5 * time.Minute,
+			wantRetain:  30 * 24 * time.Hour,
+		},
+		{
+			name:    "unknown source",
+			env:     map[string]string{"NEWS_SOURCES": "binance,reddit"},
+			wantErr: []string{"NEWS_SOURCES", "reddit"},
+		},
+		{
+			name:    "empty while enabled",
+			env:     map[string]string{"NEWS_ENABLED": "true", "NEWS_SOURCES": ""},
+			wantErr: []string{"NEWS_SOURCES"},
+		},
+		{
+			name:        "empty while disabled is allowed",
+			env:         map[string]string{"NEWS_SOURCES": ""},
+			wantSources: nil,
+			wantPoll:    5 * time.Minute,
+			wantRetain:  30 * 24 * time.Hour,
+		},
+		{
+			name:    "poll interval below the floor",
+			env:     map[string]string{"NEWS_POLL_INTERVAL": "30s"},
+			wantErr: []string{"NEWS_POLL_INTERVAL"},
+		},
+		{
+			name:    "retention below the floor",
+			env:     map[string]string{"NEWS_RETENTION": "12h"},
+			wantErr: []string{"NEWS_RETENTION"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setValid(t)
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+			cfg, err := config.Load("worker")
+			if len(tt.wantErr) > 0 {
+				if err == nil {
+					t.Fatal("Load() = nil, want an error")
+				}
+				for _, want := range tt.wantErr {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error does not mention %s: %v", want, err)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() = %v", err)
+			}
+			if strings.Join(cfg.NewsSources, ",") != strings.Join(tt.wantSources, ",") {
+				t.Errorf("NewsSources = %v, want %v", cfg.NewsSources, tt.wantSources)
+			}
+			if cfg.NewsPollInterval != tt.wantPoll || cfg.NewsRetention != tt.wantRetain {
+				t.Errorf("poll/retention = %v/%v, want %v/%v",
+					cfg.NewsPollInterval, cfg.NewsRetention, tt.wantPoll, tt.wantRetain)
+			}
+		})
+	}
+}

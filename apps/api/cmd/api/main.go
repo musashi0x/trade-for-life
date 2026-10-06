@@ -31,6 +31,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/marketdata"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/newsapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/paperapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/prices"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/scanapi"
@@ -199,6 +200,14 @@ func run() error {
 	if cfg.SignalsEnabled {
 		signalapi.New(signalapi.Options{
 			Store:  store.NewSignalStore(db),
+			Logger: logger,
+		}).Register(public)
+	}
+
+	// The news feed, on the same terms as signals: public, and absent while the flag is off.
+	if cfg.NewsEnabled {
+		newsapi.New(newsapi.Options{
+			Store:  store.NewNewsStore(db),
 			Logger: logger,
 		}).Register(public)
 	}

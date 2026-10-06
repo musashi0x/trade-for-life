@@ -18,6 +18,7 @@ import (
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/news"
 )
 
 // Environment names the deployment context. It gates behaviour that should differ between
@@ -67,6 +68,16 @@ const DefaultSignalRetention = 30 * 24 * time.Hour
 // delete a 1d crossover before the next 1d candle closes, which is a misread unit rather
 // than a deliberate choice.
 const MinSignalRetention = 24 * time.Hour
+
+// News feed defaults and floors. A poll interval under a minute would be impolite to the
+// sources for no gain: none of them publishes that often, and the feeds advertise a 5 minute
+// TTL.
+const (
+	DefaultNewsPollInterval = 5 * time.Minute
+	MinNewsPollInterval     = time.Minute
+	DefaultNewsRetention    = 30 * 24 * time.Hour
+	MinNewsRetention        = 24 * time.Hour
+)
 
 // RecommendedWatchlistRetention is the production value for WATCHLIST_RETENTION.
 //
@@ -193,6 +204,14 @@ type Config struct {
 	// it.
 	SignalRetention time.Duration
 
+	// NewsEnabled gates the news feed in both binaries: the worker polls the sources and the
+	// API mounts GET /v1/news. NewsSources, NewsPollInterval and NewsRetention are read by the
+	// worker only; the API serves whatever is stored.
+	NewsEnabled      bool
+	NewsSources      []string
+	NewsPollInterval time.Duration
+	NewsRetention    time.Duration
+
 	// PaperTradingEnabled gates simulated trading in both binaries. Off, the API does not
 	// mount /v1/paper and the worker builds neither the price feed nor the matcher, so the
 	// feature costs nothing until a deployment opts in.
@@ -273,6 +292,10 @@ func (c *Config) LogValue() slog.Value {
 		slog.Bool("crossover_enabled", c.CrossoverEnabled),
 		slog.Bool("signals_enabled", c.SignalsEnabled),
 		slog.Int64("signal_retention_hours", int64(c.SignalRetention/time.Hour)),
+		slog.Bool("news_enabled", c.NewsEnabled),
+		slog.Any("news_sources", c.NewsSources),
+		slog.Int64("news_poll_interval_s", int64(c.NewsPollInterval/time.Second)),
+		slog.Int64("news_retention_hours", int64(c.NewsRetention/time.Hour)),
 		slog.Bool("paper_trading_enabled", c.PaperTradingEnabled),
 		slog.String("paper_starting_balance", c.PaperStartingBalance.String()),
 		slog.String("paper_maker_fee", c.PaperMakerFee.String()),
@@ -427,6 +450,22 @@ func Load(service string) (*Config, error) {
 	case cfg.SignalRetention < MinSignalRetention:
 		problems = append(problems, fmt.Sprintf(
 			"SIGNALS_RETENTION must be at least %s, got %s", MinSignalRetention, cfg.SignalRetention))
+	}
+
+	// News feed. Like signals, the settings are validated with the flag off so a typo in
+	// NEWS_SOURCES surfaces at deploy time.
+	cfg.NewsEnabled = strings.EqualFold(os.Getenv("NEWS_ENABLED"), "true")
+	cfg.NewsSources, err = newsSources(cfg.NewsEnabled)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+	cfg.NewsPollInterval, err = durationAtLeast("NEWS_POLL_INTERVAL", DefaultNewsPollInterval, MinNewsPollInterval)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+	cfg.NewsRetention, err = durationAtLeast("NEWS_RETENTION", DefaultNewsRetention, MinNewsRetention)
+	if err != nil {
+		problems = append(problems, err.Error())
 	}
 
 	// Paper trading. Every setting has a working default, and the values are validated even
@@ -615,6 +654,53 @@ func positiveInt(key string, fallback int) (int, error) {
 // Zero is a meaningful value for the settings that use this — it is how a window is turned
 // off — so only an unparseable or negative value is a problem. A negative window would mean
 // a cutoff in the future, which is "delete everything".
+// durationAtLeast reads an optional Go duration, defaulting when unset and refusing values
+// below minimum.
+func durationAtLeast(key string, fallback, minimum time.Duration) (time.Duration, error) {
+	value, err := optionalDuration(key)
+	switch {
+	case err != nil:
+		return 0, err
+	case value == 0:
+		return fallback, nil
+	case value < minimum:
+		return 0, fmt.Errorf("%s must be at least %s, got %s", key, minimum, value)
+	}
+	return value, nil
+}
+
+// newsSources reads NEWS_SOURCES: a comma list of known source ids, defaulting to all of
+// them. An empty list is refused while news is enabled, since the feed would never fill.
+func newsSources(enabled bool) ([]string, error) {
+	raw, set := os.LookupEnv("NEWS_SOURCES")
+	if !set {
+		return append([]string(nil), news.SourceIDs...), nil
+	}
+	var sources []string
+	var unknown []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		id := strings.ToLower(strings.TrimSpace(part))
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if !news.IsKnownSource(id) {
+			unknown = append(unknown, id)
+			continue
+		}
+		sources = append(sources, id)
+	}
+	if len(unknown) > 0 {
+		return nil, fmt.Errorf("NEWS_SOURCES has unknown source(s) %s; known: %s",
+			strings.Join(unknown, ", "), strings.Join(news.SourceIDs, ", "))
+	}
+	if enabled && len(sources) == 0 {
+		return nil, errors.New("NEWS_SOURCES is empty while NEWS_ENABLED=true")
+	}
+	return sources, nil
+}
+
 func optionalDuration(key string) (time.Duration, error) {
 	raw := os.Getenv(key)
 	if raw == "" {
