@@ -104,6 +104,20 @@ const (
 	DefaultPaperBalanceCap = "1000000"
 )
 
+// Live market stream defaults.
+//
+// The symbol cap bounds what the worker's single focus connection carries: seven streams a
+// symbol (book, trades, five candle intervals), so 25 symbols is 175 streams on one socket.
+// MaxMarketStreamSymbols keeps 7×N under Binance's 1024-stream connection limit with room
+// to spare. The per-caller cap is a workspace in a few tabs; the per-replica ceiling bounds
+// the goroutines and buffers one API process will hold for open streams.
+const (
+	DefaultMarketStreamMaxSymbols   = 25
+	MaxMarketStreamSymbols          = 100
+	DefaultMarketStreamMaxPerCaller = 4
+	DefaultMarketStreamMaxStreams   = 1000
+)
+
 // Config is the fully validated configuration for either binary.
 type Config struct {
 	// Service names the running binary in every log line.
@@ -236,6 +250,19 @@ type Config struct {
 	// equity, so it needs no prices and losing money first cannot raise the allowance.
 	PaperTopupMax   decimal.Decimal
 	PaperBalanceCap decimal.Decimal
+
+	// MarketStreamEnabled gates the live market stream in both binaries: the worker's focus
+	// connection (depth, trades, forming candles for viewed symbols) and the API's
+	// `/v1/market/stream` route. It also starts the mini-ticker feed, which the 24h ticker
+	// reads, when paper trading is off.
+	//
+	// MarketStreamMaxSymbols caps how many symbols the worker focuses at once (worker only).
+	// MarketStreamMaxPerCaller and MarketStreamMaxStreams cap concurrent streams per caller
+	// and per API replica (API only). Both caps are process-local, like the rate limiters.
+	MarketStreamEnabled      bool
+	MarketStreamMaxSymbols   int
+	MarketStreamMaxPerCaller int
+	MarketStreamMaxStreams   int
 }
 
 // AuthEnabled reports whether the authenticated endpoints can be served.
@@ -314,6 +341,10 @@ func (c *Config) LogValue() slog.Value {
 		slog.Int("paper_max_open_orders", c.PaperMaxOpenOrders),
 		slog.String("paper_topup_max", c.PaperTopupMax.String()),
 		slog.String("paper_balance_cap", c.PaperBalanceCap.String()),
+		slog.Bool("market_stream_enabled", c.MarketStreamEnabled),
+		slog.Int("market_stream_max_symbols", c.MarketStreamMaxSymbols),
+		slog.Int("market_stream_max_per_caller", c.MarketStreamMaxPerCaller),
+		slog.Int("market_stream_max_streams", c.MarketStreamMaxStreams),
 	)
 }
 
@@ -549,6 +580,25 @@ func Load(service string) (*Config, error) {
 				"PAPER_STARTING_BALANCE (%s) must be below PAPER_BALANCE_CAP (%s)",
 				cfg.PaperStartingBalance, cfg.PaperBalanceCap))
 		}
+	}
+
+	// Live market stream. Off by default; the caps are validated even with the flag off so a
+	// bad value surfaces at deploy time rather than the day the flag is flipped.
+	cfg.MarketStreamEnabled = strings.EqualFold(os.Getenv("MARKET_STREAM_ENABLED"), "true")
+	cfg.MarketStreamMaxSymbols, err = intInRange(
+		"MARKET_STREAM_MAX_SYMBOLS", DefaultMarketStreamMaxSymbols, 1, MaxMarketStreamSymbols)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+	cfg.MarketStreamMaxPerCaller, err = positiveInt(
+		"MARKET_STREAM_MAX_PER_CALLER", DefaultMarketStreamMaxPerCaller)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+	cfg.MarketStreamMaxStreams, err = positiveInt(
+		"MARKET_STREAM_MAX_STREAMS", DefaultMarketStreamMaxStreams)
+	if err != nil {
+		problems = append(problems, err.Error())
 	}
 
 	cfg.ClerkSecretKey = os.Getenv("CLERK_SECRET_KEY")

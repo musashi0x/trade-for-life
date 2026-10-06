@@ -289,7 +289,7 @@ func TestPricePipelineRecordsStreamPricesAndFollowsTheUniverse(t *testing.T) {
 		}
 		defer conn.Close()
 		_ = conn.WriteMessage(websocket.TextMessage, []byte(`[
-			{"e":"24hrMiniTicker","E":1700000000123,"s":"BTCUSDT","c":"63250.01000000"},
+			{"e":"24hrMiniTicker","E":1700000000123,"s":"BTCUSDT","c":"63250.01000000","o":"62000.00000000","h":"64000.00000000","l":"61000.00000000","v":"10.50000000","q":"650000.00000000"},
 			{"e":"24hrMiniTicker","E":1700000000124,"s":"NOTLISTEDUSDT","c":"1.00000000"}
 		]`))
 		for {
@@ -322,9 +322,23 @@ func TestPricePipelineRecordsStreamPricesAndFollowsTheUniverse(t *testing.T) {
 		t.Error("a symbol outside the universe was recorded")
 	}
 
+	// The same frame feeds the 24h ticker hash, in its own encoding, leaving tfl:px as is.
+	eventually(t, "BTCUSDT's 24h window to be recorded", func() bool {
+		return mr.HGet(prices.TickerHashKey, "BTCUSDT") != ""
+	})
+	if got := mr.HGet(prices.TickerHashKey, "BTCUSDT"); got != "62000|64000|61000|63250.01|10.5|650000|1700000000123" {
+		t.Errorf("ticker = %q", got)
+	}
+	if got := mr.HGet(prices.HashKey, "BTCUSDT"); got != "63250.01|1700000000123" {
+		t.Errorf("price encoding changed: %q", got)
+	}
+
 	pipeline.OnUniverseRefreshed(context.Background(), []string{"ETHUSDT"}, []string{"BTCUSDT"})
 	if _, ok, _ := store.Get(context.Background(), "BTCUSDT"); ok {
 		t.Error("a retired symbol still has a price")
+	}
+	if mr.HGet(prices.TickerHashKey, "BTCUSDT") != "" {
+		t.Error("a retired symbol still has a 24h ticker")
 	}
 	if pipeline.eligible.Contains("BTCUSDT") || !pipeline.eligible.Contains("ETHUSDT") {
 		t.Error("the eligible set did not follow the refresh")
@@ -348,5 +362,40 @@ func TestPricePipelineSeedFailureLeavesAnEmptySet(t *testing.T) {
 	}
 	if findLog(logs.lines(t), "loading the eligible symbols for the price feed failed") == nil {
 		t.Error("the failed seed was not reported")
+	}
+}
+
+type blockingTickerStore struct{ release chan struct{} }
+
+func (s blockingTickerStore) WriteTickers(ctx context.Context, _ []binance.PriceSample, _ func(string) bool) error {
+	select {
+	case <-s.release:
+	case <-ctx.Done():
+	}
+	return nil
+}
+
+// A stalled Redis must never reach the feed's read goroutine: a full queue drops the batch
+// at once and says so.
+func TestTickerWriterDropsRatherThanBlocksWhenTheQueueIsFull(t *testing.T) {
+	logger, logs := testLogger()
+	store := blockingTickerStore{release: make(chan struct{})}
+	t.Cleanup(func() { close(store.release) })
+	writer := newTickerWriter(store, &prices.EligibleSet{}, logger, 1)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 5 {
+			writer.Offer(context.Background(), []binance.PriceSample{priceSample("BTCUSDT", "1")})
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Offer blocked on a full queue")
+	}
+	if findLog(logs.lines(t), "ticker batch dropped; the queue is full") == nil {
+		t.Error("the dropped batch was not reported")
 	}
 }

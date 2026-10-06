@@ -28,6 +28,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/ingest"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/marketstream"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/news"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/papermatch"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/papertrade"
@@ -178,8 +179,9 @@ func run() error {
 
 	ingestStore := store.NewIngestStore(db)
 
-	// The live price feed exists only for paper trading. Off means no connection at all
-	// rather than a feed whose prices nobody reads, so the cost of the default is zero.
+	// The live price feed exists for paper trading and the market stream's 24h ticker. With
+	// both off there is no connection at all rather than a feed whose prices nobody reads,
+	// so the cost of the default is zero.
 	var (
 		pipeline            *pricePipeline
 		matcher             *papermatch.Matcher
@@ -235,9 +237,48 @@ func run() error {
 			slog.String("hash", prices.HashKey),
 			slog.Int("eligible_symbols", pipeline.eligible.Len()),
 		)
+	} else if cfg.MarketStreamEnabled {
+		// The live market stream's 24h ticker (tfl:t24) comes from the same mini-ticker
+		// feed, so the stream starts the feed even with paper trading off. The matcher and
+		// the equity jobs stay paper-only.
+		pipeline = newPricePipeline(pricePipelineOptions{
+			Store:      prices.NewStore(redis.Client, time.Now),
+			Logger:     logger,
+			StaleAfter: cfg.PaperPriceStaleAfter,
+		})
+		pipeline.Seed(ctx, func(ctx context.Context) ([]string, error) {
+			return ingestStore.ScanSymbols(ctx, 0, 0)
+		})
+		onUniverseRefreshed = pipeline.OnUniverseRefreshed
+		logger.Info("price feed enabled for the market stream",
+			slog.String("stream", binance.MiniTickerStreamPath),
+			slog.String("ticker_hash", prices.TickerHashKey),
+			slog.Int("eligible_symbols", pipeline.eligible.Len()),
+		)
 	} else {
 		logger.Info("price feed disabled",
-			slog.String("enable_with", "PAPER_TRADING_ENABLED=true"),
+			slog.String("enable_with", "PAPER_TRADING_ENABLED=true or MARKET_STREAM_ENABLED=true"),
+		)
+	}
+
+	// The live market stream: book, trades, and forming candles for the symbols viewers
+	// have open, published through Redis for the API's SSE endpoint. Off means no focus
+	// connection at all. It reads the eligible set the price pipeline above maintains.
+	var market *marketStreamPipeline
+	if cfg.MarketStreamEnabled {
+		market = newMarketStreamPipeline(marketStreamPipelineOptions{
+			Redis:      redis.Client,
+			Eligible:   pipeline.eligible,
+			MaxSymbols: cfg.MarketStreamMaxSymbols,
+			Logger:     logger,
+		})
+		logger.Info("market stream enabled",
+			slog.Int("max_symbols", cfg.MarketStreamMaxSymbols),
+			slog.String("interest_key", marketstream.InterestKey),
+		)
+	} else {
+		logger.Info("market stream disabled",
+			slog.String("enable_with", "MARKET_STREAM_ENABLED=true"),
 		)
 	}
 
@@ -299,6 +340,15 @@ func run() error {
 		defer close(priceDone)
 		if pipeline != nil {
 			pipeline.Run(ctx)
+		}
+	}()
+
+	// The market stream, likewise closed at once when its flag is off.
+	marketDone := make(chan struct{})
+	go func() {
+		defer close(marketDone)
+		if market != nil {
+			market.Run(ctx)
 		}
 	}()
 
@@ -368,9 +418,9 @@ func run() error {
 		logger.Info("shutdown signal received")
 	}
 
-	// All six unwind with the context; this bounds how long that may take before the
+	// All seven unwind with the context; this bounds how long that may take before the
 	// process exits anyway. One deadline covers them all, because a shutdown that waited the
-	// full timeout for each could take six times as long as the platform allows.
+	// full timeout for each could take seven times as long as the platform allows.
 	//
 	// A context rather than time.After: its Done channel stays closed once the deadline
 	// passes, so every wait below sees it. A time.After channel delivers once, and the wait
@@ -412,6 +462,12 @@ func run() error {
 	case <-newsDone:
 	case <-deadline:
 		logger.Warn("the news poller did not stop within the shutdown timeout",
+			slog.Int64("timeout_ms", shutdownTimeout.Milliseconds()))
+	}
+	select {
+	case <-marketDone:
+	case <-deadline:
+		logger.Warn("the market stream did not stop within the shutdown timeout",
 			slog.Int64("timeout_ms", shutdownTimeout.Milliseconds()))
 	}
 

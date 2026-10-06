@@ -151,3 +151,76 @@ func TestParseMiniTickerArrayKeepsExactDecimals(t *testing.T) {
 		t.Errorf("price = %s, want 12345678.12345678", got[0].Price)
 	}
 }
+
+// The 24h window rides on the same entry as the price. It is parsed exactly, and a bad
+// figure costs only the stats — never the price paper fills depend on.
+func TestParseMiniTickerArrayCarriesThe24hWindow(t *testing.T) {
+	got, err := binance.ParseMiniTickerArray([]byte(documentedMiniTickerArray))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	stats := got[0].Stats
+	if stats == nil {
+		t.Fatal("Stats = nil for a documented entry")
+	}
+	checks := []struct {
+		name string
+		got  decimal.Decimal
+		want string
+	}{
+		{"open", stats.Open, "62000"},
+		{"high", stats.High, "64000"},
+		{"low", stats.Low, "61000"},
+		{"volume", stats.Volume, "10000"},
+		{"quote volume", stats.QuoteVolume, "630000000"},
+	}
+	for _, c := range checks {
+		if !c.got.Equal(decimal.RequireFromString(c.want)) {
+			t.Errorf("%s = %s, want %s", c.name, c.got, c.want)
+		}
+	}
+}
+
+func TestParseMiniTickerArrayKeepsThePriceWhenStatsAreBad(t *testing.T) {
+	tests := []struct {
+		name  string
+		entry string
+	}{
+		{"missing stats", `{"e":"24hrMiniTicker","E":1,"s":"BTCUSDT","c":"1.5"}`},
+		{"mistyped open", `{"e":"24hrMiniTicker","E":1,"s":"BTCUSDT","c":"1.5","o":1,"h":"2","l":"1","v":"3","q":"4"}`},
+		{"unparseable high", `{"e":"24hrMiniTicker","E":1,"s":"BTCUSDT","c":"1.5","o":"1","h":"x","l":"1","v":"3","q":"4"}`},
+		{"zero low", `{"e":"24hrMiniTicker","E":1,"s":"BTCUSDT","c":"1.5","o":"1","h":"2","l":"0","v":"3","q":"4"}`},
+		{"negative volume", `{"e":"24hrMiniTicker","E":1,"s":"BTCUSDT","c":"1.5","o":"1","h":"2","l":"1","v":"-3","q":"4"}`},
+		{"quote volume missing", `{"e":"24hrMiniTicker","E":1,"s":"BTCUSDT","c":"1.5","o":"1","h":"2","l":"1","v":"3"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := binance.ParseMiniTickerArray([]byte("[" + tt.entry + "]"))
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			if len(got) != 1 {
+				t.Fatalf("samples = %d, want the price kept", len(got))
+			}
+			if !got[0].Price.Equal(decimal.RequireFromString("1.5")) {
+				t.Errorf("price = %s, want 1.5", got[0].Price)
+			}
+			if got[0].Stats != nil {
+				t.Errorf("Stats = %+v, want nil for a bad window", got[0].Stats)
+			}
+		})
+	}
+}
+
+// A pair that has not traded for a day reports zero volume. That is a real figure, not a
+// malformed one.
+func TestParseMiniTickerArrayAcceptsZeroVolume(t *testing.T) {
+	payload := `[{"e":"24hrMiniTicker","E":1,"s":"QUIETUSDT","c":"2","o":"2","h":"2","l":"2","v":"0.00000000","q":"0.00000000"}]`
+	got, err := binance.ParseMiniTickerArray([]byte(payload))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if got[0].Stats == nil || !got[0].Stats.Volume.IsZero() {
+		t.Errorf("Stats = %+v, want a zero-volume window", got[0].Stats)
+	}
+}

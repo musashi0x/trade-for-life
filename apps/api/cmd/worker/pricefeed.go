@@ -235,11 +235,86 @@ func (w *priceWriter) report(interval priceInterval, skipped int64) {
 	w.logger.Info("price feed summary", attrs...)
 }
 
+// tickerWriteStore is the part of prices.Store the ticker writer uses.
+type tickerWriteStore interface {
+	WriteTickers(ctx context.Context, samples []binance.PriceSample, eligible func(symbol string) bool) error
+}
+
+// tickerWriter records each batch's 24-hour windows in the ticker hash, off the feed's read
+// goroutine for the same reason priceWriter is: the read loop must never wait on Redis.
+//
+// It is a second writer rather than a second command in priceWriter's pipeline so the price
+// path stays exactly what paper fills were built against. A Redis stall drops ticker batches
+// here without delaying a single price write.
+type tickerWriter struct {
+	store    tickerWriteStore
+	eligible *prices.EligibleSet
+	logger   *slog.Logger
+	queue    chan []binance.PriceSample
+	failures *logging.Throttle
+}
+
+func newTickerWriter(store tickerWriteStore, eligible *prices.EligibleSet, logger *slog.Logger, queueSize int) *tickerWriter {
+	if queueSize <= 0 {
+		queueSize = priceQueueSize
+	}
+	return &tickerWriter{
+		store:    store,
+		eligible: eligible,
+		logger:   logger,
+		queue:    make(chan []binance.PriceSample, queueSize),
+		failures: logging.NewThrottle(0),
+	}
+}
+
+// Offer enqueues a batch without blocking. It is the ticker writer's priceSink.
+func (w *tickerWriter) Offer(_ context.Context, samples []binance.PriceSample) {
+	select {
+	case w.queue <- samples:
+	default:
+		// The next batch carries every symbol that traded again, so a drop costs a second
+		// of freshness. Throttled: a stall drops one a second for as long as it lasts.
+		w.failures.Warn(w.logger, "ticker_dropped", "ticker batch dropped; the queue is full",
+			slog.Int("queue_size", cap(w.queue)))
+	}
+}
+
+// Run drains the queue into Redis until the context is cancelled.
+func (w *tickerWriter) Run(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case samples := <-w.queue:
+			w.write(ctx, samples)
+		}
+	}
+}
+
+func (w *tickerWriter) write(ctx context.Context, samples []binance.PriceSample) {
+	writeCtx, cancel := context.WithTimeout(ctx, priceWriteTimeout)
+	defer cancel()
+	if err := w.store.WriteTickers(writeCtx, samples, w.eligible.Contains); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		// Degraded, not broken: the header shows the age of the last update it has.
+		w.failures.Warn(w.logger, "ticker_write", "ticker write failed",
+			slog.Int("samples", len(samples)),
+			slog.String("error", err.Error()),
+		)
+		return
+	}
+	w.failures.Reset("ticker_write")
+}
+
 // pricePipeline is the worker's live-price path: the mini-ticker feed, the eligible-symbol
-// filter, and the sinks the feed fans out to.
+// filter, and the sinks the feed fans out to — the price writer (tfl:px), the 24h ticker
+// writer (tfl:t24), and whatever the caller adds.
 type pricePipeline struct {
 	feed     *binance.PriceFeed
 	writer   *priceWriter
+	tickers  *tickerWriter
 	store    *prices.Store
 	eligible *prices.EligibleSet
 	logger   *slog.Logger
@@ -252,7 +327,8 @@ type pricePipelineOptions struct {
 	// Feed is passed through, with OnSamples supplied here. Tests point BaseURL or Dial at
 	// a local server.
 	Feed binance.PriceFeedOptions
-	// Sinks receive every batch after the writer: the paper matcher, when paper trading is on.
+	// Sinks receive every batch after the price and ticker writers: the paper matcher, when
+	// paper trading is on.
 	Sinks []priceSink
 }
 
@@ -265,15 +341,18 @@ func newPricePipeline(opts pricePipelineOptions) *pricePipeline {
 		StaleAfter: opts.StaleAfter,
 	})
 
+	tickers := newTickerWriter(opts.Store, eligible, opts.Logger, 0)
+
 	feedOpts := opts.Feed
 	feedOpts.Logger = opts.Logger
-	feedOpts.OnSamples = fanOut(append([]priceSink{writer.Offer}, opts.Sinks...)...)
+	feedOpts.OnSamples = fanOut(append([]priceSink{writer.Offer, tickers.Offer}, opts.Sinks...)...)
 	feed := binance.NewPriceFeed(feedOpts)
 	writer.feed = feed
 
 	return &pricePipeline{
 		feed:     feed,
 		writer:   writer,
+		tickers:  tickers,
 		store:    opts.Store,
 		eligible: eligible,
 		logger:   opts.Logger,
@@ -314,6 +393,13 @@ func (p *pricePipeline) OnUniverseRefreshed(ctx context.Context, eligible, retir
 	// above already stops new writes for it, so after this nothing brings it back.
 	ctx, cancel := context.WithTimeout(ctx, priceWriteTimeout)
 	defer cancel()
+	if err := p.store.RemoveTickers(ctx, retired); err != nil {
+		p.logger.Warn("removing retired symbols' 24h tickers failed",
+			slog.Int("symbols", len(retired)),
+			slog.String("error", err.Error()),
+			slog.String("effect", "their last 24h figures stay readable but are never refreshed"),
+		)
+	}
 	if err := p.store.Remove(ctx, retired); err != nil {
 		// Not retried: the next refresh does not report these symbols again. What is left
 		// is a price that only ages, which readers already refuse once it is stale, on a
@@ -331,6 +417,7 @@ func (p *pricePipeline) OnUniverseRefreshed(ctx context.Context, eligible, retir
 func (p *pricePipeline) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	wg.Go(func() { p.writer.Run(ctx) })
+	wg.Go(func() { p.tickers.Run(ctx) })
 	wg.Go(func() { _ = p.feed.Run(ctx) }) // Returns only the context's error.
 	wg.Wait()
 }

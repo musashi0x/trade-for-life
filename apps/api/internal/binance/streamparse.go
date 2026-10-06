@@ -72,6 +72,9 @@ type rawKline struct {
 	Low       string
 	Close     string
 	Volume    string
+	// QuoteVolume is read for the live market stream's forming candle; the closed-candle
+	// path does not use it.
+	QuoteVolume string
 	// IsClosed is true only once the candle has finished.
 	IsClosed bool
 }
@@ -114,6 +117,9 @@ func (k *rawKline) UnmarshalJSON(payload []byte) error {
 	}
 	if err := get("v", &k.Volume); err != nil {
 		return fmt.Errorf("kline volume: %w", err)
+	}
+	if err := get("q", &k.QuoteVolume); err != nil {
+		return fmt.Errorf("kline quote volume: %w", err)
 	}
 	if err := get("x", &k.IsClosed); err != nil {
 		return fmt.Errorf("kline closed flag: %w", err)

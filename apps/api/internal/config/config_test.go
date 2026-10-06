@@ -596,3 +596,90 @@ func TestPaperTopupCrossChecks(t *testing.T) {
 		})
 	}
 }
+
+func TestMarketStreamDefaults(t *testing.T) {
+	setValid(t)
+
+	cfg, err := config.Load("api")
+	if err != nil {
+		t.Fatalf("Load() = %v", err)
+	}
+	if cfg.MarketStreamEnabled {
+		t.Error("MarketStreamEnabled = true, want off by default")
+	}
+	if cfg.MarketStreamMaxSymbols != 25 {
+		t.Errorf("MarketStreamMaxSymbols = %d, want 25", cfg.MarketStreamMaxSymbols)
+	}
+	if cfg.MarketStreamMaxPerCaller != 4 {
+		t.Errorf("MarketStreamMaxPerCaller = %d, want 4", cfg.MarketStreamMaxPerCaller)
+	}
+	if cfg.MarketStreamMaxStreams != config.DefaultMarketStreamMaxStreams {
+		t.Errorf("MarketStreamMaxStreams = %d, want %d",
+			cfg.MarketStreamMaxStreams, config.DefaultMarketStreamMaxStreams)
+	}
+}
+
+func TestMarketStreamSettings(t *testing.T) {
+	tests := []struct {
+		name    string
+		key     string
+		raw     string
+		wantErr bool
+	}{
+		{name: "the flag turns on", key: "MARKET_STREAM_ENABLED", raw: "true"},
+		{name: "a smaller symbol cap", key: "MARKET_STREAM_MAX_SYMBOLS", raw: "5"},
+		{name: "the largest symbol cap", key: "MARKET_STREAM_MAX_SYMBOLS", raw: "100"},
+		// Seven streams a symbol: past 100 the one focus connection nears Binance's
+		// 1024-stream limit.
+		{name: "a symbol cap past the connection limit is refused", key: "MARKET_STREAM_MAX_SYMBOLS", raw: "147", wantErr: true},
+		{name: "a zero symbol cap is refused", key: "MARKET_STREAM_MAX_SYMBOLS", raw: "0", wantErr: true},
+		{name: "a zero per-caller cap is refused", key: "MARKET_STREAM_MAX_PER_CALLER", raw: "0", wantErr: true},
+		{name: "a per-caller cap must be a number", key: "MARKET_STREAM_MAX_PER_CALLER", raw: "four", wantErr: true},
+		{name: "a negative replica ceiling is refused", key: "MARKET_STREAM_MAX_STREAMS", raw: "-1", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setValid(t)
+			t.Setenv(tt.key, tt.raw)
+
+			cfg, err := config.Load("worker")
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("Load() = nil error for %s=%q, want a refusal", tt.key, tt.raw)
+				}
+				if !strings.Contains(err.Error(), tt.key) {
+					t.Errorf("error does not name %s: %v", tt.key, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() = %v, want no error", err)
+			}
+			if tt.key == "MARKET_STREAM_ENABLED" && !cfg.MarketStreamEnabled {
+				t.Error("MarketStreamEnabled = false after MARKET_STREAM_ENABLED=true")
+			}
+		})
+	}
+}
+
+// The startup line is how an operator confirms the flag and caps reached the process.
+func TestMarketStreamSettingsAreLogged(t *testing.T) {
+	setValid(t)
+	t.Setenv("MARKET_STREAM_ENABLED", "true")
+	t.Setenv("MARKET_STREAM_MAX_SYMBOLS", "12")
+
+	cfg, err := config.Load("api")
+	if err != nil {
+		t.Fatalf("Load() = %v", err)
+	}
+	rendered := cfg.LogValue().String()
+	for _, want := range []string{
+		"market_stream_enabled=true", "market_stream_max_symbols=12",
+		"market_stream_max_per_caller=4", "market_stream_max_streams=",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("LogValue lacks %q: %s", want, rendered)
+		}
+	}
+}

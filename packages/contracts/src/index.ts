@@ -789,3 +789,116 @@ export interface NewsResponse {
   /** Pass back as `before` for the next older page; null on the last page. */
   nextBefore: string | null;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Live market stream — `GET /v1/market/stream?symbol=&interval=` (server-sent events)
+//
+// The stream opens with a snapshot (`ticker`, `depth`, `trades`, `kline` for the requested
+// interval, in that order, each only when the server holds one, then `status` when known) and
+// continues with live events. The SSE event name is the `type` below; the `data` line is the
+// JSON payload. Prices, quantities and volumes are Binance's decimal strings, passed through
+// verbatim so a book price clicked into the order form is the exact tick Binance printed.
+// A `: ping` comment arrives at least every 15 seconds.
+// ---------------------------------------------------------------------------------------------
+
+/** One order-book level: `[price, quantity]`. */
+export type MarketBookLevel = [price: DecimalString, quantity: DecimalString];
+
+/** `ticker`: Binance's rolling 24-hour window, with the change derived from open and last. */
+export interface MarketTicker24h {
+  symbol: string;
+  open: DecimalString;
+  high: DecimalString;
+  low: DecimalString;
+  last: DecimalString;
+  /** Base-asset volume. */
+  volume: DecimalString;
+  /** Quote-asset (USDT) volume. */
+  quoteVolume: DecimalString;
+  /** `last - open`. */
+  change: DecimalString;
+  /** `(last - open) / open × 100`, two decimal places; `"0.00"` when open is zero. */
+  changePercent: DecimalString;
+  /**
+   * Binance's time of the last update, epoch ms. A quiet pair only updates when it trades, so
+   * this is how old the figures are.
+   */
+  eventTime: number;
+}
+
+/** `depth`: the top 20 levels each side, a full snapshot per event (≤ 5 per second). */
+export interface MarketDepth {
+  symbol: string;
+  /** Increases with every book change; keep the highest seen and ignore older events. */
+  lastUpdateId: number;
+  /** Best (highest) bid first. */
+  bids: MarketBookLevel[];
+  /** Best (lowest) ask first. */
+  asks: MarketBookLevel[];
+  /** When the server received the snapshot, epoch ms (Binance sends no time on this stream). */
+  time: number;
+}
+
+/** One aggregate trade. */
+export interface MarketTrade {
+  /** Binance's aggregate trade id, increasing per symbol. */
+  id: number;
+  price: DecimalString;
+  quantity: DecimalString;
+  /** Trade time, epoch ms. */
+  time: number;
+  /** True when the buyer's order was resting: the taker sold, so the trade prints as a sell. */
+  buyerMaker: boolean;
+}
+
+/**
+ * `trades`: a batch, newest first (≤ 50). A `snapshot` batch replaces the list; a live batch is
+ * prepended. Batches can overlap where the snapshot meets the live stream, so deduplicate on
+ * `id`.
+ */
+export interface MarketTrades {
+  symbol: string;
+  snapshot: boolean;
+  trades: MarketTrade[];
+}
+
+/** `kline`: one candle frame for the stream's interval, still forming until `closed`. */
+export interface MarketKlineFrame {
+  symbol: string;
+  interval: Timeframe;
+  openTime: number;
+  closeTime: number;
+  open: DecimalString;
+  high: DecimalString;
+  low: DecimalString;
+  close: DecimalString;
+  volume: DecimalString;
+  quoteVolume?: DecimalString;
+  closed: boolean;
+  /** Binance's event time, epoch ms. */
+  eventTime: number;
+}
+
+/** Whether the book, trades and candle are flowing for the symbol. */
+export type MarketStreamState = 'live' | 'stale';
+
+/**
+ * `status`: sent when the state changes. `stale` follows 10 seconds without data; `live`
+ * follows the first data after that. No status yet means the stream is still connecting.
+ */
+export interface MarketStreamStatus {
+  symbol: string;
+  state: MarketStreamState;
+  /** When the server last received data for the symbol, epoch ms; null when it never has. */
+  lastUpdate: number | null;
+}
+
+/** Every event the stream carries, discriminated by the SSE event name. */
+export type MarketStreamEvent =
+  | { type: 'ticker'; data: MarketTicker24h }
+  | { type: 'depth'; data: MarketDepth }
+  | { type: 'trades'; data: MarketTrades }
+  | { type: 'kline'; data: MarketKlineFrame }
+  | { type: 'status'; data: MarketStreamStatus };
+
+export type MarketStreamEventType = MarketStreamEvent['type'];

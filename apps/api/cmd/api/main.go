@@ -31,6 +31,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/marketdata"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/marketstream"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/newsapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/paperapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/prices"
@@ -212,6 +213,23 @@ func run() error {
 		}).Register(public)
 	}
 
+	// The live market stream: book, trades, forming candle, and 24h ticker for one symbol
+	// over SSE. It shares the public group's access rule and address limit, and is mounted
+	// only when its flag is on, so with the flag off the path answers 404. The hub stops with
+	// the root context, which ends every stream before Shutdown starts waiting.
+	marketStream := mountMarketStream(public, cfg.MarketStreamEnabled, func() *marketstream.Handler {
+		hub := marketstream.NewHub(marketstream.HubOptions{Redis: redis.Client, Logger: logger})
+		go hub.Run(ctx)
+		checker.WithDegradations(marketStreamDegradation(redis.Client))
+		return marketstream.NewHandler(marketstream.HandlerOptions{
+			Hub:          hub,
+			Eligibility:  store.NewMarketStore(db),
+			MaxPerCaller: cfg.MarketStreamMaxPerCaller,
+			MaxStreams:   cfg.MarketStreamMaxStreams,
+			Logger:       logger,
+		})
+	})
+
 	// Browser error reports. Reachable without a session even when RequireAuth is set, for a
 	// reason the other endpoints do not share: a signed-out visitor is precisely the case
 	// where a client-only failure is otherwise invisible, and the sign-in page itself is the
@@ -374,6 +392,10 @@ func run() error {
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
+	if marketStream != nil {
+		// Shutdown waits for active requests, and a stream never ends on its own.
+		server.RegisterOnShutdown(marketStream.Shutdown)
+	}
 
 	errs := make(chan error, 1)
 	go func() {
@@ -508,6 +530,31 @@ func priceFeedDegradation(store *prices.Store, staleAfter time.Duration) health.
 		Name: prices.DegradationPriceFeed,
 		DegradedContext: func(ctx context.Context) bool {
 			return store.FeedDegraded(ctx, staleAfter)
+		},
+	}
+}
+
+// mountMarketStream registers the SSE route on the public group when enabled, and returns
+// the handler so the server can end its streams on shutdown. With the flag off build is never
+// called, nothing is constructed, and the path answers 404 in the standard envelope.
+func mountMarketStream(g *echo.Group, enabled bool, build func() *marketstream.Handler) *marketstream.Handler {
+	if !enabled {
+		return nil
+	}
+	handler := build()
+	handler.Register(g)
+	return handler
+}
+
+// marketStreamDegradation reports the worker's focus stream on this replica's readiness
+// probe, read from the heartbeat the worker writes with every publish (or every idle poll,
+// when nobody is viewing anything). Like the price feed it is a degradation, not a failure:
+// trading and every other endpoint still work while the live book is stale.
+func marketStreamDegradation(client *redisclient.Client) health.Degradation {
+	return health.Degradation{
+		Name: marketstream.DegradationName,
+		DegradedContext: func(ctx context.Context) bool {
+			return marketstream.FocusDegraded(ctx, client, time.Now(), marketstream.StaleAfter)
 		},
 	}
 }

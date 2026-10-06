@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/health"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/marketstream"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/paperapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/papertrade"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/prices"
@@ -269,5 +271,75 @@ func TestPaperRoutesAreMountedWhenEnabled(t *testing.T) {
 	}
 	if !body.Simulated || body.Equity != "10000" {
 		t.Errorf("body = %+v, want simulated true and equity 10000", body)
+	}
+}
+
+// The focus stream's heartbeat appears on readiness as market_stream without failing it.
+func TestReadinessReportsAStaleMarketStreamWithoutFailing(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redisclient.NewClient(&redisclient.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+
+	checker := health.New("api", "test",
+		health.Check{Name: "redis", Probe: func(context.Context) error { return nil }},
+	).WithDegradations(marketStreamDegradation(client))
+	e := echo.New()
+	checker.Register(e)
+
+	ready := func() (int, []string) {
+		recorder := httptest.NewRecorder()
+		e.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		var body struct {
+			Degraded []string `json:"degraded"`
+		}
+		_ = json.Unmarshal(recorder.Body.Bytes(), &body)
+		return recorder.Code, body.Degraded
+	}
+
+	code, degraded := ready()
+	if code != http.StatusOK || len(degraded) != 1 || degraded[0] != marketstream.DegradationName {
+		t.Errorf("no heartbeat: status %d, degraded %v; want 200 with market_stream", code, degraded)
+	}
+
+	_ = mr.Set(marketstream.LastKey, strconv.FormatInt(time.Now().UnixMilli(), 10))
+	if code, degraded := ready(); code != http.StatusOK || len(degraded) != 0 {
+		t.Errorf("fresh heartbeat: status %d, degraded %v; want 200 and nothing degraded", code, degraded)
+	}
+}
+
+// With MARKET_STREAM_ENABLED off the stream route does not exist and nothing is built; on,
+// the same request reaches the handler, which rejects the missing parameters itself.
+func TestMarketStreamRouteFollowsItsFlag(t *testing.T) {
+	e, g := newGroup(t, "user_market")
+	built := false
+	if handler := mountMarketStream(g, false, func() *marketstream.Handler {
+		built = true
+		return nil
+	}); handler != nil || built {
+		t.Fatalf("handler = %v, built = %v, want neither with the flag off", handler, built)
+	}
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/market/stream?symbol=BTCUSDT&interval=1h", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("flag off: status = %d, want 404", rec.Code)
+	}
+
+	e, g = newGroup(t, "user_market")
+	mr := miniredis.RunT(t)
+	client := redisclient.NewClient(&redisclient.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	handler := mountMarketStream(g, true, func() *marketstream.Handler {
+		return marketstream.NewHandler(marketstream.HandlerOptions{
+			Hub:    marketstream.NewHub(marketstream.HubOptions{Redis: client}),
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+	})
+	if handler == nil {
+		t.Fatal("mountMarketStream returned no handler with the flag on")
+	}
+	rec = httptest.NewRecorder()
+	e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/market/stream", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("flag on: status = %d, want the handler's 400 for a missing symbol", rec.Code)
 	}
 }
