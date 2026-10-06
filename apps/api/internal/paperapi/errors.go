@@ -66,6 +66,8 @@ func mapError(err error) error {
 	case errors.Is(err, store.ErrPaperOrderNotFound):
 		// Also the answer for another user's order: the two are indistinguishable on purpose.
 		return httpx.NotFound("order not found")
+	case errors.Is(err, store.ErrPaperOrderListNotFound):
+		return httpx.NotFound("order list not found")
 	case errors.Is(err, store.ErrInvalidPaperCursor):
 		return httpx.BadRequest("cursor is not valid")
 	}

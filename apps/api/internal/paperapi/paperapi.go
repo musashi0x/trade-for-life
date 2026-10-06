@@ -5,7 +5,9 @@
 //	POST   /account/deposit  add capped virtual USDT; never counted as profit
 //	POST   /orders           place a MARKET, LIMIT, LIMIT_MAKER or stop-limit order
 //	GET    /orders           list the current epoch's orders (?status=open|all&cursor=)
-//	DELETE /orders/:id       cancel an open order
+//	DELETE /orders/:id       cancel an open order (an OCO leg cancels its whole list)
+//	POST   /orderList/oco    place an OCO list (a LIMIT_MAKER leg and a STOP_LOSS_LIMIT leg)
+//	DELETE /orderList/:id    cancel an open OCO list
 //	GET    /fills            fill history (?cursor=)
 //	GET    /activity         change feed (?after=<seq>&limit=)
 //	GET    /equity           hourly equity snapshots (?from=&to=, RFC 3339)
@@ -73,7 +75,10 @@ type Store interface {
 	AccountState(ctx context.Context, owner string) (store.PaperAccountState, error)
 	FindPlacedOrder(ctx context.Context, owner, clientOrderID string) (store.PlaceResult, bool, error)
 	PlaceOrder(ctx context.Context, owner string, p store.PlaceParams) (store.PlaceResult, error)
-	CancelOrder(ctx context.Context, owner string, orderID uuid.UUID, reason string) (store.PaperOrder, error)
+	CancelOrderAndList(ctx context.Context, owner string, orderID uuid.UUID, reason string) (store.CancelResult, error)
+	FindPlacedOrderList(ctx context.Context, owner, listClientOrderID string) (store.OrderListResult, bool, error)
+	PlaceOCO(ctx context.Context, owner string, p store.OCOParams) (store.OrderListResult, error)
+	CancelOrderList(ctx context.Context, owner string, listID uuid.UUID, reason string) (store.OrderListResult, error)
 	ResetAccount(ctx context.Context, owner string, startingBalance decimal.Decimal) (store.PaperAccountState, error)
 	Deposit(ctx context.Context, owner string, p store.DepositParams) (store.DepositResult, error)
 	ListOrders(ctx context.Context, owner string, openOnly bool, cursor string, limit int) ([]store.PaperOrder, string, error)
@@ -189,6 +194,8 @@ func (h *Handlers) Register(g *echo.Group) {
 	g.GET("/paper/activity", h.GetActivity)
 	g.GET("/paper/equity", h.GetEquity)
 	g.GET("/paper/rules/:symbol", h.GetSymbolRules)
+	g.POST("/paper/orderList/oco", h.PlaceOCO)
+	g.DELETE("/paper/orderList/:id", h.CancelOrderList)
 }
 
 // begin resolves the owner and makes sure their account exists, so that any route can be the
@@ -411,6 +418,8 @@ func (h *Handlers) GetSymbolRules(c echo.Context) error {
 
 // CancelOrder cancels one of the caller's open orders and answers with the cancelled order.
 // An id that is not a UUID, another user's order, and a pre-reset order are all the same 404.
+// Cancelling an OCO leg cancels its whole list, as on Binance; the matcher hears about every
+// leg that closed.
 func (h *Handlers) CancelOrder(c echo.Context) error {
 	owner, err := h.begin(c)
 	if err != nil {
@@ -421,17 +430,16 @@ func (h *Handlers) CancelOrder(c echo.Context) error {
 		return httpx.NotFound("order not found")
 	}
 
-	order, err := h.store.CancelOrder(c.Request().Context(), owner, id, cancelReasonUser)
+	res, err := h.store.CancelOrderAndList(c.Request().Context(), owner, id, cancelReasonUser)
 	if err != nil {
 		return mapError(err)
 	}
 
-	h.publish(c, paperbus.Message{Op: paperbus.OpRemove, Order: store.OpenOrderRef{
-		OrderID:   order.ID,
-		AccountID: order.AccountID,
-		Symbol:    order.Symbol,
-	}})
-	return c.JSON(http.StatusOK, toOrderDTO(order))
+	h.publishRemove(c, res.Order)
+	for _, sibling := range res.Siblings {
+		h.publishRemove(c, sibling)
+	}
+	return c.JSON(http.StatusOK, toOrderDTO(res.Order))
 }
 
 // publish announces a committed change to the matcher.

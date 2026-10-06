@@ -710,6 +710,47 @@ export interface PaperDepositRequest {
   clientRef?: string;
 }
 
+/**
+ * `POST /v1/paper/orderList/oco` body: Binance's legacy OCO shape. `price` is the `LIMIT_MAKER`
+ * leg; `stopPrice` and `stopLimitPrice` are the `STOP_LOSS_LIMIT` leg's trigger and limit. Both
+ * legs share `side` and `quantity`. The prices must straddle the market strictly: for a `SELL`
+ * `price > market > stopPrice`, for a `BUY` `price < market < stopPrice`, else `400`
+ * `PAPER_INVALID_OCO_PRICES`. Resending the same `listClientOrderId` returns the existing list.
+ */
+export interface PlacePaperOcoRequest {
+  symbol: string;
+  side: PaperSide;
+  quantity: DecimalString;
+  price: DecimalString;
+  stopPrice: DecimalString;
+  stopLimitPrice: DecimalString;
+  listClientOrderId?: string;
+}
+
+/** Binance's two views of a list's state, derived from one stored status. */
+export type PaperListStatusType = 'EXEC_STARTED' | 'ALL_DONE';
+export type PaperListOrderStatus = 'EXECUTING' | 'ALL_DONE';
+
+/**
+ * An OCO list: `POST /v1/paper/orderList/oco` (201, or 200 for a replay) and
+ * `DELETE /v1/paper/orderList/:id`. When one leg fills, or the stop leg triggers, the other
+ * leg ends `EXPIRED`; cancelling either leg (or the list) cancels both. The list reserves its
+ * funds once for both legs, so the legs' own balances show nothing locked.
+ */
+export interface PaperOrderList {
+  simulated: true;
+  orderListId: string;
+  listClientOrderId: string;
+  contingencyType: 'OCO';
+  listStatusType: PaperListStatusType;
+  listOrderStatus: PaperListOrderStatus;
+  symbol: string;
+  /** The `STOP_LOSS_LIMIT` leg first, then the `LIMIT_MAKER` leg. */
+  orders: PaperOrder[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 /** `POST /v1/paper/orders` (201). `fill` is null while a limit order rests. */
 export interface PlacePaperOrderResponse {
   order: PaperOrder;

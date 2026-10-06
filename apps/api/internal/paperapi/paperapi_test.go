@@ -58,6 +58,8 @@ type fakeStore struct {
 	cancelFn func(owner string, id uuid.UUID, reason string) (store.PaperOrder, error)
 	canceled []string // "<owner>|<id>|<reason>"
 
+	fakeLists // OCO list methods; see orderlists_test.go
+
 	resetState store.PaperAccountState
 	resetErr   error
 	resetCalls []decimal.Decimal
@@ -122,12 +124,13 @@ func (f *fakeStore) PlaceOrder(_ context.Context, owner string, p store.PlacePar
 	return f.placeFn(owner, p)
 }
 
-func (f *fakeStore) CancelOrder(_ context.Context, owner string, id uuid.UUID, reason string) (store.PaperOrder, error) {
+func (f *fakeStore) CancelOrderAndList(_ context.Context, owner string, id uuid.UUID, reason string) (store.CancelResult, error) {
 	f.canceled = append(f.canceled, fmt.Sprintf("%s|%s|%s", owner, id, reason))
 	if f.cancelFn == nil {
-		return store.PaperOrder{}, errors.New("fakeStore: no cancelFn")
+		return store.CancelResult{}, errors.New("fakeStore: no cancelFn")
 	}
-	return f.cancelFn(owner, id, reason)
+	order, err := f.cancelFn(owner, id, reason)
+	return store.CancelResult{Order: order, Siblings: f.cancelSiblings}, err
 }
 
 func (f *fakeStore) ResetAccount(_ context.Context, _ string, starting decimal.Decimal) (store.PaperAccountState, error) {
@@ -362,6 +365,8 @@ var allRoutes = []struct {
 	{"activity", http.MethodGet, "/v1/paper/activity", ""},
 	{"equity", http.MethodGet, "/v1/paper/equity", ""},
 	{"rules", http.MethodGet, "/v1/paper/rules/BTCUSDT", ""},
+	{"place oco", http.MethodPost, "/v1/paper/orderList/oco", ocoSellBody},
+	{"cancel list", http.MethodDelete, "/v1/paper/orderList/44444444-4444-4444-4444-444444444444", ""},
 }
 
 func TestEveryRouteRequiresAVerifiedOwner(t *testing.T) {
@@ -400,7 +405,8 @@ func TestEveryRouteEnsuresTheAccountFirst(t *testing.T) {
 			if len(ev.store.ensureCalls) != 1 || ev.store.ensureCalls[0] != testOwner {
 				t.Errorf("EnsureAccount calls = %v, want exactly [%s]", ev.store.ensureCalls, testOwner)
 			}
-			if len(ev.store.placed)+len(ev.store.canceled)+len(ev.store.resetCalls)+len(ev.store.deposited) != 0 {
+			if len(ev.store.placed)+len(ev.store.canceled)+len(ev.store.resetCalls)+len(ev.store.deposited)+
+				len(ev.store.placedOCO)+len(ev.store.canceledList) != 0 {
 				t.Error("a mutation ran after EnsureAccount failed")
 			}
 		})

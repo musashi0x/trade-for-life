@@ -7,8 +7,10 @@ import type {
   PaperEquityResponse,
   PaperFillsResponse,
   PaperOrder,
+  PaperOrderList,
   PaperOrdersResponse,
   PaperSymbolRules,
+  PlacePaperOcoRequest,
   PlacePaperOrderRequest,
   PlacePaperOrderResponse,
 } from '@trade-for-life/contracts';
@@ -117,6 +119,34 @@ export class PaperClient {
     return this.request<PlacePaperOrderResponse>('/v1/paper/orders', {
       method: 'POST',
       body: JSON.stringify(body),
+    });
+  }
+
+  /**
+   * `POST /v1/paper/orderList/oco` — an OCO list (a post-only limit leg and a stop-limit leg).
+   *
+   * A `listClientOrderId` is generated when the caller omits one, before the first request goes
+   * out, so any retry of this call is idempotent, exactly as for `placeOrder`.
+   */
+  placeOco(list: PlacePaperOcoRequest): Promise<PaperOrderList> {
+    const body: PlacePaperOcoRequest = {
+      ...list,
+      listClientOrderId: list.listClientOrderId || this.idGenerator(),
+    };
+    return this.request<PaperOrderList>('/v1/paper/orderList/oco', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  /**
+   * `DELETE /v1/paper/orderList/:id` — cancels both legs; 404 when unknown, 409
+   * `PAPER_ORDER_NOT_OPEN` when the list is already done. Cancelling either leg through
+   * `cancelOrder` cancels the whole list too.
+   */
+  cancelOrderList(id: string): Promise<PaperOrderList> {
+    return this.request<PaperOrderList>(`/v1/paper/orderList/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     });
   }
 

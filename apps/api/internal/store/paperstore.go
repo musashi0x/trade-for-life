@@ -653,55 +653,21 @@ func makerGate(row dbgen.PaperOrder) (int64, error) {
 
 // CancelOrder cancels one of the owner's open orders and releases its lock. Another user's
 // order, or one from before a reset, is ErrPaperOrderNotFound; one that is no longer open is
-// papertrade.ErrOrderNotOpen.
+// papertrade.ErrOrderNotOpen. An OCO leg cancels its whole list; CancelOrderAndList reports the
+// other legs too.
 func (s *PaperStore) CancelOrder(
 	ctx context.Context, clerkUserID string, orderID uuid.UUID, reason string,
 ) (PaperOrder, error) {
-	var order PaperOrder
-	err := s.inTx(ctx, func(q *dbgen.Queries) error {
-		acct, err := q.LockPaperAccountByUser(ctx, clerkUserID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrPaperOrderNotFound
-		}
-		if err != nil {
-			return fmt.Errorf("lock paper account: %w", err)
-		}
-		// The owner is in the statement: the order must belong to the account just locked.
-		row, err := q.GetPaperOrderForAccount(ctx, dbgen.GetPaperOrderForAccountParams{
-			ID:        pgUUID(orderID),
-			AccountID: acct.ID,
-		})
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrPaperOrderNotFound
-		}
-		if err != nil {
-			return fmt.Errorf("get paper order: %w", err)
-		}
-		if row.Epoch != acct.Epoch {
-			return ErrPaperOrderNotFound
-		}
-		if row.Status != string(papertrade.StatusNew) {
-			return papertrade.ErrOrderNotOpen
-		}
-
-		updated, canceled, err := cancelLocked(ctx, q, acct, row, reason)
-		if err != nil {
-			return err
-		}
-		if !canceled {
-			return papertrade.ErrOrderNotOpen
-		}
-		order = orderFromRow(updated)
-		return nil
-	})
+	res, err := s.CancelOrderAndList(ctx, clerkUserID, orderID, reason)
 	if err != nil {
 		return PaperOrder{}, err
 	}
-	return order, nil
+	return res.Order, nil
 }
 
 // CancelOrderSystem is the worker's delisting cancel. It has no owner to check; the bool is
-// false when the order was no longer open by the time the lock was taken.
+// false when the order was no longer open by the time the lock was taken. An OCO leg cancels
+// its whole list (both legs share the symbol, so the other leg was going too).
 func (s *PaperStore) CancelOrderSystem(
 	ctx context.Context, orderID uuid.UUID, reason string,
 ) (PaperOrder, bool, error) {
@@ -712,6 +678,22 @@ func (s *PaperStore) CancelOrderSystem(
 	err := s.withOrderLocked(ctx, orderID, func(q *dbgen.Queries, acct dbgen.PaperAccount, row dbgen.PaperOrder) error {
 		order = orderFromRow(row)
 		if row.Status != string(papertrade.StatusNew) || row.Epoch != acct.Epoch {
+			return nil
+		}
+		if row.OrderListID.Valid {
+			list, err := openListLocked(ctx, q, acct, row)
+			if err != nil {
+				return err
+			}
+			_, legs, err := cancelListLocked(ctx, q, acct, list, reason)
+			if err != nil {
+				return err
+			}
+			for _, leg := range legs {
+				if leg.ID == row.ID {
+					order, canceled = orderFromRow(leg), true
+				}
+			}
 			return nil
 		}
 		updated, ok, err := cancelLocked(ctx, q, acct, row, reason)
@@ -731,10 +713,14 @@ func (s *PaperStore) CancelOrderSystem(
 
 // cancelLocked releases an open order's stored lock, marks it CANCELED and records the
 // activity. The caller holds the account lock and has checked the order is NEW; false means
-// the conditional update still found it not NEW, and nothing was written.
+// the conditional update still found it not NEW, and nothing was written. An OCO leg holds no
+// lock of its own and must go through cancelListLocked instead.
 func cancelLocked(
 	ctx context.Context, q *dbgen.Queries, acct dbgen.PaperAccount, row dbgen.PaperOrder, reason string,
 ) (dbgen.PaperOrder, bool, error) {
+	if row.OrderListID.Valid {
+		return dbgen.PaperOrder{}, false, fmt.Errorf("paper order %s is an OCO leg; cancel its list", uuidOf(row.ID))
+	}
 	bal, err := loadBalances(ctx, q, acct.ID)
 	if err != nil {
 		return dbgen.PaperOrder{}, false, err
@@ -768,8 +754,8 @@ func cancelLocked(
 
 // ResetAccount returns the account to startingBalance free USDT under a new epoch.
 //
-// Open orders are cancelled without releasing their locks one by one, because the same
-// transaction deletes every balance row. The ACCOUNT_RESET entry is written under the new
+// Open orders and OCO lists are cancelled without releasing their locks one by one, because
+// the same transaction deletes every balance row. The ACCOUNT_RESET entry is written under the new
 // epoch: reads filter on the current epoch, and a client polling across the reset must see
 // the entry that tells it to refetch.
 func (s *PaperStore) ResetAccount(
@@ -791,6 +777,9 @@ func (s *PaperStore) ResetAccount(
 			CancelReason: &reason,
 		}); err != nil {
 			return fmt.Errorf("cancel open paper orders: %w", err)
+		}
+		if _, err := q.CloseOpenPaperOrderLists(ctx, acct.ID); err != nil {
+			return fmt.Errorf("close open paper order lists: %w", err)
 		}
 		if err := q.DeletePaperBalances(ctx, acct.ID); err != nil {
 			return fmt.Errorf("delete paper balances: %w", err)
@@ -1136,9 +1125,9 @@ func (s *PaperStore) InsertEquitySnapshot(
 	return nil
 }
 
-// Prune deletes snapshots older than the cutoff and old-epoch orders, fills, deposits and
-// activity older than it, returning the number of rows deleted. Current-epoch history is kept:
-// it is what the user is looking at.
+// Prune deletes snapshots older than the cutoff and old-epoch orders, fills, deposits,
+// activity and OCO lists older than it, returning the number of rows deleted. Current-epoch
+// history is kept: it is what the user is looking at.
 //
 // The statements run independently rather than in one transaction. Each is idempotent and
 // touches only rows no reader can see, so a failure part-way leaves nothing inconsistent and
@@ -1154,6 +1143,7 @@ func (s *PaperStore) Prune(ctx context.Context, olderThan time.Time) (int64, err
 		{"deposits", s.queries.DeleteStalePaperDeposits},
 		{"fills", s.queries.DeleteStalePaperFills},
 		{"orders", s.queries.DeleteStalePaperOrders},
+		{"order lists", s.queries.DeleteStalePaperOrderLists},
 	}
 	var total int64
 	for _, step := range steps {

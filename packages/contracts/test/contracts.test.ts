@@ -21,8 +21,10 @@ import type {
   PaperErrorCode,
   PaperFill,
   PaperOrder,
+  PaperOrderList,
   PaperPosition,
   PaperSymbolRules,
+  PlacePaperOcoRequest,
   PlacePaperOrderRequest,
   PlacePaperOrderResponse,
   TelegramAlertMessage,
@@ -356,6 +358,47 @@ describe('paper trading contract types', () => {
     };
     expect(leg.cancelReason).toBeNull();
     expect(leg.expiryReason).toBe('OCO_TRIGGER');
+  });
+
+  it('PaperOrderList groups both OCO legs under one list id', () => {
+    const req: PlacePaperOcoRequest = {
+      symbol: 'BTCUSDT',
+      side: 'SELL',
+      quantity: '1',
+      price: '110.00',
+      stopPrice: '95.00',
+      stopLimitPrice: '94.50',
+    };
+    const stopLeg: PaperOrder = {
+      ...order,
+      side: 'SELL',
+      type: 'STOP_LOSS_LIMIT',
+      price: req.stopLimitPrice,
+      stopPrice: req.stopPrice,
+      isWorking: false,
+      workingTime: null,
+      orderListId: 'list_1',
+    };
+    const limitLeg: PaperOrder = {
+      ...order,
+      side: 'SELL',
+      type: 'LIMIT_MAKER',
+      orderListId: 'list_1',
+    };
+    const list: PaperOrderList = {
+      simulated: true,
+      orderListId: 'list_1',
+      listClientOrderId: 'c0ffee00-0000-4000-8000-000000000002',
+      contingencyType: 'OCO',
+      listStatusType: 'EXEC_STARTED',
+      listOrderStatus: 'EXECUTING',
+      symbol: 'BTCUSDT',
+      orders: [stopLeg, limitLeg],
+      createdAt: '2026-10-06T08:00:00Z',
+      updatedAt: '2026-10-06T08:00:00Z',
+    };
+    expect(list.orders.every((o) => o.orderListId === list.orderListId)).toBe(true);
+    expect(req.listClientOrderId).toBeUndefined();
   });
 
   it('PaperEquityPoint pairs a timestamp with equity, net deposits and PnL', () => {

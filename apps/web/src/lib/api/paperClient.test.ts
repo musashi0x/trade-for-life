@@ -4,6 +4,7 @@ import type {
   PaperDeposit,
   PaperFill,
   PaperOrder,
+  PaperOrderList,
   PaperSymbolRules,
 } from '@trade-for-life/contracts';
 import { PaperClient } from './paperClient';
@@ -440,6 +441,71 @@ describe('PaperClient', () => {
       trailingDelta: 100,
       clientOrderId: 'stop-1',
     });
+  });
+
+  it('POST /v1/paper/orderList/oco generates a listClientOrderId once and reuses it', async () => {
+    const list: PaperOrderList = {
+      simulated: true,
+      orderListId: 'list_1',
+      listClientOrderId: 'gen-1',
+      contingencyType: 'OCO',
+      listStatusType: 'EXEC_STARTED',
+      listOrderStatus: 'EXECUTING',
+      symbol: 'BTCUSDT',
+      orders: [order, order],
+      createdAt: '2026-10-06T08:00:00Z',
+      updatedAt: '2026-10-06T08:00:00Z',
+    };
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse(429, { error: { code: 'rate_limited', message: 'slow' } }),
+      )
+      .mockResolvedValueOnce(jsonResponse(201, list));
+    const ids = vi.fn().mockReturnValueOnce('gen-1').mockReturnValueOnce('gen-2');
+    const client = new PaperClient({
+      getToken: async () => 'tok',
+      baseUrl: BASE,
+      fetchImpl,
+      sleep: async () => {},
+      idGenerator: ids,
+    });
+    const out = await client.placeOco({
+      symbol: 'BTCUSDT',
+      side: 'SELL',
+      quantity: '1',
+      price: '110.00',
+      stopPrice: '95.00',
+      stopLimitPrice: '94.50',
+    });
+    expect(out.listOrderStatus).toBe('EXECUTING');
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    for (const n of [0, 1]) {
+      const c = call(fetchImpl, n);
+      expect(c.url).toBe(`${BASE}/v1/paper/orderList/oco`);
+      expect(c.init.method).toBe('POST');
+      expect(JSON.parse(c.init.body as string)).toEqual({
+        symbol: 'BTCUSDT',
+        side: 'SELL',
+        quantity: '1',
+        price: '110.00',
+        stopPrice: '95.00',
+        stopLimitPrice: '94.50',
+        listClientOrderId: 'gen-1',
+      });
+    }
+    expect(ids).toHaveBeenCalledTimes(1);
+  });
+
+  it('DELETE /v1/paper/orderList/:id escapes the id and returns the list', async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(jsonResponse(200, { orderListId: 'a/b', listStatusType: 'ALL_DONE' }));
+    const out = await make(fetchImpl).cancelOrderList('a/b');
+    expect(out.listStatusType).toBe('ALL_DONE');
+    const c = call(fetchImpl);
+    expect(c.url).toBe(`${BASE}/v1/paper/orderList/a%2Fb`);
+    expect(c.init.method).toBe('DELETE');
   });
 
   it('throws when signed out without calling fetch', async () => {
