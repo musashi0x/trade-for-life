@@ -1,0 +1,276 @@
+import { describe, it, expect, vi } from 'vitest';
+import type { PaperAccount, PaperFill, PaperOrder } from '@trade-for-life/contracts';
+import { PaperClient } from './paperClient';
+import { ApiError } from './marketData';
+
+function jsonResponse(status: number, body: unknown, headers: Record<string, string> = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json', ...headers },
+  });
+}
+
+const BASE = 'https://api.test';
+
+const order: PaperOrder = {
+  simulated: true,
+  id: 'ord_1',
+  clientOrderId: 'cid-1',
+  symbol: 'BTCUSDT',
+  side: 'BUY',
+  type: 'LIMIT',
+  price: '65000.00',
+  quantity: '0.01',
+  quoteQuantity: null,
+  status: 'NEW',
+  cancelReason: null,
+  acceptedAt: '2026-10-06T08:00:00Z',
+  updatedAt: '2026-10-06T08:00:00Z',
+};
+
+const fill: PaperFill = {
+  simulated: true,
+  id: 'f1',
+  orderId: 'ord_1',
+  symbol: 'BTCUSDT',
+  side: 'BUY',
+  price: '65000.00',
+  quantity: '0.01',
+  quoteAmount: '650.00',
+  fee: '0.65',
+  feeRate: '0.001',
+  liquidity: 'TAKER',
+  referencePrice: '64990.00',
+  filledAt: '2026-10-06T08:00:01Z',
+};
+
+const account: PaperAccount = {
+  simulated: true,
+  epoch: 0,
+  startingBalance: '10000.00',
+  balances: [{ asset: 'USDT', free: '10000.00', locked: '0' }],
+  positions: [],
+  equity: '10000.00',
+  equityStale: false,
+  openOrderCount: 0,
+  createdAt: '2026-10-06T08:00:00Z',
+};
+
+function make(
+  fetchImpl: typeof fetch,
+  extra: Partial<ConstructorParameters<typeof PaperClient>[0]> = {},
+) {
+  return new PaperClient({ getToken: async () => 'tok', baseUrl: BASE, fetchImpl, ...extra });
+}
+
+function call(fetchImpl: ReturnType<typeof vi.fn>, n = 0) {
+  const [url, init] = fetchImpl.mock.calls[n] as [string, RequestInit];
+  return { url, init, headers: new Headers(init.headers) };
+}
+
+describe('PaperClient', () => {
+  it('GET /v1/paper/account sends the bearer token and returns the account', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(200, account));
+    const out = await make(fetchImpl).getAccount();
+    expect(out.simulated).toBe(true);
+    expect(out.equity).toBe('10000.00');
+    const c = call(fetchImpl);
+    expect(c.url).toBe(`${BASE}/v1/paper/account`);
+    expect(c.headers.get('authorization')).toBe('Bearer tok');
+  });
+
+  it('POST /v1/paper/account/reset returns the fresh account', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(200, { ...account, epoch: 1 }));
+    const out = await make(fetchImpl).resetAccount();
+    expect(out.epoch).toBe(1);
+    const c = call(fetchImpl);
+    expect(c.url).toBe(`${BASE}/v1/paper/account/reset`);
+    expect(c.init.method).toBe('POST');
+  });
+
+  it('POST /v1/paper/orders generates a clientOrderId when the caller omits one', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(201, { order, fill }));
+    const out = await make(fetchImpl).placeOrder({
+      symbol: 'BTCUSDT',
+      side: 'BUY',
+      type: 'MARKET',
+      quantity: '0.01',
+    });
+    expect(out.fill?.quoteAmount).toBe('650.00');
+    const c = call(fetchImpl);
+    expect(c.url).toBe(`${BASE}/v1/paper/orders`);
+    expect(c.init.method).toBe('POST');
+    expect(c.headers.get('content-type')).toBe('application/json');
+    const body = JSON.parse(c.init.body as string) as Record<string, string>;
+    expect(body.clientOrderId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+    );
+    expect(body).toMatchObject({
+      symbol: 'BTCUSDT',
+      side: 'BUY',
+      type: 'MARKET',
+      quantity: '0.01',
+    });
+  });
+
+  it('keeps a caller-supplied clientOrderId', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(201, { order, fill: null }));
+    await make(fetchImpl).placeOrder({
+      symbol: 'BTCUSDT',
+      side: 'SELL',
+      type: 'LIMIT',
+      quantity: '1',
+      price: '70000',
+      clientOrderId: 'mine',
+    });
+    const body = JSON.parse(call(fetchImpl).init.body as string) as Record<string, string>;
+    expect(body.clientOrderId).toBe('mine');
+    expect(body.price).toBe('70000');
+  });
+
+  it('reuses the same clientOrderId when a 429 forces a retry', async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse(
+          429,
+          { error: { code: 'rate_limited', message: 'slow down' } },
+          { 'retry-after': '2' },
+        ),
+      )
+      .mockResolvedValueOnce(jsonResponse(201, { order, fill: null }));
+    const sleep = vi.fn().mockResolvedValue(undefined);
+    const idGenerator = vi.fn().mockReturnValueOnce('id-1').mockReturnValueOnce('id-2');
+    await make(fetchImpl, { sleep, idGenerator }).placeOrder({
+      symbol: 'BTCUSDT',
+      side: 'BUY',
+      type: 'MARKET',
+      quantity: '1',
+    });
+    expect(sleep).toHaveBeenCalledWith(2000);
+    expect(idGenerator).toHaveBeenCalledOnce();
+    const first = JSON.parse(call(fetchImpl, 0).init.body as string) as { clientOrderId: string };
+    const second = JSON.parse(call(fetchImpl, 1).init.body as string) as { clientOrderId: string };
+    expect(first.clientOrderId).toBe('id-1');
+    expect(second.clientOrderId).toBe('id-1');
+  });
+
+  it('GET /v1/paper/orders encodes status and cursor', async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(jsonResponse(200, { orders: [order], nextCursor: 'c2' }));
+    const out = await make(fetchImpl).listOrders({ status: 'open', cursor: 'c1' });
+    expect(out.nextCursor).toBe('c2');
+    expect(call(fetchImpl).url).toBe(`${BASE}/v1/paper/orders?status=open&cursor=c1`);
+  });
+
+  it('GET /v1/paper/orders without params has no query string', async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(jsonResponse(200, { orders: [], nextCursor: null }));
+    await make(fetchImpl).listOrders();
+    expect(call(fetchImpl).url).toBe(`${BASE}/v1/paper/orders`);
+  });
+
+  it('DELETE /v1/paper/orders/:id escapes the id and returns the order', async () => {
+    const canceled = { ...order, status: 'CANCELED' as const, cancelReason: 'user' };
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(200, canceled));
+    const out = await make(fetchImpl).cancelOrder('a/b');
+    expect(out.status).toBe('CANCELED');
+    const c = call(fetchImpl);
+    expect(c.url).toBe(`${BASE}/v1/paper/orders/a%2Fb`);
+    expect(c.init.method).toBe('DELETE');
+  });
+
+  it('GET /v1/paper/fills encodes the cursor', async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(jsonResponse(200, { fills: [fill], nextCursor: null }));
+    const out = await make(fetchImpl).listFills({ cursor: 'x' });
+    expect(out.fills).toHaveLength(1);
+    expect(call(fetchImpl).url).toBe(`${BASE}/v1/paper/fills?cursor=x`);
+  });
+
+  it('GET /v1/paper/activity sends after and limit, including after=0', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(200, { entries: [], nextCursor: 0 }));
+    const out = await make(fetchImpl).getActivity({ after: 0, limit: 100 });
+    expect(out.nextCursor).toBe(0);
+    expect(call(fetchImpl).url).toBe(`${BASE}/v1/paper/activity?after=0&limit=100`);
+  });
+
+  it('GET /v1/paper/activity with no params omits the query', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(200, { entries: [], nextCursor: 0 }));
+    await make(fetchImpl).getActivity();
+    expect(call(fetchImpl).url).toBe(`${BASE}/v1/paper/activity`);
+  });
+
+  it('GET /v1/paper/equity encodes the range', async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(
+        jsonResponse(200, { points: [{ takenAt: '2026-10-06T08:00:00Z', equity: '10000.00' }] }),
+      );
+    const out = await make(fetchImpl).getEquity({
+      from: '2026-10-01T00:00:00Z',
+      to: '2026-10-06T00:00:00Z',
+    });
+    expect(out.points[0]?.equity).toBe('10000.00');
+    const url = new URL(call(fetchImpl).url);
+    expect(url.pathname).toBe('/v1/paper/equity');
+    expect(url.searchParams.get('from')).toBe('2026-10-01T00:00:00Z');
+    expect(url.searchParams.get('to')).toBe('2026-10-06T00:00:00Z');
+  });
+
+  it('parses the error envelope, keeping code, message and details', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(
+      jsonResponse(400, {
+        error: {
+          code: 'PAPER_MIN_NOTIONAL',
+          message: 'order value below minimum',
+          details: { minNotional: '5.00' },
+        },
+      }),
+    );
+    const err = await make(fetchImpl)
+      .placeOrder({ symbol: 'BTCUSDT', side: 'BUY', type: 'MARKET', quantity: '0.00001' })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    const apiError = err as ApiError;
+    expect(apiError.status).toBe(400);
+    expect(apiError.code).toBe('PAPER_MIN_NOTIONAL');
+    expect(apiError.message).toBe('order value below minimum');
+    expect(apiError.details).toEqual({ minNotional: '5.00' });
+  });
+
+  it('surfaces 404 (feature flag off) as an ApiError with status 404', async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(new Response('404 page not found', { status: 404 }));
+    const err = await make(fetchImpl)
+      .getAccount()
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(404);
+    expect((err as ApiError).code).toBe('http_error');
+  });
+
+  it('surfaces 409 PAPER_PRICE_UNAVAILABLE', async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(
+        jsonResponse(409, { error: { code: 'PAPER_PRICE_UNAVAILABLE', message: 'no price' } }),
+      );
+    const err = await make(fetchImpl)
+      .placeOrder({ symbol: 'BTCUSDT', side: 'BUY', type: 'MARKET', quantity: '1' })
+      .catch((e: unknown) => e);
+    expect((err as ApiError).status).toBe(409);
+    expect((err as ApiError).code).toBe('PAPER_PRICE_UNAVAILABLE');
+  });
+
+  it('throws when signed out without calling fetch', async () => {
+    const fetchImpl = vi.fn();
+    const client = new PaperClient({ getToken: async () => null, baseUrl: BASE, fetchImpl });
+    await expect(client.getAccount()).rejects.toThrow('not signed in');
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+});

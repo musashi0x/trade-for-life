@@ -39,6 +39,12 @@ export function AccountBar() {
       <Show when="signed-in">
         <span className="text-[var(--color-text-muted)]">Watchlist synced</span>
         <Link
+          href="/paper"
+          className="rounded border border-[var(--color-border-subtle)] px-2 py-1 hover:bg-[var(--color-surface-hover)]"
+        >
+          Paper trading
+        </Link>
+        <Link
           href="/settings/telegram"
           className="rounded border border-[var(--color-border-subtle)] px-2 py-1 hover:bg-[var(--color-surface-hover)]"
         >

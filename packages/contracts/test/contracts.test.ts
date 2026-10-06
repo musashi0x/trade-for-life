@@ -11,6 +11,17 @@ import { describe, it, expect } from 'vitest';
 import type {
   CrossoverConfirmedEvent,
   OptOutEntry,
+  PaperAccount,
+  PaperActivityEntry,
+  PaperActivityResponse,
+  PaperBalance,
+  PaperEquityPoint,
+  PaperErrorCode,
+  PaperFill,
+  PaperOrder,
+  PaperPosition,
+  PlacePaperOrderRequest,
+  PlacePaperOrderResponse,
   TelegramAlertMessage,
   TelegramLinkResponse,
   TelegramLinkStatus,
@@ -113,5 +124,127 @@ describe('telegram contract types', () => {
       text: 'Cặp: BTCUSDT\nGiá (nến xác nhận): 67,432.10\n24h: +2.34%\nXu hướng: TĂNG\nĐã có nến xác nhận ở khung 4H',
     };
     expect(msg.text).toContain('Đã có nến xác nhận ở khung 4H');
+  });
+});
+
+describe('paper trading contract types', () => {
+  const order: PaperOrder = {
+    simulated: true,
+    id: 'ord_1',
+    clientOrderId: 'c0ffee00-0000-4000-8000-000000000001',
+    symbol: 'BTCUSDT',
+    side: 'BUY',
+    type: 'LIMIT',
+    price: '65000.00',
+    quantity: '0.01000000',
+    quoteQuantity: null,
+    status: 'NEW',
+    cancelReason: null,
+    acceptedAt: '2026-10-06T08:00:00Z',
+    updatedAt: '2026-10-06T08:00:00Z',
+  };
+
+  const fill: PaperFill = {
+    simulated: true,
+    id: 'fill_1',
+    orderId: 'ord_1',
+    symbol: 'BTCUSDT',
+    side: 'BUY',
+    price: '65000.00',
+    quantity: '0.01000000',
+    quoteAmount: '650.00',
+    fee: '0.65000000',
+    feeRate: '0.001',
+    liquidity: 'MAKER',
+    referencePrice: '64990.00',
+    filledAt: '2026-10-06T08:00:05Z',
+  };
+
+  it('keeps money fields as decimal strings and marks everything simulated', () => {
+    expect(typeof order.quantity).toBe('string');
+    expect(typeof fill.fee).toBe('string');
+    expect(order.simulated).toBe(true);
+    expect(fill.simulated).toBe(true);
+  });
+
+  it('PaperAccount carries balances, positions and a stale-equity flag', () => {
+    const balance: PaperBalance = { asset: 'USDT', free: '9350.00', locked: '650.00' };
+    const position: PaperPosition = {
+      asset: 'BTC',
+      symbol: 'BTCUSDT',
+      quantity: '0.01000000',
+      avgCost: '65000.00',
+      realizedPnl: '0',
+      markPrice: null,
+      unrealizedPnl: null,
+      priceStale: true,
+    };
+    const account: PaperAccount = {
+      simulated: true,
+      epoch: 0,
+      startingBalance: '10000.00',
+      balances: [balance],
+      positions: [position],
+      equity: '10000.00',
+      equityStale: true,
+      openOrderCount: 1,
+      createdAt: '2026-10-06T08:00:00Z',
+    };
+    expect(account.positions[0]?.markPrice).toBeNull();
+    expect(account.equityStale).toBe(true);
+  });
+
+  it('PlacePaperOrderRequest allows a quote-amount market buy and an idempotency key', () => {
+    const req: PlacePaperOrderRequest = {
+      symbol: 'ETHUSDT',
+      side: 'BUY',
+      type: 'MARKET',
+      quoteQuantity: '100.00',
+      clientOrderId: 'abc',
+    };
+    const resting: PlacePaperOrderResponse = { order, fill: null };
+    const filled: PlacePaperOrderResponse = { order: { ...order, status: 'FILLED' }, fill };
+    expect(req.quantity).toBeUndefined();
+    expect(resting.fill).toBeNull();
+    expect(filled.fill?.liquidity).toBe('MAKER');
+  });
+
+  it('PaperActivityResponse uses a numeric cursor', () => {
+    const entry: PaperActivityEntry = {
+      seq: 7,
+      type: 'ORDER_FILLED',
+      order,
+      fill,
+      createdAt: '2026-10-06T08:00:05Z',
+    };
+    const reset: PaperActivityEntry = {
+      seq: 8,
+      type: 'ACCOUNT_RESET',
+      order: null,
+      fill: null,
+      createdAt: '2026-10-06T09:00:00Z',
+    };
+    const resp: PaperActivityResponse = { entries: [entry, reset], nextCursor: 8 };
+    expect(resp.nextCursor).toBe(resp.entries.at(-1)?.seq);
+  });
+
+  it('PaperEquityPoint pairs a timestamp with a decimal string', () => {
+    const point: PaperEquityPoint = { takenAt: '2026-10-06T08:00:00Z', equity: '10000.00' };
+    expect(point.equity).toBe('10000.00');
+  });
+
+  it('PaperErrorCode lists the nine documented codes', () => {
+    const codes: PaperErrorCode[] = [
+      'PAPER_SYMBOL_UNAVAILABLE',
+      'PAPER_INVALID_PRICE',
+      'PAPER_INVALID_QUANTITY',
+      'PAPER_MIN_NOTIONAL',
+      'PAPER_INSUFFICIENT_BALANCE',
+      'PAPER_PRICE_UNAVAILABLE',
+      'PAPER_TOO_MANY_OPEN_ORDERS',
+      'PAPER_ORDER_NOT_OPEN',
+      'PAPER_INVALID_ORDER',
+    ];
+    expect(new Set(codes).size).toBe(9);
   });
 });

@@ -447,3 +447,176 @@ export interface TelegramAlertMessage {
   /** The fully rendered Vietnamese text. */
   text: string;
 }
+
+/**
+ * Paper trading (`/v1/paper/*`, Clerk bearer token).
+ *
+ * Every order, fill and account is simulated: the API matches against live price samples and
+ * never touches a Binance order endpoint. Money, quantity and price fields are decimal
+ * STRINGS so no precision is lost between Go's decimal type and the browser. The web
+ * formats them for display and never does money math with them.
+ */
+
+/** A base-10 decimal serialised as a string, for example `"10000.00"`. */
+export type DecimalString = string;
+
+export type PaperSide = 'BUY' | 'SELL';
+export type PaperOrderType = 'MARKET' | 'LIMIT';
+export type PaperOrderStatus = 'NEW' | 'FILLED' | 'CANCELED';
+/** Whether a fill added liquidity (limit) or took it (market). */
+export type PaperLiquidity = 'MAKER' | 'TAKER';
+
+/** One asset's balance. `locked` is held by open limit orders. */
+export interface PaperBalance {
+  asset: string;
+  free: DecimalString;
+  locked: DecimalString;
+}
+
+/** An open holding in a non-quote asset, with PnL marked to the latest price sample. */
+export interface PaperPosition {
+  asset: string;
+  symbol: string;
+  quantity: DecimalString;
+  avgCost: DecimalString;
+  realizedPnl: DecimalString;
+  /** Null when no usable price sample exists for the symbol. */
+  markPrice: DecimalString | null;
+  /** Null exactly when `markPrice` is null. */
+  unrealizedPnl: DecimalString | null;
+  /** True when the mark is older than the server's staleness limit. */
+  priceStale: boolean;
+}
+
+/** `GET /v1/paper/account`, `POST /v1/paper/account/reset`. */
+export interface PaperAccount {
+  simulated: true;
+  /** Reset counter; increments on every reset. */
+  epoch: number;
+  startingBalance: DecimalString;
+  balances: PaperBalance[];
+  positions: PaperPosition[];
+  equity: DecimalString;
+  /** True when at least one holding was valued with a stale price. */
+  equityStale: boolean;
+  openOrderCount: number;
+  createdAt: string;
+}
+
+export interface PaperOrder {
+  simulated: true;
+  id: string;
+  clientOrderId: string;
+  symbol: string;
+  side: PaperSide;
+  type: PaperOrderType;
+  /** Limit price; null for `MARKET`. */
+  price: DecimalString | null;
+  /** Base-asset quantity; the executed quantity for a quote-amount market order. */
+  quantity: DecimalString;
+  /** Quote amount a market buy was placed with; null otherwise. */
+  quoteQuantity: DecimalString | null;
+  status: PaperOrderStatus;
+  /** Why a `CANCELED` order was canceled, for example a user cancel or an account reset. */
+  cancelReason: string | null;
+  acceptedAt: string;
+  updatedAt: string;
+}
+
+export interface PaperFill {
+  simulated: true;
+  id: string;
+  orderId: string;
+  symbol: string;
+  side: PaperSide;
+  price: DecimalString;
+  quantity: DecimalString;
+  quoteAmount: DecimalString;
+  /** Charged in USDT. */
+  fee: DecimalString;
+  feeRate: DecimalString;
+  liquidity: PaperLiquidity;
+  /** The price sample the fill was derived from, before slippage. */
+  referencePrice: DecimalString;
+  filledAt: string;
+}
+
+export type PaperActivityType =
+  | 'ORDER_CREATED'
+  | 'ORDER_FILLED'
+  | 'ORDER_CANCELED'
+  | 'ACCOUNT_RESET';
+
+/** One entry of the per-account activity feed. `seq` increases monotonically per account. */
+export interface PaperActivityEntry {
+  seq: number;
+  type: PaperActivityType;
+  order: PaperOrder | null;
+  fill: PaperFill | null;
+  createdAt: string;
+}
+
+export interface PaperEquityPoint {
+  takenAt: string;
+  equity: DecimalString;
+}
+
+/**
+ * `POST /v1/paper/orders` body.
+ *
+ * Provide `quantity` or, for a market buy, `quoteQuantity`. `price` is required for `LIMIT`.
+ * Resending the same `clientOrderId` returns the existing order instead of placing another.
+ */
+export interface PlacePaperOrderRequest {
+  symbol: string;
+  side: PaperSide;
+  type: PaperOrderType;
+  quantity?: DecimalString;
+  quoteQuantity?: DecimalString;
+  price?: DecimalString;
+  clientOrderId?: string;
+}
+
+/** `POST /v1/paper/orders` (201). `fill` is null while a limit order rests. */
+export interface PlacePaperOrderResponse {
+  order: PaperOrder;
+  fill: PaperFill | null;
+}
+
+/** `GET /v1/paper/orders?status=open|all&cursor=`. */
+export interface PaperOrdersResponse {
+  orders: PaperOrder[];
+  nextCursor: string | null;
+}
+
+/** `GET /v1/paper/fills?cursor=`. */
+export interface PaperFillsResponse {
+  fills: PaperFill[];
+  nextCursor: string | null;
+}
+
+/**
+ * `GET /v1/paper/activity?after=<seq>&limit=`. Entries ascend by `seq`. `nextCursor` is the
+ * last returned `seq`, or the `after` the caller sent when there are no entries.
+ */
+export interface PaperActivityResponse {
+  entries: PaperActivityEntry[];
+  nextCursor: number;
+}
+
+/** `GET /v1/paper/equity?from=<ISO>&to=<ISO>`. */
+export interface PaperEquityResponse {
+  points: PaperEquityPoint[];
+}
+
+/** `ApiErrorResponse.error.code` values the paper endpoints can return. */
+export type PaperErrorCode =
+  | 'PAPER_SYMBOL_UNAVAILABLE'
+  | 'PAPER_INVALID_PRICE'
+  | 'PAPER_INVALID_QUANTITY'
+  | 'PAPER_MIN_NOTIONAL'
+  | 'PAPER_INSUFFICIENT_BALANCE'
+  | 'PAPER_PRICE_UNAVAILABLE'
+  | 'PAPER_TOO_MANY_OPEN_ORDERS'
+  | 'PAPER_ORDER_NOT_OPEN'
+  | 'PAPER_INVALID_ORDER';
