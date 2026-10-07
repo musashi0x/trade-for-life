@@ -1,19 +1,20 @@
 import { describe, expect, it } from 'vitest';
+import { ApiError } from '@/lib/api/marketData';
 import { probeFuturesAvailable } from './availability';
 
-const answering = (status: number) => (async () => new Response('{}', { status })) as unknown as typeof fetch;
+const failing = (err: unknown) => async () => {
+  throw err;
+};
 
 describe('probeFuturesAvailable', () => {
-  it('reads a 404 as switched off and anything else as on', async () => {
-    expect(await probeFuturesAvailable(answering(404), 'http://api.test')).toBe(false);
-    expect(await probeFuturesAvailable(answering(200), 'http://api.test')).toBe(true);
-    expect(await probeFuturesAvailable(answering(409), 'http://api.test')).toBe(true);
+  it('reads a 404 as switched off and any other API answer as on', async () => {
+    expect(await probeFuturesAvailable(async () => ({}))).toBe(true);
+    expect(await probeFuturesAvailable(failing(new ApiError('x', 404, 'not_found')))).toBe(false);
+    expect(await probeFuturesAvailable(failing(new ApiError('stale', 409, 'PAPER_PRICE_UNAVAILABLE')))).toBe(true);
   });
 
-  it('hides the entry point when the API cannot be reached', async () => {
-    const failing = (async () => {
-      throw new TypeError('network down');
-    }) as unknown as typeof fetch;
-    expect(await probeFuturesAvailable(failing, 'http://api.test')).toBe(false);
+  it('hides the entry point when it cannot tell', async () => {
+    expect(await probeFuturesAvailable(failing(new ApiError('x', 401, 'unauthorized')))).toBe(false);
+    expect(await probeFuturesAvailable(failing(new TypeError('network down')))).toBe(false);
   });
 });

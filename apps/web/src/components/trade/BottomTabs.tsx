@@ -142,6 +142,9 @@ export function BottomTabs({
                   tone={decimalSign(account.totalPnl)}
                 />
                 <Figure label="Net deposits" value={`${formatQuote(account.netDeposits)} USDT`} />
+                {decimalSign(account.netTransfers) !== 0 && (
+                  <Figure label="Net transfers" value={`${formatQuote(account.netTransfers, true)} USDT`} />
+                )}
                 <Figure label="Started with" value={`${formatQuote(account.startingBalance)} USDT`} />
               </dl>
               <div className="mt-3">

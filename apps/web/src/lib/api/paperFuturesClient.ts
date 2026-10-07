@@ -50,13 +50,16 @@ export class PaperFuturesClient {
     this.idGenerator = options.idGenerator ?? (() => crypto.randomUUID());
   }
 
-  private async request<T>(path: string, init: RequestInit = {}, authed = true): Promise<T> {
+  /**
+   * `auth` is 'required' for account routes and 'optional' for the public premium index, which
+   * still needs a session where the deployment requires one for public data (RequireAuth), so
+   * the token is sent whenever there is one, as the market-data client does.
+   */
+  private async request<T>(path: string, init: RequestInit = {}, auth: 'required' | 'optional' = 'required'): Promise<T> {
     const headers = new Headers(init.headers);
-    if (authed) {
-      const token = await this.getToken();
-      if (!token) throw new Error('not signed in');
-      headers.set('authorization', `Bearer ${token}`);
-    }
+    const token = await this.getToken();
+    if (token) headers.set('authorization', `Bearer ${token}`);
+    else if (auth === 'required') throw new Error('not signed in');
     headers.set('accept', 'application/json');
     if (init.body !== undefined) headers.set('content-type', 'application/json');
 
@@ -165,6 +168,6 @@ export class PaperFuturesClient {
 
   /** `GET /v1/futures/premiumIndex?symbol=` (public): mark, index, funding, last price. */
   getPremiumIndex(symbol: string): Promise<FuturesPremiumIndex> {
-    return this.request(`/v1/futures/premiumIndex?symbol=${encodeURIComponent(symbol)}`, {}, false);
+    return this.request(`/v1/futures/premiumIndex?symbol=${encodeURIComponent(symbol)}`, {}, 'optional');
   }
 }

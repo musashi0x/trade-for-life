@@ -451,6 +451,12 @@ Before finishing a non-trivial change:
 | Signals page / client | `apps/web/src/app/signals`, `apps/web/src/components/signals`, `apps/web/src/lib/api/signalsClient.ts` |
 | News sources / tagger / poller | `apps/api/internal/news` |
 | News API / store | `apps/api/internal/newsapi`, `apps/api/internal/store/newsstore.go` |
+| Paper futures engine (pure) | `apps/api/internal/paperfutures` (`fill.go`, `margin.go`, `events.go`, `brackets.go`, `snapshot.json`) |
+| Paper futures store | `apps/api/internal/store/paperfuturesstore*.go`, `futuressymbols.go` |
+| Paper futures matcher / jobs (worker) | `apps/api/internal/paperfuturesmatch`, `apps/api/cmd/worker/futures.go` |
+| Futures market data (fstream, exchangeInfo, brackets) | `apps/api/internal/binance/futures.go`, `futuresstream.go`, `brackets.go`, `apps/api/internal/prices/futures.go` |
+| Paper futures API | `apps/api/internal/paperapi/futures.go`, `futures_dto.go` |
+| Paper futures web | `apps/web/src/app/paper/futures`, `apps/web/src/components/futures`, `apps/web/src/lib/api/paperFuturesClient.ts`, `docs/paper-futures.md` |
 | News tab / client | `apps/web/src/components/signals/NewsTab.tsx`, `apps/web/src/lib/api/newsClient.ts`, `apps/web/src/lib/news` |
 
 When unsure, read `apps/api/README.md` and the active OpenSpec design before inventing new patterns.

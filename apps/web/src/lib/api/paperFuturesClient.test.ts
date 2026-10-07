@@ -41,9 +41,9 @@ describe('PaperFuturesClient', () => {
     expect(JSON.parse(bodies[0]!).clientRef).toBe('gen-1');
   });
 
-  it('reads the premium index without a token and decodes error envelopes', async () => {
+  it('sends the token to the premium index when there is one, and decodes error envelopes', async () => {
     const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
-      expect(new Headers(init?.headers).get('authorization')).toBeNull();
+      expect(new Headers(init?.headers).get('authorization')).toBe('Bearer tok');
       return new Response(
         JSON.stringify({ error: { code: 'PAPER_FUTURES_SYMBOL_UNAVAILABLE', message: 'no such symbol' } }),
         { status: 400 },
@@ -54,5 +54,15 @@ describe('PaperFuturesClient', () => {
       code: 'PAPER_FUTURES_SYMBOL_UNAVAILABLE',
     });
     await expect(client(fetchImpl).getPremiumIndex('NOPEUSDT')).rejects.toBeInstanceOf(ApiError);
+  });
+
+  it('reads the premium index signed out, where the deployment allows it', async () => {
+    const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      expect(new Headers(init?.headers).get('authorization')).toBeNull();
+      return new Response(JSON.stringify({ symbol: 'BTCUSDT', markPrice: '1' }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const anonymous = new PaperFuturesClient({ getToken: async () => null, baseUrl: 'http://api.test', fetchImpl });
+    await expect(anonymous.getPremiumIndex('BTCUSDT')).resolves.toMatchObject({ markPrice: '1' });
+    await expect(anonymous.getAccount()).rejects.toThrow('not signed in');
   });
 });
