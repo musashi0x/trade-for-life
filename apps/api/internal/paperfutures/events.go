@@ -120,7 +120,8 @@ func CheckAddMargin(amount, balance decimal.Decimal) error {
 		return reject(ErrInvalidOrder, "amount %s must be greater than zero", amount)
 	}
 	if amount.GreaterThan(balance) {
-		return reject(ErrInsufficientMargin, "adding %s USDT needs that much free, but %s is free", amount, balance)
+		return reject(ErrInsufficientMargin, "adding %s USDT needs that much free, but %s is free%s",
+			amount, balance, FundingHint(amount, balance))
 	}
 	return nil
 }

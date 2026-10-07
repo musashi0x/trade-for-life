@@ -92,6 +92,25 @@ func TestInsufficientMarginRefusesTheWholeFill(t *testing.T) {
 	}
 }
 
+func TestFundingHintNamesTheTransfer(t *testing.T) {
+	tests := []struct {
+		name       string
+		need, free string
+		want       string
+	}{
+		{"empty wallet", "1377", "0", "; the futures wallet is empty, so transfer USDT from spot first"},
+		{"short wallet", "1377", "1000", "; transfer at least 377 USDT from spot to cover it"},
+		{"shortfall rounds up to the cent", "100.001", "50", "; transfer at least 50.01 USDT from spot to cover it"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := pf.FundingHint(d(tt.need), d(tt.free)); got != tt.want {
+				t.Errorf("FundingHint(%s, %s) = %q, want %q", tt.need, tt.free, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestOrderLockFundsTheFill(t *testing.T) {
 	// A resting order's lock is released back first, so an order whose lock covers it fills
 	// even when the free balance alone would not.

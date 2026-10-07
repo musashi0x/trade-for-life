@@ -281,7 +281,8 @@ func placeRestingFutures(
 		lock = paperfutures.OrderLock(p.req.Quantity, refPrice, p.leverage, fees)
 		if lock.GreaterThan(p.wallet.Balance) {
 			return FuturesOrderResult{}, &papertrade.Error{Code: paperfutures.ErrInsufficientMargin.Code,
-				Message: fmt.Sprintf("the order reserves %s USDT (margin and fee) but %s is free", lock, p.wallet.Balance)}
+				Message: fmt.Sprintf("the order reserves %s USDT (margin and fee) but %s is free%s",
+					lock, p.wallet.Balance, paperfutures.FundingHint(lock, p.wallet.Balance))}
 		}
 	}
 
