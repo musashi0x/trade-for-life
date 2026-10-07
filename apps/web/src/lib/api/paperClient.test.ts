@@ -68,6 +68,7 @@ const account: PaperAccount = {
   equity: '10000.00',
   equityStale: false,
   netDeposits: '0',
+  netTransfers: '0',
   totalPnl: '0',
   topupMax: '100000',
   depositRemaining: '990000',

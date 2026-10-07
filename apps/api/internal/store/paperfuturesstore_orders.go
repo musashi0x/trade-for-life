@@ -49,6 +49,44 @@ type FuturesOrderResult struct {
 	Expired  bool
 }
 
+// FindOrder answers an idempotent retry outside the order path: the order (and its fills)
+// already placed under clientOrderID in the current epoch. found is false when the id is
+// unused. The handler calls it before reading prices, so a retry of an order that already
+// exists gets its original answer even if the feed has since gone stale; PlaceOrder repeats
+// the lookup under the locks for a retry that races the original.
+func (s *PaperFuturesStore) FindOrder(ctx context.Context, clerkUserID, clientOrderID string) (FuturesOrderResult, bool, error) {
+	var (
+		res   FuturesOrderResult
+		found bool
+	)
+	err := s.paper.readTx(ctx, func(q *dbgen.Queries) error {
+		acct, err := q.GetPaperAccountByUser(ctx, clerkUserID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("get paper account: %w", err)
+		}
+		row, err := q.GetPaperFuturesOrderByClientID(ctx, dbgen.GetPaperFuturesOrderByClientIDParams{
+			AccountID: acct.ID, ClientOrderID: clientOrderID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("look up futures client order id: %w", err)
+		}
+		if row.Epoch != acct.Epoch {
+			return &papertrade.Error{Code: papertrade.ErrInvalidOrder.Code,
+				Message: "clientOrderId was already used before the account was reset"}
+		}
+		res, err = replayFuturesPlacement(ctx, q, row)
+		found = err == nil
+		return err
+	})
+	return res, found, err
+}
+
 // PlaceOrder records a futures order and fills it at once when it is a MARKET or a marketable
 // LIMIT. In the lock order (spot account, then futures wallet): the idempotency check, the
 // symbol's rules, validation, the open-order cap, the reduce-only and would-trigger checks,

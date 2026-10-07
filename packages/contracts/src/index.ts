@@ -511,8 +511,14 @@ export interface PaperAccount {
   /** Virtual USDT topped up since the last reset. A reset zeroes it. */
   netDeposits: DecimalString;
   /**
-   * `equity - startingBalance - netDeposits`, computed by the server so a top-up never reads
-   * as profit. Valued with the same marks as `equity`, so it is approximate when `equityStale`.
+   * Signed net of transfers with the futures wallet since the last reset: negative when more
+   * went to futures than came back. A reset zeroes it.
+   */
+  netTransfers: DecimalString;
+  /**
+   * `equity - startingBalance - netDeposits - netTransfers`, computed by the server so neither a
+   * top-up nor a transfer reads as profit or loss. Valued with the same marks as `equity`, so it
+   * is approximate when `equityStale`.
    */
   totalPnl: DecimalString;
   /** The most one top-up may add (`PAPER_TOPUP_MAX`). */
@@ -597,7 +603,9 @@ export type PaperActivityType =
   | 'ORDER_EXPIRED'
   | 'ORDER_CANCELED'
   | 'ACCOUNT_RESET'
-  | 'ACCOUNT_DEPOSIT';
+  | 'ACCOUNT_DEPOSIT'
+  /** A transfer with the futures wallet; it appears on both the spot and the futures feed. */
+  | 'TRANSFER';
 
 /**
  * One virtual USDT top-up: the body of `POST /v1/paper/account/deposit` and the `deposit` of an
@@ -632,7 +640,12 @@ export interface PaperEquityPoint {
   equity: DecimalString;
   /** The account's `netDeposits` at the moment of the snapshot. */
   netDeposits: DecimalString;
-  /** `equity - startingBalance - netDeposits`: what to plot, since a deposit moves `equity`. */
+  /** The account's `netTransfers` at the moment of the snapshot. */
+  netTransfers: DecimalString;
+  /**
+   * `equity - startingBalance - netDeposits - netTransfers`: what to plot, since deposits and
+   * transfers move `equity`.
+   */
   pnl: DecimalString;
 }
 
@@ -799,7 +812,283 @@ export type PaperErrorCode =
   | 'PAPER_INVALID_STOP_PRICE'
   | 'PAPER_INVALID_TRAILING_DELTA'
   | 'PAPER_INVALID_OCO_PRICES'
-  | 'PAPER_DEPOSIT_LIMIT';
+  | 'PAPER_DEPOSIT_LIMIT'
+  | 'PAPER_FUTURES_SYMBOL_UNAVAILABLE'
+  | 'PAPER_FUTURES_INSUFFICIENT_MARGIN'
+  | 'PAPER_FUTURES_REDUCE_ONLY_REJECTED'
+  | 'PAPER_FUTURES_LEVERAGE_NOT_ALLOWED'
+  | 'PAPER_FUTURES_LEVERAGE_LOCKED'
+  | 'PAPER_FUTURES_MARGIN_REDUCE_LIMIT'
+  | 'PAPER_TRANSFER_INSUFFICIENT';
+
+/**
+ * Paper futures: simulated Binance USDⓈ-M perpetuals, isolated margin, one-way mode
+ * (`/v1/paper/futures/*`, Clerk-gated, and the public `GET /v1/futures/premiumIndex`).
+ *
+ * The futures wallet starts empty and is funded by transfers from the spot paper account.
+ * Every money field is a decimal string, and every derived figure (unrealized PnL, liquidation
+ * price, equity, PnL) is computed by the server, so the browser does no money math.
+ */
+
+export type PaperFuturesSide = 'BUY' | 'SELL';
+export type PaperPositionSide = 'LONG' | 'SHORT';
+export type PaperFuturesOrderType = 'MARKET' | 'LIMIT' | 'STOP_MARKET' | 'TAKE_PROFIT_MARKET';
+/** Which price a stop's condition reads: the last trade (Binance's default) or the mark. */
+export type PaperWorkingType = 'CONTRACT_PRICE' | 'MARK_PRICE';
+export type PaperFuturesOrderStatus = 'NEW' | 'FILLED' | 'CANCELED' | 'EXPIRED';
+export type PaperTransferType = 'SPOT_TO_FUTURES' | 'FUTURES_TO_SPOT';
+export type PaperFuturesIncomeType =
+  | 'TRANSFER'
+  | 'REALIZED_PNL'
+  | 'COMMISSION'
+  | 'FUNDING_FEE'
+  | 'LIQUIDATION';
+export type PaperFuturesCloseReason = 'CLOSED' | 'LIQUIDATED' | 'RESET' | 'DELISTED';
+export type PaperFuturesActivityType =
+  | 'ORDER_CREATED'
+  | 'ORDER_FILLED'
+  | 'ORDER_EXPIRED'
+  | 'ORDER_CANCELED'
+  | 'POSITION_LIQUIDATED'
+  | 'FUNDING_FEE'
+  | 'TRANSFER'
+  | 'ACCOUNT_RESET';
+
+/** An isolated position. Mark-derived fields are null while the mark is missing or stale. */
+export interface PaperFuturesPosition {
+  simulated: true;
+  id: string;
+  symbol: string;
+  side: PaperPositionSide;
+  quantity: DecimalString;
+  entryPrice: DecimalString;
+  markPrice: DecimalString | null;
+  /** Display only; liquidation is decided by the margin condition at each mark. Null: never. */
+  liquidationPrice: DecimalString | null;
+  bankruptcyPrice: DecimalString;
+  leverage: number;
+  isolatedMargin: DecimalString;
+  notional: DecimalString | null;
+  unrealizedPnl: DecimalString | null;
+  /** Unrealized PnL over the opening margin, as a fraction (0.25 is 25%). */
+  roe: DecimalString | null;
+  realizedPnl: DecimalString;
+  openedAt: string;
+  closedAt: string | null;
+  closeReason: PaperFuturesCloseReason | null;
+}
+
+/** `GET /v1/paper/futures/account`. */
+export interface PaperFuturesAccount {
+  simulated: true;
+  epoch: number;
+  /** Free: what new margin and transfers out can use. */
+  availableBalance: DecimalString;
+  /** Free plus isolated margin plus open-order reservations. */
+  walletBalance: DecimalString;
+  positionMargin: DecimalString;
+  orderMargin: DecimalString;
+  unrealizedPnl: DecimalString;
+  /** Wallet plus unrealized PnL, each isolated position floored at zero. */
+  equity: DecimalString;
+  equityStale: boolean;
+  netTransfers: DecimalString;
+  /** `equity - netTransfers`. */
+  totalPnl: DecimalString;
+  /** The spot account's free USDT, for the transfer dialog. */
+  spotAvailable: DecimalString;
+  positions: PaperFuturesPosition[];
+  openOrderCount: number;
+  /** Leverage the user has set, by symbol; anything absent uses `defaultLeverage`. */
+  leverage: Record<string, number>;
+  defaultLeverage: number;
+}
+
+export interface PaperFuturesOrder {
+  simulated: true;
+  id: string;
+  clientOrderId: string;
+  symbol: string;
+  side: PaperFuturesSide;
+  type: PaperFuturesOrderType;
+  /** Null only for a closePosition stop. */
+  quantity: DecimalString | null;
+  price: DecimalString | null;
+  stopPrice: DecimalString | null;
+  workingType: PaperWorkingType;
+  reduceOnly: boolean;
+  closePosition: boolean;
+  leverage: number;
+  status: PaperFuturesOrderStatus;
+  cancelReason: string | null;
+  /** Why an order ended without a fill: REDUCE_ONLY, NO_POSITION, INSUFFICIENT_MARGIN, ... */
+  expiryReason: string | null;
+  lockedAmount: DecimalString;
+  acceptedAt: string;
+  /** Binance event time (ms) of the sample that triggered a stop. */
+  workingTime: number | null;
+  updatedAt: string;
+}
+
+/** One fill leg; a flip writes a close leg and an open leg. */
+export interface PaperFuturesFill {
+  simulated: true;
+  id: string;
+  /** Null for a liquidation. */
+  orderId: string | null;
+  positionId: string;
+  symbol: string;
+  side: PaperFuturesSide;
+  price: DecimalString;
+  quantity: DecimalString;
+  fee: DecimalString;
+  feeRate: DecimalString;
+  liquidity: 'MAKER' | 'TAKER';
+  isLiquidation: boolean;
+  realizedPnl: DecimalString;
+  positionAmtAfter: DecimalString;
+  referencePrice: DecimalString;
+  referenceTime: number;
+  filledAt: string;
+}
+
+export interface PaperFuturesIncome {
+  id: string;
+  type: PaperFuturesIncomeType;
+  symbol: string | null;
+  /** Signed: what the wallet gained (positive) or lost (negative). */
+  amount: DecimalString;
+  positionId: string | null;
+  fundingTime: number | null;
+  fundingRate: DecimalString | null;
+  markPrice: DecimalString | null;
+  createdAt: string;
+}
+
+export interface PaperTransfer {
+  id: string;
+  type: PaperTransferType;
+  amount: DecimalString;
+  clientRef: string;
+  createdAt: string;
+}
+
+/** `POST /v1/paper/futures/transfer`. 201 when new, 200 for a `clientRef` replay. */
+export interface PaperTransferRequest {
+  type: PaperTransferType;
+  amount: DecimalString;
+  clientRef?: string;
+}
+
+export interface PaperTransferResponse {
+  simulated: true;
+  transfer: PaperTransfer;
+  spotAvailable: DecimalString;
+  futuresBalance: DecimalString;
+}
+
+/** `POST /v1/paper/futures/orders`. */
+export interface PaperFuturesOrderRequest {
+  symbol: string;
+  side: PaperFuturesSide;
+  type: PaperFuturesOrderType;
+  quantity?: DecimalString;
+  price?: DecimalString;
+  stopPrice?: DecimalString;
+  workingType?: PaperWorkingType;
+  reduceOnly?: boolean;
+  closePosition?: boolean;
+  clientOrderId?: string;
+}
+
+export interface PaperFuturesPlaceResponse {
+  order: PaperFuturesOrder;
+  fills: PaperFuturesFill[];
+  position: PaperFuturesPosition | null;
+}
+
+/** `POST /v1/paper/futures/leverage`. */
+export interface PaperFuturesLeverageRequest {
+  symbol: string;
+  leverage: number;
+}
+
+/** `POST /v1/paper/futures/positionMargin`. */
+export interface PaperFuturesMarginRequest {
+  symbol: string;
+  amount: DecimalString;
+  type: 'ADD' | 'REDUCE';
+}
+
+export interface PaperFuturesActivityEntry {
+  seq: number;
+  type: PaperFuturesActivityType;
+  market: 'SPOT' | 'FUTURES';
+  order: PaperFuturesOrder | null;
+  fill: PaperFuturesFill | null;
+  position: PaperFuturesPosition | null;
+  income: PaperFuturesIncome | null;
+  transfer: PaperTransfer | null;
+  createdAt: string;
+}
+
+/** `GET /v1/paper/futures/activity?after=<seq>`: futures entries plus TRANSFER and ACCOUNT_RESET. */
+export interface PaperFuturesActivityResponse {
+  entries: PaperFuturesActivityEntry[];
+  nextCursor: number;
+}
+
+export interface PaperFuturesTier {
+  notionalFloor: DecimalString;
+  notionalCap: DecimalString;
+  maintMarginRate: DecimalString;
+  maintAmount: DecimalString;
+  maxLeverage: number;
+}
+
+/** `GET /v1/paper/futures/rules/:symbol`. */
+export interface PaperFuturesRules {
+  symbol: string;
+  tickSize: DecimalString;
+  minPrice: DecimalString;
+  maxPrice: DecimalString;
+  stepSize: DecimalString;
+  minQty: DecimalString;
+  maxQty: DecimalString;
+  marketStepSize: DecimalString;
+  marketMinQty: DecimalString;
+  marketMaxQty: DecimalString;
+  minNotional: DecimalString;
+  makerFee: DecimalString;
+  takerFee: DecimalString;
+  maxLeverage: number;
+  brackets: PaperFuturesTier[];
+  /** LIVE (daily refresh), SNAPSHOT (committed table) or FALLBACK (conservative default). */
+  bracketSource: 'LIVE' | 'SNAPSHOT' | 'FALLBACK';
+  bracketsUpdatedAt: string | null;
+}
+
+export interface PaperFuturesEquityPoint {
+  takenAt: string;
+  equity: DecimalString;
+  netTransfers: DecimalString;
+  /** `equity - netTransfers`. */
+  pnl: DecimalString;
+}
+
+/** `GET /v1/futures/premiumIndex?symbol=` (public). */
+export interface FuturesPremiumIndex {
+  symbol: string;
+  markPrice: DecimalString;
+  indexPrice: DecimalString | null;
+  lastFundingRate: DecimalString | null;
+  /** Epoch ms of the next funding settlement. */
+  nextFundingTime: number | null;
+  /** Binance event time (ms) of the mark. */
+  time: number;
+  lastPrice: DecimalString | null;
+  lastPriceTime: number | null;
+}
 
 /**
  * Market signals (`GET /v1/signals`, public market data).

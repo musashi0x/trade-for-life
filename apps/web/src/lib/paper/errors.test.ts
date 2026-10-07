@@ -20,11 +20,15 @@ const SERVER_MESSAGE_CODES: PaperErrorCode[] = [
   'PAPER_INVALID_TRAILING_DELTA',
   'PAPER_INVALID_OCO_PRICES',
   'PAPER_DEPOSIT_LIMIT',
+  'PAPER_FUTURES_INSUFFICIENT_MARGIN',
+  'PAPER_FUTURES_LEVERAGE_NOT_ALLOWED',
+  'PAPER_FUTURES_MARGIN_REDUCE_LIMIT',
+  'PAPER_TRANSFER_INSUFFICIENT',
 ];
 
 describe('describePaperError', () => {
-  it('has a non-empty static message for every one of the fifteen codes', () => {
-    expect(ALL_CODES).toHaveLength(15);
+  it('has a non-empty static message for every one of the twenty-two codes', () => {
+    expect(ALL_CODES).toHaveLength(22);
     for (const code of ALL_CODES) {
       expect(PAPER_ERROR_MESSAGES[code].length).toBeGreaterThan(20);
     }
@@ -66,7 +70,7 @@ describe('describePaperError', () => {
 
   it('keeps its own text for codes whose server message adds nothing', () => {
     const staticCodes = ALL_CODES.filter((code) => !SERVER_MESSAGE_CODES.includes(code));
-    expect(staticCodes).toHaveLength(6);
+    expect(staticCodes).toHaveLength(9);
     for (const code of staticCodes) {
       expect(showsServerMessage(code)).toBe(false);
       expect(describePaperError(new ApiError('server text', 400, code))).toBe(

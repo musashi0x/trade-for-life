@@ -170,6 +170,9 @@ type FuturesAccountState struct {
 	// Locked is the sum of open orders' reservations.
 	Locked   decimal.Decimal
 	Leverage map[string]int
+	// SpotFree is the spot account's free USDT, read in the same snapshot, so the transfer
+	// dialog can show both sides without a second request.
+	SpotFree decimal.Decimal
 }
 
 // FuturesSymbolRules is a futures symbol's trading rules and brackets as the engine uses them.
@@ -246,7 +249,12 @@ func loadFuturesState(ctx context.Context, q *dbgen.Queries, acct dbgen.PaperAcc
 		return FuturesAccountState{}, fmt.Errorf("list futures leverage: %w", err)
 	}
 
+	spot, err := loadBalances(ctx, q, acct.ID)
+	if err != nil {
+		return FuturesAccountState{}, err
+	}
 	state := FuturesAccountState{
+		SpotFree: spot.Get(papertrade.QuoteAsset).Free,
 		Account:  accountFromRow(acct),
 		Wallet:   walletFromRow(wallet),
 		Locked:   decimal.Zero,

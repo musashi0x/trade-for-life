@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/paperfutures"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/papertrade"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
 )
@@ -35,6 +36,16 @@ var statusByCode = map[string]int{
 	papertrade.ErrInvalidTrailingDelta.Code:    http.StatusBadRequest,
 	papertrade.ErrInvalidOCOPrices.Code:        http.StatusBadRequest,
 	papertrade.ErrDepositLimit.Code:            http.StatusBadRequest,
+
+	// Paper futures. All are about the request against the account's state as it is; the
+	// stale-price and not-open cases above already cover the ones that could change on retry.
+	paperfutures.ErrSymbolUnavailable.Code:    http.StatusBadRequest,
+	paperfutures.ErrInsufficientMargin.Code:   http.StatusBadRequest,
+	paperfutures.ErrReduceOnlyRejected.Code:   http.StatusBadRequest,
+	paperfutures.ErrLeverageNotAllowed.Code:   http.StatusBadRequest,
+	paperfutures.ErrLeverageLocked.Code:       http.StatusBadRequest,
+	paperfutures.ErrMarginReduceLimit.Code:    http.StatusBadRequest,
+	paperfutures.ErrTransferInsufficient.Code: http.StatusBadRequest,
 }
 
 // mapError turns whatever the store or engine returned into the error the handler returns.
@@ -70,6 +81,10 @@ func mapError(err error) error {
 		return httpx.NotFound("order list not found")
 	case errors.Is(err, store.ErrInvalidPaperCursor):
 		return httpx.BadRequest("cursor is not valid")
+	case errors.Is(err, store.ErrFuturesPositionNotFound):
+		return httpx.NotFound("position not found")
+	case errors.Is(err, store.ErrFuturesSymbolNotFound):
+		return httpx.NewError(http.StatusBadRequest, paperfutures.ErrSymbolUnavailable.Code, "symbol is not available for paper futures")
 	}
 	return httpx.Internal(err)
 }

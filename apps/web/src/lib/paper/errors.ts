@@ -36,6 +36,18 @@ export const PAPER_ERROR_MESSAGES = {
   PAPER_INVALID_OCO_PRICES:
     'The OCO prices are on the wrong sides of the market. The limit price and the stop price must sit on opposite sides of the current price.',
   PAPER_DEPOSIT_LIMIT: 'That top-up is above the allowed amount for your account.',
+  PAPER_FUTURES_SYMBOL_UNAVAILABLE:
+    'That symbol is not available for paper futures. Use a Binance USDT perpetual such as BTCUSDT.',
+  PAPER_FUTURES_INSUFFICIENT_MARGIN:
+    'Not enough margin. Transfer USDT to the futures wallet, lower the size, or raise the leverage.',
+  PAPER_FUTURES_REDUCE_ONLY_REJECTED:
+    'A reduce-only order must close part of an open position on the opposite side.',
+  PAPER_FUTURES_LEVERAGE_NOT_ALLOWED:
+    'That position is too large for this leverage. Lower the leverage or the size.',
+  PAPER_FUTURES_LEVERAGE_LOCKED:
+    'Leverage can only change while the symbol has no open position and no open orders.',
+  PAPER_FUTURES_MARGIN_REDUCE_LIMIT: 'That much margin cannot be removed from the position.',
+  PAPER_TRANSFER_INSUFFICIENT: 'That amount is not free to transfer.',
 } as const satisfies Record<PaperErrorCode, string>;
 
 /**
@@ -53,6 +65,10 @@ const SERVER_MESSAGE_CODES: ReadonlySet<PaperErrorCode> = new Set<PaperErrorCode
   'PAPER_INVALID_TRAILING_DELTA',
   'PAPER_INVALID_OCO_PRICES',
   'PAPER_DEPOSIT_LIMIT',
+  'PAPER_FUTURES_INSUFFICIENT_MARGIN',
+  'PAPER_FUTURES_LEVERAGE_NOT_ALLOWED',
+  'PAPER_FUTURES_MARGIN_REDUCE_LIMIT',
+  'PAPER_TRANSFER_INSUFFICIENT',
 ]);
 
 const GENERIC = 'Something went wrong. Try again.';

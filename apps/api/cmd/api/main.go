@@ -139,6 +139,26 @@ func run() error {
 	if cfg.PaperTradingEnabled {
 		checker.WithDegradations(priceFeedDegradation(priceStore, cfg.PaperPriceStaleAfter))
 	}
+	// Paper futures reads the worker's futures hashes. Built once and shared by the public
+	// premium-index route and the authenticated routes; absent while the flag is off, so both
+	// answer 404 and the readiness probe carries no futures line.
+	var futuresHandlers *paperapi.FuturesHandlers
+	if cfg.PaperFuturesEnabled {
+		futuresPrices := prices.NewFuturesStore(redis.Client, time.Now)
+		checker.WithDegradations(health.Degradation{
+			Name: prices.DegradationFuturesPriceFeed,
+			DegradedContext: func(ctx context.Context) bool {
+				return futuresPrices.FeedDegraded(ctx, cfg.PaperPriceStaleAfter)
+			},
+		})
+		futuresHandlers = paperapi.NewFutures(paperapi.FuturesOptions{
+			Store:     store.NewPaperFuturesStore(db),
+			Prices:    futuresPrices,
+			Publisher: paperapi.NewFuturesBusPublisher(redis.Client),
+			Config:    paperapi.FuturesConfigFrom(cfg),
+			Logger:    logger,
+		})
+	}
 	checker.Register(e)
 
 	v1 := httpx.V1(e)
@@ -216,6 +236,11 @@ func run() error {
 			Store:  store.NewNewsStore(db),
 			Logger: logger,
 		}).Register(public)
+	}
+
+	// The futures premium index (mark, index, funding) is public for the screener's reason.
+	if futuresHandlers != nil {
+		futuresHandlers.RegisterPublic(public)
 	}
 
 	// The busiest pairs' 24h windows, for the header strip. Public for the screener's
@@ -337,6 +362,10 @@ func run() error {
 				Logger:    logger,
 			})
 		})
+		// Paper futures, on the same group and terms, only with its own flag on.
+		if futuresHandlers != nil {
+			futuresHandlers.Register(authenticated)
+		}
 	} else {
 		logger.Warn("clerk is not configured; account endpoints are not mounted",
 			slog.String("variable", "CLERK_SECRET_KEY"))
