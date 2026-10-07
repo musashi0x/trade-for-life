@@ -250,6 +250,13 @@ func TestLiquidationPriceAcrossTiers(t *testing.T) {
 	}
 }
 
+func TestEmptyBracketsFallBackInsteadOfPanicking(t *testing.T) {
+	long := pf.Position{Side: pf.Long, Quantity: d("1"), EntryPrice: d("100"), IsolatedMargin: d("1"), Leverage: 100}
+	if !pf.ShouldLiquidate(long, d("99"), pf.Brackets{}) {
+		t.Error("a 100x long at −1% must liquidate under the fallback table")
+	}
+}
+
 func TestBankruptcyAndLiquidationPlan(t *testing.T) {
 	long := pf.Position{Side: pf.Long, Quantity: d("2"), EntryPrice: d("100"), IsolatedMargin: d("20"), Leverage: 10}
 	plan := pf.PlanLiquidation(long)

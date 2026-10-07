@@ -131,14 +131,17 @@ type FundingSettlement struct {
 	Forgiven decimal.Decimal
 }
 
-// SettleFunding charges or credits funding time T on every position that held size on the
-// symbol at T. Each position settles in its own transaction under its account's locks, so one
+// SettleFunding charges or credits funding time T (normalized by paperfutures.FundingKey) on
+// every position that held size on the symbol at T. Each position settles in its own transaction under its account's locks, so one
 // account's failure does not hold up the rest and no lock is held across accounts. Settlement
 // is idempotent per position and time: a replay hits the income table's unique key and changes
 // nothing. A position from an epoch a reset has since ended is skipped.
 func (s *PaperFuturesStore) SettleFunding(
 	ctx context.Context, symbol string, fundingTime int64, rate, mark decimal.Decimal,
 ) (FundingSettlement, error) {
+	// The live path passes the announced time and the catch-up the realized one, a few ms
+	// apart; both must land on the same key.
+	fundingTime = paperfutures.FundingKey(fundingTime)
 	rows, err := s.queries.ListPaperFuturesPositionsOpenAt(ctx, dbgen.ListPaperFuturesPositionsOpenAtParams{
 		Symbol: symbol, FundingTime: fundingTime,
 	})

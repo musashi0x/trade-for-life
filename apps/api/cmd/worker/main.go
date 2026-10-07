@@ -30,6 +30,8 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/marketstream"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/news"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/paperfutures"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/paperfuturesmatch"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/papermatch"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/papertrade"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/prices"
@@ -290,7 +292,11 @@ func run() error {
 	// Paper futures market data: the futures mark and last-price feed, the futures universe and
 	// the daily leverage-bracket refresh. A separate client and budget, because Binance counts
 	// futures weight separately from spot. Off means no futures connection at all.
-	var futures *futuresPipeline
+	var (
+		futures        *futuresPipeline
+		futuresMatcher *paperfuturesmatch.Matcher
+		futuresJobs    *paperfuturesmatch.Jobs
+	)
 	if cfg.PaperFuturesEnabled {
 		futuresClient := binance.NewFuturesClient(binance.ClientOptions{
 			Budget: binance.NewBudget(redis.Client, binance.BudgetOptions{
@@ -301,13 +307,41 @@ func run() error {
 			Logger: logger,
 		})
 		bracketsHTTP := &http.Client{Timeout: futuresRefreshTimeout}
+		futuresStore := store.NewPaperFuturesStore(db)
+		futuresPrices := prices.NewFuturesStore(redis.Client, time.Now)
+
+		// The matcher fills, triggers, liquidates and settles funding from the same frames the
+		// writer records, as a sink, so every futures action sees one stream of prices.
+		futuresMatcher, err = paperfuturesmatch.NewMatcher(paperfuturesmatch.MatcherOptions{
+			Store:   futuresStore,
+			Bus:     paperfuturesmatch.NewRedisSubscriber(redis.Client),
+			History: futuresClient,
+			Fees: paperfutures.FeeSchedule{
+				Maker:       cfg.PaperFuturesMakerFee,
+				Taker:       cfg.PaperFuturesTakerFee,
+				SlippageBps: cfg.PaperSlippageBps,
+			},
+			StaleAfter: cfg.PaperPriceStaleAfter,
+			Logger:     logger,
+		})
+		if err != nil {
+			return err
+		}
+		futuresJobs = paperfuturesmatch.NewJobs(paperfuturesmatch.JobsOptions{
+			Store:      futuresStore,
+			Marks:      futuresPrices,
+			Logger:     logger,
+			StaleAfter: cfg.PaperPriceStaleAfter,
+		})
 		futures = newFuturesPipeline(futuresPipelineOptions{
 			Exchange: futuresClient,
 			Symbols:  store.NewFuturesSymbolStore(db),
-			Prices:   prices.NewFuturesStore(redis.Client, time.Now),
+			Prices:   futuresPrices,
 			FetchBrackets: func(ctx context.Context) ([]binance.SymbolBrackets, int, error) {
 				return binance.FetchBrackets(ctx, bracketsHTTP, binance.BracketsURL)
 			},
+			Sinks:      []futuresSink{futuresMatcher.OnFrame},
+			OnRetired:  futuresMatcher.OnRetired,
 			Logger:     logger,
 			StaleAfter: cfg.PaperPriceStaleAfter,
 		})
@@ -409,9 +443,14 @@ func run() error {
 	futuresDone := make(chan struct{})
 	go func() {
 		defer close(futuresDone)
-		if futures != nil {
-			futures.Run(ctx)
+		if futures == nil {
+			return
 		}
+		var wg sync.WaitGroup
+		wg.Go(func() { futures.Run(ctx) })
+		wg.Go(func() { futuresMatcher.Run(ctx) })
+		wg.Go(func() { futuresJobs.Run(ctx) })
+		wg.Wait()
 	}()
 
 	// The market stream, likewise closed at once when its flag is off.

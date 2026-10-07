@@ -22,6 +22,11 @@ func Unrealized(pos Position, mark decimal.Decimal) decimal.Decimal {
 // stop at a cap, but a position can grow past it by price alone, and the last rate is the
 // harshest one there is.
 func MaintenanceMargin(pos Position, mark decimal.Decimal, b Brackets) decimal.Decimal {
+	if len(b.Tiers) == 0 {
+		// No table at all is a caller bug; the conservative fallback is the safe answer, and a
+		// panic in the liquidation sweep would stop every liquidation.
+		b = Brackets{Tiers: fallbackTiers}
+	}
 	notional := pos.Quantity.Mul(mark)
 	tier, ok := b.TierFor(notional)
 	if !ok {

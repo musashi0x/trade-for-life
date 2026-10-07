@@ -159,3 +159,9 @@ func CheckTransfer(amount, free decimal.Decimal) error {
 	}
 	return nil
 }
+
+// FundingKey normalizes a funding time to the minute. Binance announces settlement on a whole
+// hour (…600000) and stamps the realized entry a few milliseconds later (…600001), and the live
+// path and the history catch-up must name the same settlement identically, or the income
+// table's unique key would let one settlement be charged twice.
+func FundingKey(t int64) int64 { return t - t%60_000 }
