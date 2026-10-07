@@ -129,9 +129,14 @@ func run() error {
 	)
 	// One price store serves both the readiness detail and the paper endpoints. It is only
 	// built when the feature is on, so a deployment with the flag off carries no trace of it.
+	// The worker runs the mini-ticker feed when either flag is on, so the 24h ticker hash
+	// the header strip reads exists under the same condition.
+	priceFeedRunning := cfg.PaperTradingEnabled || cfg.MarketStreamEnabled
 	var priceStore *prices.Store
-	if cfg.PaperTradingEnabled {
+	if priceFeedRunning {
 		priceStore = prices.NewStore(redis.Client, time.Now)
+	}
+	if cfg.PaperTradingEnabled {
 		checker.WithDegradations(priceFeedDegradation(priceStore, cfg.PaperPriceStaleAfter))
 	}
 	checker.Register(e)
@@ -211,6 +216,12 @@ func run() error {
 			Store:  store.NewNewsStore(db),
 			Logger: logger,
 		}).Register(public)
+	}
+
+	// The busiest pairs' 24h windows, for the header strip. Public for the screener's
+	// reason, and absent (404) when no price feed fills the hash.
+	if priceFeedRunning {
+		marketstream.NewTickersHandler(priceStore).Register(public)
 	}
 
 	// The live market stream: book, trades, forming candle, and 24h ticker for one symbol

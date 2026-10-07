@@ -96,6 +96,23 @@ func (s *Store) Tickers(ctx context.Context, symbols []string) (map[string]Ticke
 	return out, nil
 }
 
+// AllTickers reads every recorded window in one round trip. The hash only ever holds eligible
+// symbols (WriteTickers filters, RemoveTickers prunes), so this is the whole tradable set.
+// An unreadable value is absent from the result.
+func (s *Store) AllTickers(ctx context.Context) (map[string]Ticker, error) {
+	values, err := s.redis.HGetAll(ctx, TickerHashKey).Result()
+	if err != nil {
+		return nil, fmt.Errorf("read all tickers: %w", err)
+	}
+	out := make(map[string]Ticker, len(values))
+	for symbol, raw := range values {
+		if ticker, ok := DecodeTicker(raw); ok {
+			out[symbol] = ticker
+		}
+	}
+	return out, nil
+}
+
 // RemoveTickers deletes the given symbols' windows, so a symbol leaving the universe stops
 // reporting 24-hour figures.
 func (s *Store) RemoveTickers(ctx context.Context, symbols []string) error {

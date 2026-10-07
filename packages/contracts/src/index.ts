@@ -952,6 +952,11 @@ export interface MarketTicker24h {
   eventTime: number;
 }
 
+/** `GET /v1/market/tickers`: the busiest pairs by 24h quote volume, busiest first. */
+export interface MarketTickersResponse {
+  tickers: MarketTicker24h[];
+}
+
 /** `depth`: the top 20 levels each side, a full snapshot per event (≤ 5 per second). */
 export interface MarketDepth {
   symbol: string;

@@ -223,3 +223,30 @@ body {
     animation: none !important;
   }
 }
+
+/*
+ * Header ticker strip (components/TickerStrip.tsx). The track holds the list twice, so
+ * sliding it by half its width loops seamlessly. Hover pauses it so a price can be read.
+ */
+.ticker-track {
+  animation: tfl-ticker-scroll 60s linear infinite;
+}
+
+.ticker-track:hover {
+  animation-play-state: paused;
+}
+
+@keyframes tfl-ticker-scroll {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-50%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ticker-track {
+    animation: none;
+  }
+}

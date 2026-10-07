@@ -90,6 +90,41 @@ func TestDecodeTickerRefusesForeignValues(t *testing.T) {
 	}
 }
 
+func TestAllTickersReadsEveryReadableWindow(t *testing.T) {
+	store, mr := newTestStore(t, nil)
+	ctx := context.Background()
+
+	empty, err := store.AllTickers(ctx)
+	if err != nil {
+		t.Fatalf("AllTickers on an empty hash: %v", err)
+	}
+	if len(empty) != 0 {
+		t.Errorf("empty hash read %d tickers", len(empty))
+	}
+
+	if err := store.WriteTickers(ctx, []binance.PriceSample{
+		withStats(sample("BTCUSDT", "63250", 1700), "62000", "64000", "61000", "10", "630000"),
+		withStats(sample("ETHUSDT", "2500", 1700), "2400", "2600", "2300", "20", "50000"),
+	}, nil); err != nil {
+		t.Fatalf("WriteTickers: %v", err)
+	}
+	mr.HSet(prices.TickerHashKey, "BADUSDT", "not|a|ticker")
+
+	got, err := store.AllTickers(ctx)
+	if err != nil {
+		t.Fatalf("AllTickers: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("read %d tickers, want 2 (the unreadable one dropped): %v", len(got), got)
+	}
+	if !got["BTCUSDT"].Close.Equal(decimal.RequireFromString("63250")) {
+		t.Errorf("BTCUSDT close = %s", got["BTCUSDT"].Close)
+	}
+	if !got["ETHUSDT"].QuoteVolume.Equal(decimal.RequireFromString("50000")) {
+		t.Errorf("ETHUSDT quote volume = %s", got["ETHUSDT"].QuoteVolume)
+	}
+}
+
 func TestRemoveTickersDropsRetiredSymbols(t *testing.T) {
 	store, mr := newTestStore(t, nil)
 	ctx := context.Background()

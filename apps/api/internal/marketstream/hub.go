@@ -499,15 +499,15 @@ func (h *Hub) Snapshot(ctx context.Context, symbol, interval string) (Snapshot, 
 	return snapshot, nil
 }
 
-// TickerEvent renders a recorded 24h window as a ticker event, deriving the change from
+// RenderTicker turns a recorded 24h window into its wire shape, deriving the change from
 // open and last. The percentage is rounded to two places, as an exchange header shows it.
-func TickerEvent(symbol string, t prices.Ticker) (Event, error) {
+func RenderTicker(symbol string, t prices.Ticker) Ticker {
 	change := t.Close.Sub(t.Open)
 	percent := decimal.Zero
 	if t.Open.IsPositive() {
 		percent = change.Div(t.Open).Mul(decimal.NewFromInt(100))
 	}
-	data, err := json.Marshal(Ticker{
+	return Ticker{
 		Symbol:        symbol,
 		Open:          t.Open.String(),
 		High:          t.High.String(),
@@ -518,7 +518,12 @@ func TickerEvent(symbol string, t prices.Ticker) (Event, error) {
 		Change:        change.String(),
 		ChangePercent: percent.StringFixed(2),
 		EventTime:     t.EventTime,
-	})
+	}
+}
+
+// TickerEvent renders a recorded 24h window as a ticker event.
+func TickerEvent(symbol string, t prices.Ticker) (Event, error) {
+	data, err := json.Marshal(RenderTicker(symbol, t))
 	if err != nil {
 		return Event{}, fmt.Errorf("encode ticker: %w", err)
 	}
