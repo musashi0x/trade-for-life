@@ -27,7 +27,7 @@ import type { ExpiryMap } from '@/lib/watchlist/expiry';
 import { useAccountSync } from './useAccountSync';
 import { useServerScan } from './useServerScan';
 import { useSessionToken } from './useSessionToken';
-import type { ScanFreshness } from '@/lib/api/scanClient';
+import { ScanClient, matchesServerScan, type ScanFreshness } from '@/lib/api/scanClient';
 import { addSymbol, removeSymbol } from '@/lib/storage/watchlist';
 
 const MAX_FEED_ENTRIES = 200;
@@ -154,9 +154,9 @@ export function useScanner(): UseScannerValue {
     [store.problem, localBanner],
   );
 
-  // Reads only the freshness of the server's results. The screener on screen is still this
-  // browser's own computation, and rendering two sources at once would show a user two
-  // answers to the same question.
+  // Reads only the freshness of the server's results. Once the first sweep completes the
+  // screener on screen is this browser's own computation; the server's rows stand in only
+  // before then, and only when both sides classify with the same settings.
   const serverScan = useServerScan(persisted.settings.enabledTimeframes);
 
   const storage = useMemo(
@@ -181,8 +181,20 @@ export function useScanner(): UseScannerValue {
     tokenRef.current = getSessionToken;
   }, [getSessionToken]);
 
+  /**
+   * True while the screen shows the server's rows in place of this browser's own.
+   *
+   * A cold sweep shows nothing until every series is fetched — tens of seconds under the
+   * per-address rate limit — while the worker already holds the same answer. Its rows fill
+   * the screen until the first sweep completes; partial engine output never replaces them,
+   * so the list does not shrink to a handful of rows and grow back.
+   */
+  const seededRef = useRef(false);
+  const firstCycleDoneRef = useRef(false);
+
   /** Pull forming + known catalogs from the engine in one place so every path stays aligned. */
   const publishEngineState = useCallback((engine: ScanEngine) => {
+    if (seededRef.current) return;
     setResults(engine.getResults());
     setKnownResults(engine.getKnownResults());
   }, []);
@@ -261,12 +273,18 @@ export function useScanner(): UseScannerValue {
         // Streaming rows during the sweep: forming list only. Rebuilding the full known
         // catalog per symbol would be O(n²) on a cold start; the catalog is refreshed at
         // cycle end and on every candle-close (watchlist path).
-        onResult: () => setResults(engine.getResults()),
+        onResult: () => {
+          if (!seededRef.current) setResults(engine.getResults());
+        },
         // The sweep, not just the stream, must feed the alert engine: only watchlist
         // symbols are streamed, so main-screen confirmations arrive on this path.
         onSymbolUpdate: raiseAlerts,
         onProgress: setProgress,
-        onCycleComplete: () => publishEngineState(engine),
+        onCycleComplete: () => {
+          firstCycleDoneRef.current = true;
+          seededRef.current = false;
+          publishEngineState(engine);
+        },
         onUniverseChange: (universe) => setUniverseSize(universe.length),
         onError: (message) => setErrors((current) => [message, ...current].slice(0, 50)),
       },
@@ -357,6 +375,37 @@ export function useScanner(): UseScannerValue {
   useEffect(() => {
     engineRef.current?.updateSettings(persisted.settings);
   }, [persisted.settings]);
+
+  // Show the server's rows while the first sweep runs. A failed read changes nothing: the
+  // screen waits for the browser's own sweep exactly as it did before.
+  useEffect(() => {
+    if (!matchesServerScan(accountStore.getSnapshot().state.settings)) return;
+
+    let cancelled = false;
+    const client = new ScanClient({ getToken: () => tokenRef.current() });
+    void client
+      .scan()
+      .then((response) => {
+        const latest = accountStore.getSnapshot().state.settings;
+        if (cancelled || firstCycleDoneRef.current || !matchesServerScan(latest)) return;
+        seededRef.current = true;
+        setResults(response.results.filter((row) => row.formingTimeframes.length > 0));
+        setKnownResults(response.results);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Settings that no longer match the worker's make its rows a different answer: hand the
+  // screen back to the engine, even mid-sweep.
+  useEffect(() => {
+    if (!seededRef.current || matchesServerScan(persisted.settings)) return;
+    seededRef.current = false;
+    const engine = engineRef.current;
+    if (engine) publishEngineState(engine);
+  }, [persisted.settings, publishEngineState]);
 
   // A throttled background tab misses interval ticks; refocus forces a resync.
   useEffect(() => {
