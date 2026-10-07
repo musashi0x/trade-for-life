@@ -1,6 +1,6 @@
 'use client';
 
-import { useImperativeHandle, useState } from 'react';
+import { useEffect, useImperativeHandle, useState } from 'react';
 import type {
   FuturesPremiumIndex,
   PaperFuturesAccount,
@@ -29,6 +29,13 @@ const TYPE_TAB = 'relative whitespace-nowrap pb-2 focus-visible:outline-none foc
 const TYPE_TAB_ACTIVE =
   'font-semibold text-[var(--color-text-primary)] after:absolute after:inset-x-0 after:-bottom-px after:h-0.5 after:bg-[var(--color-warn)]';
 const TYPE_TAB_IDLE = 'text-[var(--color-text-dim)] hover:text-[var(--color-text-primary)]';
+
+/**
+ * How long a placement confirmation stays up. It describes the moment of placing, so it must not
+ * linger once the order has filled or been cancelled from the dock; the dock is where an order's
+ * current state lives.
+ */
+const NOTICE_MS = 4_000;
 
 const CHIP =
   'flex-1 rounded bg-[var(--color-desk-field)] py-1.5 text-center text-[12px] font-semibold text-[var(--color-text-primary)]';
@@ -73,6 +80,12 @@ export function FuturesOrderForm({
   const [submitting, setSubmitting] = useState<PaperFuturesSide | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (notice === null) return;
+    const id = window.setTimeout(() => setNotice(null), NOTICE_MS);
+    return () => window.clearTimeout(id);
+  }, [notice]);
 
   useImperativeHandle(
     ref,
