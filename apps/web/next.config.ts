@@ -8,6 +8,10 @@ const nextConfig: NextConfig = {
   // Workspace packages ship TypeScript source rather than a build artifact, so Next has to
   // compile them itself.
   transpilePackages: ['@trade-for-life/contracts', '@trade-for-life/fixtures'],
+  experimental: {
+    // Route navigations trigger React's <ViewTransition> (the page cross-fade in app/template.tsx).
+    viewTransition: true,
+  },
 };
 
 export default nextConfig;
