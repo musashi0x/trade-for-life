@@ -14,10 +14,13 @@ export function RecentTrades({
   store,
   tickSize,
   stepSize,
+  title = 'Market trades',
 }: {
   store: MarketStore;
   tickSize: string | null;
   stepSize: string | null;
+  /** The header's left side; the futures desk puts its Book/Trades tabs here. */
+  title?: React.ReactNode;
 }) {
   const trades = useMarketSlice(store, (s) => s.trades);
   const receiving = useMarketSlice(store, (s) => s.receiving);
@@ -26,7 +29,7 @@ export function RecentTrades({
 
   return (
     <section aria-label="Recent trades" className="flex h-full min-h-0 flex-col">
-      <PanelHeader title="Market trades">
+      <PanelHeader title={title}>
         <FeedBadge store={store} />
       </PanelHeader>
       {state === 'off' ? (

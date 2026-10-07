@@ -185,6 +185,11 @@ export interface MarketStreamConnectionState {
   error?: unknown;
 }
 
+/** The spot market stream route. */
+export const MARKET_STREAM_PATH = '/v1/market/stream';
+/** The USDⓈ-M futures market stream route, same events and payloads as spot. */
+export const FUTURES_MARKET_STREAM_PATH = '/v1/futures/market/stream';
+
 export interface MarketStreamOptions {
   symbol: string;
   interval: Timeframe;
@@ -193,6 +198,8 @@ export interface MarketStreamOptions {
   onEvent: (event: MarketStreamEvent) => void;
   onStateChange?: (state: MarketStreamConnectionState) => void;
   baseUrl?: string;
+  /** The stream route; `/v1/futures/market/stream` serves USDⓈ-M perpetuals. */
+  path?: string;
   fetchImpl?: typeof fetch;
   /** Aborting it closes the stream, like `close()`. */
   signal?: AbortSignal;
@@ -239,7 +246,7 @@ async function runStream(options: MarketStreamOptions, signal: AbortSignal): Pro
   const random = options.random ?? Math.random;
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
   const url =
-    `${baseUrl}/v1/market/stream?symbol=${encodeURIComponent(options.symbol)}` +
+    `${baseUrl}${options.path ?? MARKET_STREAM_PATH}?symbol=${encodeURIComponent(options.symbol)}` +
     `&interval=${encodeURIComponent(options.interval)}`;
   const report = (state: MarketStreamConnectionState) => options.onStateChange?.(state);
 

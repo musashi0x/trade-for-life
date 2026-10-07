@@ -20,10 +20,13 @@ export function useMarketStream({
   symbol,
   interval,
   enabled,
+  path,
 }: {
   symbol: string;
   interval: Timeframe;
   enabled: boolean;
+  /** The stream route; defaults to the spot stream. */
+  path?: string;
 }): MarketStore {
   const getToken = useStableTokenSource();
   const [held, setHeld] = useState(() => ({ symbol, store: createMarketStore(symbol) }));
@@ -39,12 +42,13 @@ export function useMarketStream({
     const handle = openMarketStream({
       symbol,
       interval,
+      path,
       getToken,
       onEvent: (event) => store.dispatch(event),
       onStateChange: (state) => store.setConnection(state),
     });
     return () => handle.close();
-  }, [store, symbol, interval, enabled, getToken]);
+  }, [store, symbol, interval, enabled, path, getToken]);
 
   return store;
 }

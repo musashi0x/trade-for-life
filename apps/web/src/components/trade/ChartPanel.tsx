@@ -38,8 +38,11 @@ export function ChartPanel({
   interval,
   onIntervalChange,
   tickSize,
+  market = 'spot',
 }: {
   client: MarketDataClient;
+  /** Which candles to load: spot `/v1/klines` or USDⓈ-M `/v1/futures/klines`. */
+  market?: 'spot' | 'futures';
   store: MarketStore;
   symbol: string;
   interval: Timeframe;
@@ -51,9 +54,9 @@ export function ChartPanel({
   const load = useCallback(
     (s: string, tf: Timeframe) => {
       void reload;
-      return client.fetchKlines(s, tf);
+      return market === 'futures' ? client.fetchFuturesKlines(s, tf) : client.fetchKlines(s, tf);
     },
-    [client, reload],
+    [client, market, reload],
   );
   const history = useKlineHistory(symbol, interval, load);
   const state = useMarketSlice(store, liveState);

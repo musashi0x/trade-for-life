@@ -1,5 +1,5 @@
 import type { PaperFuturesOrderType, PaperFuturesRules } from '@trade-for-life/contracts';
-import { divFloor, isPositive, mul, parseFixed, toFixedDigits } from '@/lib/trade/fixed';
+import { decimalsOf, divFloor, floorToStep, isPositive, mul, parseFixed, toFixedDigits } from '@/lib/trade/fixed';
 
 /**
  * Display helpers for the futures view. Money that matters is computed by the server; these
@@ -39,6 +39,30 @@ export function marginCost(qty: string, price: string | null, leverage: number):
   const p = parseFixed(price);
   if (!q || !p || !isPositive(q) || !isPositive(p) || leverage < 1) return null;
   return toFixedDigits(divFloor(mul(q, p), { coef: BigInt(leverage), scale: 0 }, 2), 2);
+}
+
+/**
+ * The largest size the free balance opens at this leverage: `available × leverage × pct% ÷ price`,
+ * floored onto the quantity step. Fees are ignored, so the server may still refuse the full
+ * amount; it is a sizing aid for the form and the "Max" readout, never sent as a limit. Null when
+ * there is nothing to size by.
+ */
+export function maxOpenQuantity(input: {
+  available: string | null | undefined;
+  price: string | null | undefined;
+  leverage: number;
+  step: string | null | undefined;
+  pct?: number;
+}): string | null {
+  const available = parseFixed(input.available);
+  const price = parseFixed(input.price);
+  const step = parseFixed(input.step);
+  const pct = Math.min(100, Math.max(0, Math.round(input.pct ?? 100)));
+  if (!available || !price || !step || !isPositive(price) || !isPositive(step) || input.leverage < 1) return null;
+  if (!isPositive(available)) return toFixedDigits({ coef: 0n, scale: 0 }, decimalsOf(step));
+  const budget = mul(available, { coef: BigInt(Math.round(input.leverage) * pct), scale: 2 });
+  const raw = divFloor(budget, price, decimalsOf(step) + 1);
+  return toFixedDigits(floorToStep(raw, step), decimalsOf(step));
 }
 
 /** The quantity grid an order of this type obeys: LOT_SIZE for a limit, MARKET_LOT_SIZE otherwise. */

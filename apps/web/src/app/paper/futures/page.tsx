@@ -17,21 +17,30 @@ import type {
   PaperFuturesOrder,
   PaperFuturesPosition,
   PaperFuturesRules,
+  Timeframe,
 } from '@trade-for-life/contracts';
+import { FuturesAccountPanel } from '@/components/futures/FuturesAccountPanel';
 import { FuturesHeader } from '@/components/futures/FuturesHeader';
-import { FuturesOrderForm } from '@/components/futures/FuturesOrderForm';
+import { FuturesLayout } from '@/components/futures/FuturesLayout';
+import { FuturesOrderForm, type FuturesOrderFormHandle } from '@/components/futures/FuturesOrderForm';
 import { FuturesTabs } from '@/components/futures/FuturesTabs';
 import { TransferDialog } from '@/components/futures/TransferDialog';
+import { ChartPanel } from '@/components/trade/ChartPanel';
+import { OrderBook } from '@/components/trade/OrderBook';
+import { RecentTrades } from '@/components/trade/RecentTrades';
 import { MarketModeSwitch } from '@/components/trade/MarketModeSwitch';
-import { PANEL } from '@/components/trade/Panel';
+import { useMarketDataClient } from '@/hooks/useMarketDataClient';
+import { useMarketStream } from '@/hooks/useMarketStream';
 import { useNow } from '@/hooks/useNow';
 import { usePaperFuturesActivity } from '@/hooks/usePaperFuturesActivity';
 import { usePaperFuturesClient } from '@/hooks/usePaperFuturesClient';
 import { ApiError } from '@/lib/api/marketData';
 import { formatQuote } from '@/lib/paper/decimal';
 import { describePaperError } from '@/lib/paper/errors';
+import { FUTURES_MARKET_STREAM_PATH } from '@/lib/trade/marketStream';
 
 const DEFAULT_SYMBOL = 'BTCUSDT';
+const DEFAULT_INTERVAL: Timeframe = '15m';
 const SYMBOL_PARAM = /^[A-Z0-9]{2,20}$/;
 /** How often the header's prices refresh while the tab is visible. */
 const PREMIUM_REFRESH_MS = 2_000;
@@ -47,7 +56,13 @@ function symbolFrom(param: string | null): string {
   return SYMBOL_PARAM.test(s) ? s : DEFAULT_SYMBOL;
 }
 
-/** Paper USDⓈ-M futures: isolated margin, one-way mode, simulated against live futures data. */
+/**
+ * Paper USDⓈ-M futures: isolated margin, one-way mode, simulated against live futures data, on
+ * a Binance-futures-style desk. Chart, book, trades and the 24h ticker come from the futures
+ * market stream (`/v1/futures/market/stream`) and `/v1/futures/klines`; mark, index and funding
+ * from the premium index. Market data never blocks trading: with the stream off or stale the
+ * panels say so and the form keeps working.
+ */
 export default function PaperFuturesPage() {
   return (
     <Suspense fallback={null}>
@@ -61,7 +76,10 @@ function FuturesWorkspace() {
   const router = useRouter();
   const symbol = symbolFrom(useSearchParams().get('symbol'));
   const client = usePaperFuturesClient();
+  const marketClient = useMarketDataClient();
   const now = useNow(true, 1000);
+  const [chartInterval, setChartInterval] = useState<Timeframe>(DEFAULT_INTERVAL);
+  const orderForm = useRef<FuturesOrderFormHandle>(null);
 
   const [availability, setAvailability] = useState<Availability>('loading');
   const [account, setAccount] = useState<PaperFuturesAccount | null>(null);
@@ -80,6 +98,13 @@ function FuturesWorkspace() {
   const [closingId, setClosingId] = useState<string | null>(null);
   const [cancelingId, setCancelingId] = useState<string | null>(null);
   const refreshSeq = useRef(0);
+
+  const store = useMarketStream({
+    symbol,
+    interval: chartInterval,
+    path: FUTURES_MARKET_STREAM_PATH,
+    enabled: isLoaded === true && isSignedIn === true && availability !== 'disabled',
+  });
 
   const refresh = useCallback(async () => {
     if (!client) return;
@@ -272,81 +297,70 @@ function FuturesWorkspace() {
   const stale = premium !== null && now - premium.time > PREMIUM_STALE_MS;
   const message = error ?? notice;
 
+  const tickSize = rules?.tickSize ?? null;
+  const stepSize = rules?.stepSize ?? null;
+  const pickPrice = (price: string) => orderForm.current?.setPrice(price);
+
   return (
-    <main className="flex h-full min-h-0 flex-col bg-[var(--color-desk-bg,var(--color-bg))]">
-      <FuturesHeader
-        symbol={symbol}
-        premium={premium}
-        stale={stale}
-        now={now}
-        onSymbol={selectSymbol}
-        tickSize={rules?.tickSize ?? null}
-      >
-        <MarketModeSwitch
-          mode="futures"
+    <FuturesLayout
+      header={
+        <FuturesHeader
           symbol={symbol}
-          action={
-            <TransferDialog account={account} client={client} onTransferred={() => void refresh()} />
-          }
-        />
-      </FuturesHeader>
-
-      {message && (
-        <div
-          role={error ? 'alert' : 'status'}
-          className={`flex shrink-0 items-start justify-between gap-3 border-l-2 bg-[var(--color-desk-panel)] px-3 py-2 text-[13px] text-[var(--color-text-primary)] ${
-            error ? 'border-[var(--color-ask)]' : 'border-[var(--color-warn)]'
-          }`}
+          store={store}
+          premium={premium}
+          stale={stale}
+          now={now}
+          onSymbol={selectSymbol}
+          tickSize={tickSize}
         >
-          <span>{message}</span>
-          <button
-            type="button"
-            onClick={() => (error ? setError(null) : setNotice(null))}
-            className="shrink-0 rounded text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
-
-      {account && (
-        <dl className="flex shrink-0 flex-wrap gap-x-6 gap-y-1 border-b border-[var(--color-desk-border)] px-3 py-2 text-[12px]">
-          {[
-            ['Equity', account.equity],
-            ['Wallet', account.walletBalance],
-            ['Available', account.availableBalance],
-            ['Unrealized PnL', account.unrealizedPnl],
-            ['Total PnL', account.totalPnl],
-          ].map(([label, value]) => (
-            <div key={label} className="flex gap-2">
-              <dt className="text-[var(--color-text-dim)]">{label}</dt>
-              <dd className="tabular-nums text-[var(--color-text-primary)]">{formatQuote(value!)} USDT</dd>
-            </div>
-          ))}
-          {account.equityStale && <span className="text-[var(--color-warn)]">Some positions have no fresh mark.</span>}
-        </dl>
-      )}
-
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-px bg-[var(--color-desk-border)] lg:grid-cols-[minmax(0,1fr)_20rem]">
-        <section className={`${PANEL} order-2 flex min-h-[18rem] flex-col lg:order-1`}>
-          <FuturesTabs
-            account={account}
-            client={client}
-            openOrders={openOrders}
-            history={{ items: history, hasMore: historyCursor !== null, loadingMore: loadingMore === 'history', onLoadMore: () => void loadMore('history') }}
-            fills={{ items: fills, hasMore: fillsCursor !== null, loadingMore: loadingMore === 'fills', onLoadMore: () => void loadMore('fills') }}
-            income={{ items: income, hasMore: incomeCursor !== null, loadingMore: loadingMore === 'income', onLoadMore: () => void loadMore('income') }}
-            closingId={closingId}
-            cancelingId={cancelingId}
-            onClose={(p) => void handleClose(p)}
-            onCancel={(id) => void handleCancel(id)}
-            onChanged={() => void refresh()}
-            tickFor={(s) => (s === symbol ? (rules?.tickSize ?? null) : null)}
+          <MarketModeSwitch
+            mode="futures"
+            symbol={symbol}
+            action={
+              <TransferDialog account={account} client={client} onTransferred={() => void refresh()} />
+            }
           />
-        </section>
-        <aside className={`${PANEL} order-1 lg:order-2`}>
+        </FuturesHeader>
+      }
+      notice={
+        message && (
+          <div
+            role={error ? 'alert' : 'status'}
+            className={`flex shrink-0 items-start justify-between gap-3 border-l-2 bg-[var(--color-desk-panel)] px-3 py-2 text-[13px] text-[var(--color-text-primary)] ${
+              error ? 'border-[var(--color-ask)]' : 'border-[var(--color-warn)]'
+            }`}
+          >
+            <span>{message}</span>
+            <button
+              type="button"
+              onClick={() => (error ? setError(null) : setNotice(null))}
+              className="shrink-0 rounded text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+            >
+              Dismiss
+            </button>
+          </div>
+        )
+      }
+      chart={
+        <ChartPanel
+          client={marketClient}
+          market="futures"
+          store={store}
+          symbol={symbol}
+          interval={chartInterval}
+          onIntervalChange={setChartInterval}
+          tickSize={tickSize}
+        />
+      }
+      book={(tabs) => (
+        <OrderBook store={store} tickSize={tickSize} stepSize={stepSize} onPickPrice={pickPrice} title={tabs} />
+      )}
+      trades={(tabs) => <RecentTrades store={store} tickSize={tickSize} stepSize={stepSize} title={tabs} />}
+      form={
+        <>
           <FuturesOrderForm
             key={symbol}
+            ref={orderForm}
             symbol={symbol}
             rules={rules}
             account={account}
@@ -355,9 +369,26 @@ function FuturesWorkspace() {
             hasOpenOrders={openOrders.some((o) => o.symbol === symbol)}
             onPlaced={() => void refresh()}
           />
-        </aside>
-      </div>
-    </main>
+          <FuturesAccountPanel account={account} />
+        </>
+      }
+      dock={
+        <FuturesTabs
+          account={account}
+          client={client}
+          openOrders={openOrders}
+          history={{ items: history, hasMore: historyCursor !== null, loadingMore: loadingMore === 'history', onLoadMore: () => void loadMore('history') }}
+          fills={{ items: fills, hasMore: fillsCursor !== null, loadingMore: loadingMore === 'fills', onLoadMore: () => void loadMore('fills') }}
+          income={{ items: income, hasMore: incomeCursor !== null, loadingMore: loadingMore === 'income', onLoadMore: () => void loadMore('income') }}
+          closingId={closingId}
+          cancelingId={cancelingId}
+          onClose={(p) => void handleClose(p)}
+          onCancel={(id) => void handleCancel(id)}
+          onChanged={() => void refresh()}
+          tickFor={(s) => (s === symbol ? tickSize : null)}
+        />
+      }
+    />
   );
 }
 

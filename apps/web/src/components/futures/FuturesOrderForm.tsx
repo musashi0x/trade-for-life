@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useImperativeHandle, useState } from 'react';
 import type {
   FuturesPremiumIndex,
   PaperFuturesAccount,
@@ -13,26 +13,38 @@ import type {
 import type { PaperFuturesClient } from '@/lib/api/paperFuturesClient';
 import { formatQuote } from '@/lib/paper/decimal';
 import { describePaperError } from '@/lib/paper/errors';
-import {
-  FUTURES_ORDER_TYPE_LABEL,
-  clampLeverage,
-  marginCost,
-  quantityStep,
-} from '@/lib/futures/display';
-import { snapPrice, snapQuantity } from '@/lib/trade/orderMath';
-import { PanelHeader } from '@/components/trade/Panel';
+import { FUTURES_ORDER_TYPE_LABEL, marginCost, maxOpenQuantity, quantityStep } from '@/lib/futures/display';
+import { baseOf } from '@/lib/trade/display';
+import { percentOfBalance, snapPrice, snapQuantity } from '@/lib/trade/orderMath';
+import { PercentSlider } from '@/components/trade/PercentSlider';
 import { TradeField } from '@/components/trade/TradeField';
+import { LeverageDialog } from './LeverageDialog';
 
-const TYPES: PaperFuturesOrderType[] = ['MARKET', 'LIMIT', 'STOP_MARKET', 'TAKE_PROFIT_MARKET'];
+/** Lets the page put a price into the form, as a click on the order book does. */
+export interface FuturesOrderFormHandle {
+  setPrice(price: string): void;
+}
+
+const TYPE_TAB = 'relative whitespace-nowrap pb-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]';
+const TYPE_TAB_ACTIVE =
+  'font-semibold text-[var(--color-text-primary)] after:absolute after:inset-x-0 after:-bottom-px after:h-0.5 after:bg-[var(--color-warn)]';
+const TYPE_TAB_IDLE = 'text-[var(--color-text-dim)] hover:text-[var(--color-text-primary)]';
+
+const CHIP =
+  'flex-1 rounded bg-[var(--color-desk-field)] py-1.5 text-center text-[12px] font-semibold text-[var(--color-text-primary)]';
 
 /**
- * The futures order form: leverage, order type, price or stop, size, and Buy/Long or Sell/Short.
+ * The futures order form, laid out like Binance USDⓈ-M in one-way mode: the margin-mode and
+ * leverage chips, Limit / Market / Stop Market / Take Profit Market, the available balance,
+ * price or stop, size with a slider over what the balance can open at this leverage, the
+ * reduce-only and close-position flags, and Buy/Long and Sell/Short each with its cost and max.
  *
  * Inputs snap to the symbol's tick and step on blur; the server re-validates everything and its
- * messages, which name the value and the limit, are shown as they are. The margin shown under
- * the size is an estimate (size × price ÷ leverage); the server computes what it takes.
+ * messages, which name the value and the limit, are shown as they are. Cost (size × price ÷
+ * leverage) and Max ignore fees: they are estimates, and the server computes what it takes.
  */
 export function FuturesOrderForm({
+  ref,
   symbol,
   rules,
   account,
@@ -41,6 +53,7 @@ export function FuturesOrderForm({
   hasOpenOrders,
   onPlaced,
 }: {
+  ref?: React.Ref<FuturesOrderFormHandle>;
   symbol: string;
   rules: PaperFuturesRules | null;
   account: PaperFuturesAccount | null;
@@ -50,7 +63,7 @@ export function FuturesOrderForm({
   hasOpenOrders: boolean;
   onPlaced: () => void;
 }) {
-  const [type, setType] = useState<PaperFuturesOrderType>('MARKET');
+  const [type, setType] = useState<PaperFuturesOrderType>('LIMIT');
   const [price, setPrice] = useState('');
   const [stopPrice, setStopPrice] = useState('');
   const [quantity, setQuantity] = useState('');
@@ -60,31 +73,43 @@ export function FuturesOrderForm({
   const [submitting, setSubmitting] = useState<PaperFuturesSide | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [leverageDraft, setLeverageDraft] = useState<string | null>(null);
-  const [savingLeverage, setSavingLeverage] = useState(false);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      setPrice(next: string) {
+        const snapped = snapPrice(next, rules?.tickSize);
+        if (type === 'MARKET') setType('LIMIT');
+        if (type === 'STOP_MARKET' || type === 'TAKE_PROFIT_MARKET') setStopPrice(snapped);
+        else setPrice(snapped);
+        setError(null);
+      },
+    }),
+    [type, rules?.tickSize],
+  );
 
   const isStop = type === 'STOP_MARKET' || type === 'TAKE_PROFIT_MARKET';
   const maxLeverage = rules?.maxLeverage ?? 1;
   const leverage = account?.leverage[symbol] ?? Math.min(account?.defaultLeverage ?? 20, maxLeverage);
   const locked = (account?.positions.some((p) => p.symbol === symbol) ?? false) || hasOpenOrders;
   const step = quantityStep(type, rules);
-  const refPrice = type === 'LIMIT' ? price : isStop ? stopPrice : premium?.lastPrice ?? null;
+  const lastPrice = premium?.lastPrice ?? null;
+  const refPrice = type === 'LIMIT' ? price || null : isStop ? stopPrice || null : lastPrice;
   const cost = closePosition ? null : marginCost(quantity, refPrice, leverage);
+  const available = account?.availableBalance ?? null;
+  const max = maxOpenQuantity({ available, price: refPrice, leverage, step });
+  const pct = percentOfBalance(quantity || null, max ?? '0');
+  const base = baseOf(symbol);
 
-  async function saveLeverage() {
-    if (!client || leverageDraft === null) return;
-    const next = clampLeverage(Number(leverageDraft), maxLeverage);
-    setSavingLeverage(true);
+  function chooseType(next: PaperFuturesOrderType) {
+    setType(next);
+    setClosePosition(false);
     setError(null);
-    try {
-      await client.setLeverage({ symbol, leverage: next });
-      setLeverageDraft(null);
-      onPlaced();
-    } catch (err) {
-      setError(describePaperError(err));
-    } finally {
-      setSavingLeverage(false);
-    }
+  }
+
+  function onSlide(next: number) {
+    const q = maxOpenQuantity({ available, price: refPrice, leverage, step, pct: next });
+    if (q !== null) setQuantity(next === 0 ? '' : q);
   }
 
   async function place(side: PaperFuturesSide) {
@@ -122,172 +147,202 @@ export function FuturesOrderForm({
 
   const inputsReady =
     (closePosition || quantity !== '') && (type !== 'LIMIT' || price !== '') && (!isStop || stopPrice !== '');
+  const disabled = !client || !rules || !inputsReady || submitting !== null;
 
   return (
-    <section aria-label="Place a futures order" className="flex min-h-0 flex-col">
-      <PanelHeader title="Order">
-        <span className="text-[12px] text-[var(--color-text-dim)]">Isolated</span>
-      </PanelHeader>
-      <div className="flex flex-col gap-3 p-3">
-        <div className="flex items-center gap-2">
-          <label htmlFor="futures-leverage" className="text-[12px] text-[var(--color-text-dim)]">
-            Leverage
+    <section aria-label="Place a futures order" className="flex min-h-0 flex-col gap-3 p-3">
+      <div className="flex gap-2">
+        <span className={CHIP} title="Paper futures trade isolated margin in one-way mode">
+          Isolated
+        </span>
+        <LeverageDialog
+          key={`${symbol}:${leverage}`}
+          symbol={symbol}
+          leverage={leverage}
+          maxLeverage={maxLeverage}
+          locked={locked}
+          client={rules ? client : null}
+          onChanged={onPlaced}
+        />
+      </div>
+
+      <div role="tablist" aria-label="Order type" className="flex items-end gap-4 border-b border-[var(--color-desk-border)] text-[13px]">
+        {(['LIMIT', 'MARKET'] as const).map((t) => (
+          <button
+            key={t}
+            type="button"
+            role="tab"
+            aria-selected={type === t}
+            onClick={() => chooseType(t)}
+            className={`${TYPE_TAB} ${type === t ? TYPE_TAB_ACTIVE : TYPE_TAB_IDLE}`}
+          >
+            {FUTURES_ORDER_TYPE_LABEL[t]}
+          </button>
+        ))}
+        {/* Binance folds its conditional types into one tab with a menu; a select does the same. */}
+        <span role="tab" aria-selected={isStop} className={`${TYPE_TAB} ${isStop ? TYPE_TAB_ACTIVE : TYPE_TAB_IDLE} focus-within:ring-2 focus-within:ring-[var(--color-accent)]`}>
+          {FUTURES_ORDER_TYPE_LABEL[isStop ? type : 'STOP_MARKET']}
+          <span aria-hidden className="ml-1 text-[9px]">
+            ▼
+          </span>
+          <label className="sr-only" htmlFor="futures-conditional-type">
+            Conditional order type
           </label>
-          <input
-            id="futures-leverage"
-            type="number"
-            min={1}
-            max={maxLeverage}
-            value={leverageDraft ?? String(leverage)}
-            disabled={locked || !rules}
-            onChange={(e) => setLeverageDraft(e.target.value)}
-            className="w-16 rounded bg-[var(--color-desk-field)] px-2 py-1 text-right text-[13px] tabular-nums text-[var(--color-text-primary)] outline-none focus:ring-2 focus:ring-[var(--color-accent)] disabled:opacity-60"
-          />
-          <span className="text-[12px] text-[var(--color-text-muted)]">× (max {maxLeverage}×)</span>
-          {leverageDraft !== null && !locked && (
-            <button
-              type="button"
-              onClick={() => void saveLeverage()}
-              disabled={savingLeverage}
-              className="ml-auto rounded px-2 py-1 text-[12px] text-[var(--color-accent)] hover:text-[var(--color-accent-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] disabled:opacity-50"
-            >
-              {savingLeverage ? 'Saving…' : 'Apply'}
-            </button>
-          )}
-        </div>
-        {locked && (
-          <p className="-mt-1 text-[11px] text-[var(--color-text-dim)]">
-            Leverage changes need no open position or orders on {symbol}.
-          </p>
-        )}
+          {/* Invisible over the label, so the tab is as wide as its text and still opens the menu. */}
+          <select
+            id="futures-conditional-type"
+            value={isStop ? type : ''}
+            onChange={(e) => chooseType(e.target.value as PaperFuturesOrderType)}
+            className="absolute inset-0 cursor-pointer opacity-0 outline-none [&>option]:bg-[var(--color-desk-panel)] [&>option]:text-[var(--color-text-primary)]"
+          >
+            {!isStop && (
+              <option value="" disabled hidden>
+                Stop Market
+              </option>
+            )}
+            <option value="STOP_MARKET">Stop Market</option>
+            <option value="TAKE_PROFIT_MARKET">Take Profit Market</option>
+          </select>
+        </span>
+      </div>
 
-        <div role="tablist" aria-label="Order type" className="flex flex-wrap gap-3 text-[12px]">
-          {TYPES.map((t) => (
-            <button
-              key={t}
-              type="button"
-              role="tab"
-              aria-selected={type === t}
-              onClick={() => {
-                setType(t);
-                setClosePosition(false);
-                setError(null);
-              }}
-              className={`rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${
-                type === t ? 'font-semibold text-[var(--color-text-primary)]' : 'text-[var(--color-text-dim)] hover:text-[var(--color-text-primary)]'
-              }`}
-            >
-              {FUTURES_ORDER_TYPE_LABEL[t]}
-            </button>
-          ))}
-        </div>
+      <div className="flex items-center justify-between text-[12px]">
+        <span className="text-[var(--color-text-dim)]">Avbl</span>
+        <span className="tabular-nums text-[var(--color-text-primary)]">
+          {available !== null ? `${formatQuote(available)} USDT` : '—'}
+        </span>
+      </div>
 
-        {type === 'LIMIT' && (
-          <TradeField
-            label="Price"
-            unit="USDT"
-            value={price}
-            onChange={setPrice}
-            onBlur={() => setPrice((p) => snapPrice(p, rules?.tickSize))}
-          />
-        )}
-        {isStop && (
-          <>
+      {isStop && (
+        <div className="flex gap-2">
+          <div className="min-w-0 flex-1">
             <TradeField
-              label="Stop"
+              label="Stop Price"
               unit="USDT"
               value={stopPrice}
               onChange={setStopPrice}
               onBlur={() => setStopPrice((p) => snapPrice(p, rules?.tickSize))}
             />
-            <label className="flex items-center gap-2 text-[12px] text-[var(--color-text-secondary)]">
-              Trigger on
-              <select
-                value={workingType}
-                onChange={(e) => setWorkingType(e.target.value as PaperWorkingType)}
-                className="rounded bg-[var(--color-desk-field)] px-2 py-1 text-[12px] text-[var(--color-text-primary)] outline-none focus:ring-2 focus:ring-[var(--color-accent)]"
-              >
-                <option value="CONTRACT_PRICE">Last price</option>
-                <option value="MARK_PRICE">Mark price</option>
-              </select>
-            </label>
-          </>
-        )}
-        {!closePosition && (
+          </div>
+          <label className="sr-only" htmlFor="futures-working-type">
+            Trigger on
+          </label>
+          <select
+            id="futures-working-type"
+            value={workingType}
+            onChange={(e) => setWorkingType(e.target.value as PaperWorkingType)}
+            className="h-9 rounded bg-[var(--color-desk-field)] px-2 text-[12px] text-[var(--color-text-primary)] outline-none focus:ring-2 focus:ring-[var(--color-accent)]"
+          >
+            <option value="CONTRACT_PRICE">Last</option>
+            <option value="MARK_PRICE">Mark</option>
+          </select>
+        </div>
+      )}
+      {type === 'LIMIT' && (
+        <div className="flex gap-2">
+          <div className="min-w-0 flex-1">
+            <TradeField
+              label="Price"
+              unit="USDT"
+              value={price}
+              onChange={setPrice}
+              onBlur={() => setPrice((p) => snapPrice(p, rules?.tickSize))}
+            />
+          </div>
+          <button
+            type="button"
+            disabled={!lastPrice}
+            onClick={() => lastPrice && setPrice(snapPrice(lastPrice, rules?.tickSize))}
+            className="h-9 rounded bg-[var(--color-desk-field)] px-2.5 text-[12px] text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] disabled:opacity-50"
+          >
+            Last
+          </button>
+        </div>
+      )}
+      {type === 'MARKET' && <TradeField label="Price" unit="USDT" value="Market Price" readOnly />}
+
+      {!closePosition && (
+        <>
           <TradeField
             label="Size"
-            unit={symbol.replace(/USDT$/, '')}
+            unit={base}
             value={quantity}
             onChange={setQuantity}
             onBlur={() => setQuantity((q) => snapQuantity(q, step))}
           />
+          <PercentSlider
+            value={pct}
+            onChange={onSlide}
+            disabled={!rules || max === null}
+            tone="bid"
+            label="Size as a share of what the available balance opens at this leverage"
+          />
+        </>
+      )}
+
+      <div className="flex flex-col gap-1.5 text-[12px] text-[var(--color-text-secondary)]">
+        {!closePosition && (
+          <label className="flex items-center gap-1.5">
+            <input type="checkbox" checked={reduceOnly} onChange={(e) => setReduceOnly(e.target.checked)} />
+            Reduce-Only
+          </label>
         )}
-
-        <div className="flex flex-wrap gap-4 text-[12px] text-[var(--color-text-secondary)]">
-          {!closePosition && (
-            <label className="flex items-center gap-1.5">
-              <input type="checkbox" checked={reduceOnly} onChange={(e) => setReduceOnly(e.target.checked)} />
-              Reduce-only
-            </label>
-          )}
-          {isStop && (
-            <label className="flex items-center gap-1.5">
-              <input
-                type="checkbox"
-                checked={closePosition}
-                onChange={(e) => {
-                  setClosePosition(e.target.checked);
-                  if (e.target.checked) setReduceOnly(false);
-                }}
-              />
-              Close position
-            </label>
-          )}
-        </div>
-
-        <dl className="grid grid-cols-2 gap-y-1 text-[12px]">
-          <dt className="text-[var(--color-text-dim)]">Available</dt>
-          <dd className="text-right tabular-nums text-[var(--color-text-primary)]">
-            {account ? `${formatQuote(account.availableBalance)} USDT` : '—'}
-          </dd>
-          <dt className="text-[var(--color-text-dim)]">Margin (est.)</dt>
-          <dd className="text-right tabular-nums text-[var(--color-text-primary)]">{cost ? `${formatQuote(cost)} USDT` : '—'}</dd>
-        </dl>
-
-        <div className="grid grid-cols-2 gap-2">
-          <button
-            type="button"
-            disabled={!client || !rules || !inputsReady || submitting !== null}
-            onClick={() => void place('BUY')}
-            className="rounded bg-[var(--color-bid)] py-2 text-[13px] font-semibold text-[var(--color-on-signal)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] disabled:opacity-50"
-          >
-            {submitting === 'BUY' ? 'Placing…' : 'Buy / Long'}
-          </button>
-          <button
-            type="button"
-            disabled={!client || !rules || !inputsReady || submitting !== null}
-            onClick={() => void place('SELL')}
-            className="rounded bg-[var(--color-ask)] py-2 text-[13px] font-semibold text-[var(--color-on-signal)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] disabled:opacity-50"
-          >
-            {submitting === 'SELL' ? 'Placing…' : 'Sell / Short'}
-          </button>
-        </div>
-
-        <div aria-live="polite" className="min-h-4 text-[12px]">
-          {error ? (
-            <p role="alert" className="text-[var(--color-ask)]">
-              {error}
-            </p>
-          ) : notice ? (
-            <p className="text-[var(--color-text-secondary)]">{notice}</p>
-          ) : null}
-        </div>
-        <p className="text-[11px] leading-relaxed text-[var(--color-text-dim)]">
-          Simulated. Liquidation and stops are checked on 1-second price samples, so a wick between
-          two samples can be missed where Binance would act on it.
-          {rules && rules.bracketSource !== 'LIVE' && ' Leverage brackets come from a stored table.'}
-        </p>
+        {isStop && (
+          <label className="flex items-center gap-1.5">
+            <input
+              type="checkbox"
+              checked={closePosition}
+              onChange={(e) => {
+                setClosePosition(e.target.checked);
+                if (e.target.checked) setReduceOnly(false);
+              }}
+            />
+            Close Position
+          </label>
+        )}
       </div>
+
+      <div className="grid grid-cols-2 gap-2">
+        {(['BUY', 'SELL'] as const).map((side) => (
+          <div key={side} className="flex flex-col gap-1.5">
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => void place(side)}
+              className={`rounded py-2.5 text-[13px] font-semibold text-[var(--color-on-signal)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] disabled:opacity-50 ${
+                side === 'BUY' ? 'bg-[var(--color-bid)]' : 'bg-[var(--color-ask)]'
+              }`}
+            >
+              {submitting === side ? 'Placing…' : side === 'BUY' ? 'Buy/Long' : 'Sell/Short'}
+            </button>
+            <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-[11px]">
+              <dt className="text-[var(--color-text-dim)]">Cost</dt>
+              <dd className="text-right tabular-nums text-[var(--color-text-primary)]">
+                {cost ? `${formatQuote(cost)} USDT` : '—'}
+              </dd>
+              <dt className="text-[var(--color-text-dim)]">Max</dt>
+              <dd className="text-right tabular-nums text-[var(--color-text-primary)]">
+                {max !== null ? `${max} ${base}` : '—'}
+              </dd>
+            </dl>
+          </div>
+        ))}
+      </div>
+
+      <div aria-live="polite" className="min-h-4 text-[12px]">
+        {error ? (
+          <p role="alert" className="text-[var(--color-ask)]">
+            {error}
+          </p>
+        ) : notice ? (
+          <p className="text-[var(--color-text-secondary)]">{notice}</p>
+        ) : null}
+      </div>
+      <p className="text-[11px] leading-relaxed text-[var(--color-text-dim)]">
+        Simulated. Liquidation and stops are checked on 1-second price samples, so a wick between
+        two samples can be missed where Binance would act on it.
+        {rules && rules.bracketSource !== 'LIVE' && ' Leverage brackets come from a stored table.'}
+      </p>
     </section>
   );
 }

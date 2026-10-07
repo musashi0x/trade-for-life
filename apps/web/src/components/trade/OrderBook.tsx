@@ -24,11 +24,14 @@ export function OrderBook({
   tickSize,
   stepSize,
   onPickPrice,
+  title = 'Order book',
 }: {
   store: MarketStore;
   tickSize: string | null;
   stepSize: string | null;
   onPickPrice: (price: string) => void;
+  /** The header's left side; the futures desk puts its Book/Trades tabs here. */
+  title?: React.ReactNode;
 }) {
   const depth = useMarketSlice(store, (s) => s.depth);
   const last = useMarketSlice(store, (s) => s.trades[0] ?? null);
@@ -47,7 +50,7 @@ export function OrderBook({
 
   return (
     <section aria-label="Order book" className="flex h-full min-h-0 flex-col">
-      <PanelHeader title="Order book">
+      <PanelHeader title={title}>
         <FeedBadge store={store} />
       </PanelHeader>
       {state === 'off' ? (

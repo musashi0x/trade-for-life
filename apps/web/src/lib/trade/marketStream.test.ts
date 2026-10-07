@@ -4,6 +4,7 @@ import { ApiError } from '@/lib/api/marketData';
 import {
   SseParser,
   backoffDelayMs,
+  FUTURES_MARKET_STREAM_PATH,
   openMarketStream,
   parseMarketEvent,
   type MarketStreamConnectionState,
@@ -206,6 +207,20 @@ describe('openMarketStream', () => {
     await stream.done;
     expect(h.states.at(-1)?.phase).toBe('closed');
     expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens the futures route when given its path', async () => {
+    const { options } = harness();
+    const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) =>
+      sseResponse(SNAPSHOT, init?.signal ?? undefined, true),
+    );
+    const stream = openMarketStream({ ...options, fetchImpl, path: FUTURES_MARKET_STREAM_PATH });
+
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalled());
+    expect(fetchImpl.mock.calls[0]![0]).toBe(`${BASE}/v1/futures/market/stream?symbol=ETHUSDT&interval=1h`);
+
+    stream.close();
+    await stream.done;
   });
 
   it('reconnects when the server ends the stream, with a fresh token each attempt', async () => {

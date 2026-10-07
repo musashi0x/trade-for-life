@@ -6,6 +6,7 @@ import {
   formatFundingRate,
   formatSignedPercent,
   marginCost,
+  maxOpenQuantity,
   quantityStep,
 } from './display';
 
@@ -43,5 +44,15 @@ describe('futures display helpers', () => {
     expect(clampLeverage(200, 125)).toBe(125);
     expect(clampLeverage(Number.NaN, 20)).toBe(1);
     expect(clampLeverage(12.4, 20)).toBe(12);
+  });
+
+  it('sizes the largest opening quantity on the step', () => {
+    // 1000 × 10 ÷ 84000 = 0.11904… → 0.119
+    expect(maxOpenQuantity({ available: '1000', price: '84000', leverage: 10, step: '0.001' })).toBe('0.119');
+    // half of it: 0.05952… → 0.059
+    expect(maxOpenQuantity({ available: '1000', price: '84000', leverage: 10, step: '0.001', pct: 50 })).toBe('0.059');
+    expect(maxOpenQuantity({ available: '0', price: '84000', leverage: 10, step: '0.001' })).toBe('0.000');
+    expect(maxOpenQuantity({ available: '1000', price: null, leverage: 10, step: '0.001' })).toBeNull();
+    expect(maxOpenQuantity({ available: '1000', price: '2.5', leverage: 3, step: '1' })).toBe('1200');
   });
 });
