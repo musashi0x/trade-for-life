@@ -269,6 +269,85 @@ func TestContiguousCandleCloseAppendsWithoutRefetching(t *testing.T) {
 	}
 }
 
+// A close event can only arrive once its candle has closed, and by then the stored series
+// is stale under the candle clock: its next candle is the one that just closed. Reading the
+// series through the freshness rule here found nothing every time, so every close fell
+// through to a refetch and the whole universe hit the weight budget at once.
+func TestCandleCloseAppendsWhenTheEventArrivesAfterTheClose(t *testing.T) {
+	redisClient := testRedis(t)
+	stub := &binanceStub{}
+	closingOpen := int64(1_700_000_000_000)
+	nowMs := closingOpen
+	now := func() time.Time { return time.UnixMilli(nowMs) }
+
+	service, klineCache := newService(t, redisClient, stub, &fakeStore{}, now, nil)
+	ctx := context.Background()
+
+	klineCache.Put(ctx, "BTCUSDT", indicators.TF1h, []indicators.Candle{
+		candle(closingOpen-2*hourMs, closingOpen-hourMs-1),
+		candle(closingOpen-hourMs, closingOpen-1),
+	})
+
+	// The closing candle has closed and the event arrives a second later.
+	nowMs = closingOpen + hourMs + 1_000
+	service.handleCandleClose(binance.CandleCloseEvent{
+		Symbol:    "BTCUSDT",
+		Timeframe: indicators.TF1h,
+		Candle:    candle(closingOpen, closingOpen+hourMs-1),
+	})
+
+	got, ok := klineCache.Get(ctx, "BTCUSDT", indicators.TF1h)
+	if !ok {
+		t.Fatal("a close that arrived after its candle closed was not appended")
+	}
+	if len(got) != 3 || got[2].OpenTime != closingOpen {
+		t.Fatalf("series after the close = %d candles ending at %d, want 3 ending at %d",
+			len(got), got[len(got)-1].OpenTime, closingOpen)
+	}
+	if stub.calls() != 0 {
+		t.Errorf("issued %d kline requests for a contiguous close, want 0", stub.calls())
+	}
+}
+
+// Appending on every close must not grow a series without bound: it is kept at the length
+// a fresh fetch would return, so the entry and its decode cost stay constant.
+func TestCandleCloseAppendKeepsTheSeriesAtTheFetchLength(t *testing.T) {
+	redisClient := testRedis(t)
+	stub := &binanceStub{}
+	limit := binance.KlineLimitFor(indicators.TF1h, binance.DefaultLongestEMA)
+	closingOpen := int64(1_700_000_000_000)
+	nowMs := closingOpen
+	now := func() time.Time { return time.UnixMilli(nowMs) }
+
+	service, klineCache := newService(t, redisClient, stub, &fakeStore{}, now, nil)
+	ctx := context.Background()
+
+	seeded := make([]indicators.Candle, limit)
+	for i := range seeded {
+		open := closingOpen - int64(limit-i)*hourMs
+		seeded[i] = candle(open, open+hourMs-1)
+	}
+	klineCache.Put(ctx, "BTCUSDT", indicators.TF1h, seeded)
+
+	nowMs = closingOpen + hourMs + 1_000
+	service.handleCandleClose(binance.CandleCloseEvent{
+		Symbol:    "BTCUSDT",
+		Timeframe: indicators.TF1h,
+		Candle:    candle(closingOpen, closingOpen+hourMs-1),
+	})
+
+	got, ok := klineCache.Get(ctx, "BTCUSDT", indicators.TF1h)
+	if !ok {
+		t.Fatal("series went missing after a contiguous close")
+	}
+	if len(got) != limit {
+		t.Fatalf("series length = %d, want %d", len(got), limit)
+	}
+	if got[0].OpenTime != seeded[1].OpenTime || got[limit-1].OpenTime != closingOpen {
+		t.Errorf("trimmed the wrong end: first open %d, last open %d", got[0].OpenTime, got[limit-1].OpenTime)
+	}
+}
+
 // A gap means candles closed while the shard was disconnected. Appending across it would
 // leave a hole in the series and classify on discontinuous data.
 func TestGappedCandleCloseInvalidatesRatherThanAppending(t *testing.T) {

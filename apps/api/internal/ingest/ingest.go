@@ -360,10 +360,15 @@ func (s *Service) handleCandleClose(event binance.CandleCloseEvent) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	cached, ok := s.cache.Get(ctx, event.Symbol, event.Timeframe)
+	// GetStored, not Get: the event arrives after its candle has closed, which is the moment
+	// the candle clock makes the stored series stale. Reading through the freshness rule
+	// found nothing on every close, so every series of the closing timeframe was refetched
+	// at once and the weight budget sat at its ceiling after each close. The contiguity
+	// check below is what decides whether the stored series can be extended.
+	cached, ok := s.cache.GetStored(ctx, event.Symbol, event.Timeframe)
 	switch {
 	case !ok:
-		// Nothing cached, or the entry has gone stale. The next read refetches, which is
+		// Nothing cached, or the entry has expired. The next read refetches, which is
 		// correct — appending to a series with a hole would be worse than refetching.
 	case len(cached) == 0:
 		s.cache.Invalidate(ctx, event.Symbol, event.Timeframe)
@@ -374,7 +379,13 @@ func (s *Service) handleCandleClose(event binance.CandleCloseEvent) {
 			// Already present, or older than what is stored. Binance can redeliver a
 			// close after a reconnect, and appending it would corrupt the series ordering.
 		case event.Candle.OpenTime == newest.CloseTime+1:
-			s.cache.Put(ctx, event.Symbol, event.Timeframe, append(cached, event.Candle))
+			// Kept at the length a fresh fetch returns, so a series appended to on every
+			// close does not grow for as long as it stays cached.
+			series := append(cached, event.Candle)
+			if limit := binance.KlineLimitFor(event.Timeframe, binance.DefaultLongestEMA); len(series) > limit {
+				series = series[len(series)-limit:]
+			}
+			s.cache.Put(ctx, event.Symbol, event.Timeframe, series)
 		default:
 			// A gap: candles closed while this shard was disconnected. Dropping the entry
 			// makes the next read refetch a contiguous series rather than classifying

@@ -202,11 +202,44 @@ func (c *KlineCache) GetMany(
 	return hits, misses
 }
 
+// GetStored returns the stored series whether or not the candle clock has made it stale.
+//
+// It exists for the candle-close append: the close event for a series arrives only after
+// that candle has closed, which is exactly the moment Get starts reporting the series as
+// stale. Every other reader wants Get.
+func (c *KlineCache) GetStored(ctx context.Context, symbol string, timeframe indicators.Timeframe) ([]indicators.Candle, bool) {
+	if c.redis == nil {
+		return nil, false
+	}
+
+	raw, err := c.redis.Get(ctx, klineKey(symbol, timeframe)).Bytes()
+	if err != nil {
+		if !errors.Is(err, redis.Nil) {
+			c.markDegraded(err)
+		}
+		return nil, false
+	}
+	c.markHealthy()
+
+	return c.decodeStored(ctx, symbol, timeframe, raw)
+}
+
 // decodeEntry turns a stored value into a series, reporting false for anything that must
 // be treated as a miss: a truncated or unknown-version payload, a corrupt one, an empty
 // series, or one the candle clock has made stale. Shared by Get and GetMany so the two
 // cannot disagree about what counts as a hit.
 func (c *KlineCache) decodeEntry(
+	ctx context.Context, symbol string, timeframe indicators.Timeframe, raw []byte,
+) ([]indicators.Candle, bool) {
+	candles, ok := c.decodeStored(ctx, symbol, timeframe, raw)
+	if !ok || !c.isFresh(candles, timeframe) {
+		return nil, false
+	}
+	return candles, true
+}
+
+// decodeStored applies every check decodeEntry does except freshness.
+func (c *KlineCache) decodeStored(
 	ctx context.Context, symbol string, timeframe indicators.Timeframe, raw []byte,
 ) ([]indicators.Candle, bool) {
 	if len(raw) < klineCacheEntryHeader {
@@ -238,9 +271,6 @@ func (c *KlineCache) decodeEntry(
 	}
 
 	if len(candles) == 0 {
-		return nil, false
-	}
-	if !c.isFresh(candles, timeframe) {
 		return nil, false
 	}
 
