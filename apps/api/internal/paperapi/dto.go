@@ -46,10 +46,12 @@ type accountDTO struct {
 	Positions       []positionDTO `json:"positions"`
 	Equity          string        `json:"equity"`
 	EquityStale     bool          `json:"equityStale"`
-	// NetDeposits is the virtual USDT topped up this epoch; TotalPnl is equity minus the
-	// starting balance minus NetDeposits, computed here so the browser does no money math.
-	NetDeposits string `json:"netDeposits"`
-	TotalPnl    string `json:"totalPnl"`
+	// NetDeposits is the virtual USDT topped up this epoch and NetTransfers the signed net of
+	// transfers with the futures wallet; TotalPnl is equity minus the starting balance minus
+	// both, computed here so the browser does no money math.
+	NetDeposits  string `json:"netDeposits"`
+	NetTransfers string `json:"netTransfers"`
+	TotalPnl     string `json:"totalPnl"`
 	// TopupMax is the most one deposit may add; DepositRemaining is the room left under the
 	// account cap this epoch (cap minus starting balance minus netDeposits, never below zero).
 	// A client offers the smaller of the two as "you can add up to".
@@ -131,10 +133,11 @@ type depositDTO struct {
 }
 
 type equityPointDTO struct {
-	TakenAt     time.Time `json:"takenAt"`
-	Equity      string    `json:"equity"`
-	NetDeposits string    `json:"netDeposits"`
-	Pnl         string    `json:"pnl"`
+	TakenAt      time.Time `json:"takenAt"`
+	Equity       string    `json:"equity"`
+	NetDeposits  string    `json:"netDeposits"`
+	NetTransfers string    `json:"netTransfers"`
+	Pnl          string    `json:"pnl"`
 }
 
 // symbolRulesDTO is GET /rules/:symbol (PaperSymbolRules): the filters the server validates
@@ -253,10 +256,11 @@ func uuidStrPtr(id *uuid.UUID) *string {
 
 func toEquityPointDTO(p store.EquityPoint) equityPointDTO {
 	return equityPointDTO{
-		TakenAt:     p.TakenAt.UTC(),
-		Equity:      decStr(p.Equity),
-		NetDeposits: decStr(p.NetDeposits),
-		Pnl:         decStr(p.PnL),
+		TakenAt:      p.TakenAt.UTC(),
+		Equity:       decStr(p.Equity),
+		NetDeposits:  decStr(p.NetDeposits),
+		NetTransfers: decStr(p.NetTransfers),
+		Pnl:          decStr(p.PnL),
 	}
 }
 
@@ -426,9 +430,11 @@ func toAccountDTO(
 		Equity:          decStr(equity),
 		EquityStale:     equityStale,
 		NetDeposits:     decStr(state.Account.NetDeposits),
-		TotalPnl:        decStr(papertrade.TotalPnL(equity, state.Account.StartingBalance, state.Account.NetDeposits)),
-		OpenOrderCount:  state.OpenOrderCount,
-		CreatedAt:       state.Account.CreatedAt.UTC(),
+		NetTransfers:    decStr(state.Account.NetTransfers),
+		TotalPnl: decStr(papertrade.TotalPnL(
+			equity, state.Account.StartingBalance, state.Account.NetDeposits, state.Account.NetTransfers)),
+		OpenOrderCount: state.OpenOrderCount,
+		CreatedAt:      state.Account.CreatedAt.UTC(),
 	}
 }
 

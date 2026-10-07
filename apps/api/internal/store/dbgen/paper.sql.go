@@ -14,7 +14,7 @@ import (
 
 const bumpPaperAccountEpoch = `-- name: BumpPaperAccountEpoch :one
 UPDATE paper_accounts
-SET epoch = epoch + 1, starting_balance = $2, net_deposits = 0, updated_at = NOW()
+SET epoch = epoch + 1, starting_balance = $2, net_deposits = 0, net_transfers = 0, updated_at = NOW()
 WHERE id = $1
 RETURNING id, clerk_user_id, epoch, starting_balance, created_at, updated_at, net_deposits, net_transfers
 `
@@ -24,8 +24,8 @@ type BumpPaperAccountEpochParams struct {
 	StartingBalance decimal.Decimal
 }
 
-// A reset zeroes net_deposits along with the epoch: top-ups belong to the epoch they were made
-// in, so the deposit cap and the PnL baseline both start over.
+// A reset zeroes net_deposits and net_transfers along with the epoch: top-ups and transfers
+// belong to the epoch they were made in, so the deposit cap and the PnL baseline both start over.
 func (q *Queries) BumpPaperAccountEpoch(ctx context.Context, arg BumpPaperAccountEpochParams) (PaperAccount, error) {
 	row := q.db.QueryRow(ctx, bumpPaperAccountEpoch, arg.ID, arg.StartingBalance)
 	var i PaperAccount
@@ -518,17 +518,18 @@ func (q *Queries) InsertPaperDepositActivity(ctx context.Context, arg InsertPape
 }
 
 const insertPaperEquitySnapshot = `-- name: InsertPaperEquitySnapshot :execrows
-INSERT INTO paper_equity_snapshots (account_id, epoch, taken_at, equity, net_deposits)
-VALUES ($1, $2, $3, $4, $5)
+INSERT INTO paper_equity_snapshots (account_id, epoch, taken_at, equity, net_deposits, net_transfers)
+VALUES ($1, $2, $3, $4, $5, $6)
 ON CONFLICT (account_id, taken_at) DO NOTHING
 `
 
 type InsertPaperEquitySnapshotParams struct {
-	AccountID   pgtype.UUID
-	Epoch       int32
-	TakenAt     pgtype.Timestamptz
-	Equity      decimal.Decimal
-	NetDeposits decimal.Decimal
+	AccountID    pgtype.UUID
+	Epoch        int32
+	TakenAt      pgtype.Timestamptz
+	Equity       decimal.Decimal
+	NetDeposits  decimal.Decimal
+	NetTransfers decimal.Decimal
 }
 
 // A rerun of the same hour (worker restart) is a no-op rather than an error. net_deposits is
@@ -540,6 +541,7 @@ func (q *Queries) InsertPaperEquitySnapshot(ctx context.Context, arg InsertPaper
 		arg.TakenAt,
 		arg.Equity,
 		arg.NetDeposits,
+		arg.NetTransfers,
 	)
 	if err != nil {
 		return 0, err
@@ -692,7 +694,7 @@ func (q *Queries) InsertPaperOrder(ctx context.Context, arg InsertPaperOrderPara
 }
 
 const listActivePaperAccounts = `-- name: ListActivePaperAccounts :many
-SELECT a.id, a.epoch, a.net_deposits
+SELECT a.id, a.epoch, a.net_deposits, a.net_transfers
 FROM paper_accounts a
 WHERE a.id > $1::UUID
   AND (
@@ -713,9 +715,10 @@ type ListActivePaperAccountsParams struct {
 }
 
 type ListActivePaperAccountsRow struct {
-	ID          pgtype.UUID
-	Epoch       int32
-	NetDeposits decimal.Decimal
+	ID           pgtype.UUID
+	Epoch        int32
+	NetDeposits  decimal.Decimal
+	NetTransfers decimal.Decimal
 }
 
 // Accounts the hourly equity job should value: touched recently (created, reset or topped up)
@@ -731,7 +734,12 @@ func (q *Queries) ListActivePaperAccounts(ctx context.Context, arg ListActivePap
 	items := []ListActivePaperAccountsRow{}
 	for rows.Next() {
 		var i ListActivePaperAccountsRow
-		if err := rows.Scan(&i.ID, &i.Epoch, &i.NetDeposits); err != nil {
+		if err := rows.Scan(
+			&i.ID,
+			&i.Epoch,
+			&i.NetDeposits,
+			&i.NetTransfers,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -879,20 +887,31 @@ FROM paper_activity act
 JOIN paper_accounts a ON a.id = act.account_id AND a.epoch = act.epoch
 WHERE a.clerk_user_id = $1
   AND act.seq > $2
+  AND (act.market = $3::TEXT OR act.type IN ('TRANSFER', 'ACCOUNT_RESET'))
 ORDER BY act.seq
-LIMIT $3
+LIMIT $4
 `
 
 type ListPaperActivityAfterParams struct {
 	ClerkUserID string
 	AfterSeq    int64
+	Market      string
 	RowLimit    int32
 }
 
 // Entries after the client's cursor, oldest first, current epoch only. The ACCOUNT_RESET entry
 // is written under the new epoch, so a client polling across a reset still sees it.
+//
+// Spot and futures share the feed and its seq; a read names its market and gets that market's
+// entries plus the two kinds that belong to both, TRANSFER and ACCOUNT_RESET. The cursor stays
+// valid under the filter because it only ever skips forward over the other market's entries.
 func (q *Queries) ListPaperActivityAfter(ctx context.Context, arg ListPaperActivityAfterParams) ([]PaperActivity, error) {
-	rows, err := q.db.Query(ctx, listPaperActivityAfter, arg.ClerkUserID, arg.AfterSeq, arg.RowLimit)
+	rows, err := q.db.Query(ctx, listPaperActivityAfter,
+		arg.ClerkUserID,
+		arg.AfterSeq,
+		arg.Market,
+		arg.RowLimit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -1029,7 +1048,7 @@ func (q *Queries) ListPaperDepositsByIDs(ctx context.Context, arg ListPaperDepos
 }
 
 const listPaperEquity = `-- name: ListPaperEquity :many
-SELECT s.taken_at, s.equity, s.net_deposits, a.starting_balance
+SELECT s.taken_at, s.equity, s.net_deposits, s.net_transfers, a.starting_balance
 FROM paper_equity_snapshots s
 JOIN paper_accounts a ON a.id = s.account_id AND a.epoch = s.epoch
 WHERE a.clerk_user_id = $1
@@ -1048,6 +1067,7 @@ type ListPaperEquityRow struct {
 	TakenAt         pgtype.Timestamptz
 	Equity          decimal.Decimal
 	NetDeposits     decimal.Decimal
+	NetTransfers    decimal.Decimal
 	StartingBalance decimal.Decimal
 }
 
@@ -1066,6 +1086,7 @@ func (q *Queries) ListPaperEquity(ctx context.Context, arg ListPaperEquityParams
 			&i.TakenAt,
 			&i.Equity,
 			&i.NetDeposits,
+			&i.NetTransfers,
 			&i.StartingBalance,
 		); err != nil {
 			return nil, err

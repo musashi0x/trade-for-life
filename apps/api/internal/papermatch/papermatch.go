@@ -57,7 +57,7 @@ type JobStore interface {
 		ctx context.Context, since time.Time, afterID uuid.UUID, limit int,
 	) ([]store.AccountBalances, error)
 	InsertEquitySnapshot(
-		ctx context.Context, accountID uuid.UUID, epoch int32, takenAt time.Time, equity, netDeposits decimal.Decimal,
+		ctx context.Context, accountID uuid.UUID, epoch int32, takenAt time.Time, equity, netDeposits, netTransfers decimal.Decimal,
 	) error
 	Prune(ctx context.Context, olderThan time.Time) (int64, error)
 }

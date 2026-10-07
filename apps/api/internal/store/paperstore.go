@@ -30,6 +30,12 @@ const (
 	PaperActivityAccountDeposit = "ACCOUNT_DEPOSIT"
 )
 
+// Markets on the shared activity feed, spelled as the paper_activity CHECK spells them.
+const (
+	PaperMarketSpot    = "SPOT"
+	PaperMarketFutures = "FUTURES"
+)
+
 // PaperCancelReasonReset is recorded on the open orders a reset closes, so a pruned-later
 // audit of old-epoch rows can tell them from orders the user cancelled.
 const PaperCancelReasonReset = "ACCOUNT_RESET"
@@ -67,7 +73,10 @@ type PaperAccount struct {
 	StartingBalance decimal.Decimal
 	// NetDeposits is the virtual USDT topped up in the current epoch; a reset zeroes it.
 	NetDeposits decimal.Decimal
-	CreatedAt   time.Time
+	// NetTransfers is the signed net of transfers with the futures wallet this epoch: negative
+	// when more went to futures than came back. A reset zeroes it.
+	NetTransfers decimal.Decimal
+	CreatedAt    time.Time
 }
 
 // PaperOrder is one order row. LockedAsset and LockedAmount are exactly what was reserved at
@@ -227,20 +236,22 @@ func (o PaperOrder) OpenRef() OpenOrderRef {
 // the snapshot, and PnL is papertrade.TotalPnL against the epoch's starting balance, so a
 // deposit between two points moves Equity but not PnL.
 type EquityPoint struct {
-	TakenAt     time.Time
-	Equity      decimal.Decimal
-	NetDeposits decimal.Decimal
-	PnL         decimal.Decimal
+	TakenAt      time.Time
+	Equity       decimal.Decimal
+	NetDeposits  decimal.Decimal
+	NetTransfers decimal.Decimal
+	PnL          decimal.Decimal
 }
 
 // AccountBalances is one account's holdings as the equity job values them. Epoch and
 // NetDeposits are read in the same snapshot as the balances, so a snapshot is never filed
 // under the wrong epoch and its PnL baseline always matches the equity it was valued from.
 type AccountBalances struct {
-	AccountID   uuid.UUID
-	Epoch       int32
-	NetDeposits decimal.Decimal
-	Balances    papertrade.Balances
+	AccountID    uuid.UUID
+	Epoch        int32
+	NetDeposits  decimal.Decimal
+	NetTransfers decimal.Decimal
+	Balances     papertrade.Balances
 }
 
 // PaperStore persists paper trading. Every mutation is one transaction that locks the
@@ -752,7 +763,8 @@ func cancelLocked(
 	return updated, true, nil
 }
 
-// ResetAccount returns the account to startingBalance free USDT under a new epoch.
+// ResetAccount returns the account to startingBalance free USDT under a new epoch, and empties
+// the futures wallet with it (see clearFuturesForReset).
 //
 // Open orders and OCO lists are cancelled without releasing their locks one by one, because
 // the same transaction deletes every balance row. The ACCOUNT_RESET entry is written under the new
@@ -780,6 +792,10 @@ func (s *PaperStore) ResetAccount(
 		}
 		if _, err := q.CloseOpenPaperOrderLists(ctx, acct.ID); err != nil {
 			return fmt.Errorf("close open paper order lists: %w", err)
+		}
+		// Both wallets share the epoch, so the futures one is cleared in the same transaction.
+		if err := clearFuturesForReset(ctx, q, acct, time.Now().UnixMilli()); err != nil {
+			return err
 		}
 		if err := q.DeletePaperBalances(ctx, acct.ID); err != nil {
 			return fmt.Errorf("delete paper balances: %w", err)
@@ -914,6 +930,7 @@ func (s *PaperStore) ListActivity(
 		rows, err := q.ListPaperActivityAfter(ctx, dbgen.ListPaperActivityAfterParams{
 			ClerkUserID: clerkUserID,
 			AfterSeq:    after,
+			Market:      PaperMarketSpot,
 			RowLimit:    int32(limit),
 		})
 		if err != nil {
@@ -1012,10 +1029,11 @@ func (s *PaperStore) EquityRange(ctx context.Context, clerkUserID string, from, 
 	out := make([]EquityPoint, len(rows))
 	for i, r := range rows {
 		out[i] = EquityPoint{
-			TakenAt:     r.TakenAt.Time,
-			Equity:      r.Equity,
-			NetDeposits: r.NetDeposits,
-			PnL:         papertrade.TotalPnL(r.Equity, r.StartingBalance, r.NetDeposits),
+			TakenAt:      r.TakenAt.Time,
+			Equity:       r.Equity,
+			NetDeposits:  r.NetDeposits,
+			NetTransfers: r.NetTransfers,
+			PnL:          papertrade.TotalPnL(r.Equity, r.StartingBalance, r.NetDeposits, r.NetTransfers),
 		}
 	}
 	return out, nil
@@ -1085,7 +1103,8 @@ func (s *PaperStore) ActiveAccountBalances(
 			ids[i] = a.ID
 			index[uuidOf(a.ID)] = i
 			out[i] = AccountBalances{
-				AccountID: uuidOf(a.ID), Epoch: a.Epoch, NetDeposits: a.NetDeposits, Balances: papertrade.Balances{},
+				AccountID: uuidOf(a.ID), Epoch: a.Epoch, NetDeposits: a.NetDeposits,
+				NetTransfers: a.NetTransfers, Balances: papertrade.Balances{},
 			}
 		}
 		rows, err := q.ListPaperBalancesForAccounts(ctx, ids)
@@ -1105,20 +1124,22 @@ func (s *PaperStore) ActiveAccountBalances(
 	return out, nil
 }
 
-// InsertEquitySnapshot records one snapshot. netDeposits must be the value
+// InsertEquitySnapshot records one snapshot. netDeposits and netTransfers must be the values
 // ActiveAccountBalances returned with the balances the equity was computed from, never a fresh
-// read: a deposit between the two would pair equity that lacks it with a baseline that has it.
+// read: a deposit or transfer between the two would pair equity that lacks it with a baseline
+// that has it.
 // A second snapshot for the same account and instant is silently ignored, so a rerun after a
 // worker restart is harmless.
 func (s *PaperStore) InsertEquitySnapshot(
-	ctx context.Context, accountID uuid.UUID, epoch int32, takenAt time.Time, equity, netDeposits decimal.Decimal,
+	ctx context.Context, accountID uuid.UUID, epoch int32, takenAt time.Time, equity, netDeposits, netTransfers decimal.Decimal,
 ) error {
 	if _, err := s.queries.InsertPaperEquitySnapshot(ctx, dbgen.InsertPaperEquitySnapshotParams{
-		AccountID:   pgUUID(accountID),
-		Epoch:       epoch,
-		TakenAt:     pgTime(takenAt),
-		Equity:      equity,
-		NetDeposits: netDeposits,
+		AccountID:    pgUUID(accountID),
+		Epoch:        epoch,
+		TakenAt:      pgTime(takenAt),
+		Equity:       equity,
+		NetDeposits:  netDeposits,
+		NetTransfers: netTransfers,
 	}); err != nil {
 		return fmt.Errorf("insert paper equity snapshot: %w", err)
 	}
@@ -1431,6 +1452,7 @@ func accountFromRow(r dbgen.PaperAccount) PaperAccount {
 		Epoch:           r.Epoch,
 		StartingBalance: r.StartingBalance,
 		NetDeposits:     r.NetDeposits,
+		NetTransfers:    r.NetTransfers,
 		CreatedAt:       r.CreatedAt.Time,
 	}
 }

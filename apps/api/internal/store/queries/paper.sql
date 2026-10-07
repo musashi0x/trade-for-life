@@ -33,11 +33,11 @@ SELECT * FROM paper_accounts WHERE clerk_user_id = $1 FOR UPDATE;
 -- name: LockPaperAccountByID :one
 SELECT * FROM paper_accounts WHERE id = $1 FOR UPDATE;
 
--- A reset zeroes net_deposits along with the epoch: top-ups belong to the epoch they were made
--- in, so the deposit cap and the PnL baseline both start over.
+-- A reset zeroes net_deposits and net_transfers along with the epoch: top-ups and transfers
+-- belong to the epoch they were made in, so the deposit cap and the PnL baseline both start over.
 -- name: BumpPaperAccountEpoch :one
 UPDATE paper_accounts
-SET epoch = epoch + 1, starting_balance = $2, net_deposits = 0, updated_at = NOW()
+SET epoch = epoch + 1, starting_balance = $2, net_deposits = 0, net_transfers = 0, updated_at = NOW()
 WHERE id = $1
 RETURNING *;
 
@@ -215,12 +215,17 @@ RETURNING *;
 
 -- Entries after the client's cursor, oldest first, current epoch only. The ACCOUNT_RESET entry
 -- is written under the new epoch, so a client polling across a reset still sees it.
+--
+-- Spot and futures share the feed and its seq; a read names its market and gets that market's
+-- entries plus the two kinds that belong to both, TRANSFER and ACCOUNT_RESET. The cursor stays
+-- valid under the filter because it only ever skips forward over the other market's entries.
 -- name: ListPaperActivityAfter :many
 SELECT act.*
 FROM paper_activity act
 JOIN paper_accounts a ON a.id = act.account_id AND a.epoch = act.epoch
 WHERE a.clerk_user_id = sqlc.arg(clerk_user_id)
   AND act.seq > sqlc.arg(after_seq)
+  AND (act.market = sqlc.arg(market)::TEXT OR act.type IN ('TRANSFER', 'ACCOUNT_RESET'))
 ORDER BY act.seq
 LIMIT sqlc.arg(row_limit);
 
@@ -229,7 +234,7 @@ LIMIT sqlc.arg(row_limit);
 -- comes from the same statement as epoch, and the caller reads balances in the same
 -- transaction, so a snapshot's equity and its net deposits describe one moment.
 -- name: ListActivePaperAccounts :many
-SELECT a.id, a.epoch, a.net_deposits
+SELECT a.id, a.epoch, a.net_deposits, a.net_transfers
 FROM paper_accounts a
 WHERE a.id > sqlc.arg(after_id)::UUID
   AND (
@@ -250,14 +255,14 @@ ORDER BY account_id, asset;
 -- A rerun of the same hour (worker restart) is a no-op rather than an error. net_deposits is
 -- the value read together with the balances the equity was computed from, never a fresh read.
 -- name: InsertPaperEquitySnapshot :execrows
-INSERT INTO paper_equity_snapshots (account_id, epoch, taken_at, equity, net_deposits)
-VALUES ($1, $2, $3, $4, $5)
+INSERT INTO paper_equity_snapshots (account_id, epoch, taken_at, equity, net_deposits, net_transfers)
+VALUES ($1, $2, $3, $4, $5, $6)
 ON CONFLICT (account_id, taken_at) DO NOTHING;
 
 -- starting_balance is the account's current one, which is the baseline of every snapshot the
 -- epoch join lets through: a reset is the only thing that changes it, and it bumps the epoch.
 -- name: ListPaperEquity :many
-SELECT s.taken_at, s.equity, s.net_deposits, a.starting_balance
+SELECT s.taken_at, s.equity, s.net_deposits, s.net_transfers, a.starting_balance
 FROM paper_equity_snapshots s
 JOIN paper_accounts a ON a.id = s.account_id AND a.epoch = s.epoch
 WHERE a.clerk_user_id = sqlc.arg(clerk_user_id)

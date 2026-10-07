@@ -1495,15 +1495,19 @@ FROM paper_futures_fills f
 JOIN paper_accounts a ON a.id = f.account_id AND a.epoch = f.epoch
 WHERE a.clerk_user_id = $1
   AND ($2::TEXT IS NULL OR f.symbol = $2::TEXT)
-  AND ($3::TIMESTAMPTZ IS NULL OR f.filled_at < $3::TIMESTAMPTZ)
-ORDER BY f.filled_at DESC
-LIMIT $4
+  AND (
+      $3::TIMESTAMPTZ IS NULL
+      OR (f.filled_at, f.id) < ($3::TIMESTAMPTZ, $4::UUID)
+  )
+ORDER BY f.filled_at DESC, f.id DESC
+LIMIT $5
 `
 
 type ListPaperFuturesFillsParams struct {
 	ClerkUserID string
 	Symbol      *string
-	Before      pgtype.Timestamptz
+	CursorAt    pgtype.Timestamptz
+	CursorID    pgtype.UUID
 	RowLimit    int32
 }
 
@@ -1511,7 +1515,8 @@ func (q *Queries) ListPaperFuturesFills(ctx context.Context, arg ListPaperFuture
 	rows, err := q.db.Query(ctx, listPaperFuturesFills,
 		arg.ClerkUserID,
 		arg.Symbol,
-		arg.Before,
+		arg.CursorAt,
+		arg.CursorID,
 		arg.RowLimit,
 	)
 	if err != nil {
@@ -1603,21 +1608,69 @@ func (q *Queries) ListPaperFuturesFillsByIDs(ctx context.Context, arg ListPaperF
 	return items, nil
 }
 
+const listPaperFuturesFillsByOrder = `-- name: ListPaperFuturesFillsByOrder :many
+SELECT id, order_id, position_id, account_id, epoch, symbol, side, price, quantity, fee, fee_rate, liquidity, is_liquidation, realized_pnl, position_amt_after, reference_price, reference_time, filled_at FROM paper_futures_fills WHERE order_id = $1 ORDER BY filled_at, id
+`
+
+// A filled order's legs, oldest first, for an idempotent replay of its placement.
+func (q *Queries) ListPaperFuturesFillsByOrder(ctx context.Context, orderID pgtype.UUID) ([]PaperFuturesFill, error) {
+	rows, err := q.db.Query(ctx, listPaperFuturesFillsByOrder, orderID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []PaperFuturesFill{}
+	for rows.Next() {
+		var i PaperFuturesFill
+		if err := rows.Scan(
+			&i.ID,
+			&i.OrderID,
+			&i.PositionID,
+			&i.AccountID,
+			&i.Epoch,
+			&i.Symbol,
+			&i.Side,
+			&i.Price,
+			&i.Quantity,
+			&i.Fee,
+			&i.FeeRate,
+			&i.Liquidity,
+			&i.IsLiquidation,
+			&i.RealizedPnl,
+			&i.PositionAmtAfter,
+			&i.ReferencePrice,
+			&i.ReferenceTime,
+			&i.FilledAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listPaperFuturesIncome = `-- name: ListPaperFuturesIncome :many
 SELECT i.id, i.account_id, i.epoch, i.type, i.symbol, i.amount, i.position_id, i.fill_id, i.transfer_id, i.funding_time, i.funding_rate, i.mark_price, i.created_at
 FROM paper_futures_income i
 JOIN paper_accounts a ON a.id = i.account_id AND a.epoch = i.epoch
 WHERE a.clerk_user_id = $1
   AND ($2::TEXT IS NULL OR i.type = $2::TEXT)
-  AND ($3::TIMESTAMPTZ IS NULL OR i.created_at < $3::TIMESTAMPTZ)
-ORDER BY i.created_at DESC
-LIMIT $4
+  AND (
+      $3::TIMESTAMPTZ IS NULL
+      OR (i.created_at, i.id) < ($3::TIMESTAMPTZ, $4::UUID)
+  )
+ORDER BY i.created_at DESC, i.id DESC
+LIMIT $5
 `
 
 type ListPaperFuturesIncomeParams struct {
 	ClerkUserID string
 	IncomeType  *string
-	Before      pgtype.Timestamptz
+	CursorAt    pgtype.Timestamptz
+	CursorID    pgtype.UUID
 	RowLimit    int32
 }
 
@@ -1625,7 +1678,8 @@ func (q *Queries) ListPaperFuturesIncome(ctx context.Context, arg ListPaperFutur
 	rows, err := q.db.Query(ctx, listPaperFuturesIncome,
 		arg.ClerkUserID,
 		arg.IncomeType,
-		arg.Before,
+		arg.CursorAt,
+		arg.CursorID,
 		arg.RowLimit,
 	)
 	if err != nil {
@@ -1743,16 +1797,20 @@ JOIN paper_accounts a ON a.id = o.account_id AND a.epoch = o.epoch
 WHERE a.clerk_user_id = $1
   AND (NOT $2::BOOLEAN OR o.status = 'NEW')
   AND ($3::TEXT IS NULL OR o.symbol = $3::TEXT)
-  AND ($4::TIMESTAMPTZ IS NULL OR o.accepted_at < $4::TIMESTAMPTZ)
-ORDER BY o.accepted_at DESC
-LIMIT $5
+  AND (
+      $4::TIMESTAMPTZ IS NULL
+      OR (o.accepted_at, o.id) < ($4::TIMESTAMPTZ, $5::UUID)
+  )
+ORDER BY o.accepted_at DESC, o.id DESC
+LIMIT $6
 `
 
 type ListPaperFuturesOrdersParams struct {
 	ClerkUserID string
 	OpenOnly    bool
 	Symbol      *string
-	Before      pgtype.Timestamptz
+	CursorAt    pgtype.Timestamptz
+	CursorID    pgtype.UUID
 	RowLimit    int32
 }
 
@@ -1762,7 +1820,8 @@ func (q *Queries) ListPaperFuturesOrders(ctx context.Context, arg ListPaperFutur
 		arg.ClerkUserID,
 		arg.OpenOnly,
 		arg.Symbol,
-		arg.Before,
+		arg.CursorAt,
+		arg.CursorID,
 		arg.RowLimit,
 	)
 	if err != nil {
@@ -1867,20 +1926,30 @@ SELECT p.id, p.account_id, p.epoch, p.symbol, p.side, p.quantity, p.entry_price,
 FROM paper_futures_positions p
 JOIN paper_accounts a ON a.id = p.account_id AND a.epoch = p.epoch
 WHERE a.clerk_user_id = $1
-  AND ($2::TIMESTAMPTZ IS NULL OR p.opened_at < $2::TIMESTAMPTZ)
-ORDER BY p.opened_at DESC
-LIMIT $3
+  AND (
+      $2::TIMESTAMPTZ IS NULL
+      OR (p.opened_at, p.id) < ($2::TIMESTAMPTZ, $3::UUID)
+  )
+ORDER BY p.opened_at DESC, p.id DESC
+LIMIT $4
 `
 
 type ListPaperFuturesPositionsParams struct {
 	ClerkUserID string
-	Before      pgtype.Timestamptz
+	CursorAt    pgtype.Timestamptz
+	CursorID    pgtype.UUID
 	RowLimit    int32
 }
 
-// Open and closed positions of the current epoch, newest first, keyset-paged by opened_at.
+// Open and closed positions of the current epoch, newest first, keyset-paged by (opened_at, id)
+// like the spot lists.
 func (q *Queries) ListPaperFuturesPositions(ctx context.Context, arg ListPaperFuturesPositionsParams) ([]PaperFuturesPosition, error) {
-	rows, err := q.db.Query(ctx, listPaperFuturesPositions, arg.ClerkUserID, arg.Before, arg.RowLimit)
+	rows, err := q.db.Query(ctx, listPaperFuturesPositions,
+		arg.ClerkUserID,
+		arg.CursorAt,
+		arg.CursorID,
+		arg.RowLimit,
+	)
 	if err != nil {
 		return nil, err
 	}

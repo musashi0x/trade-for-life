@@ -105,7 +105,7 @@ func (f *fakeJobStore) ActiveAccountBalances(
 }
 
 func (f *fakeJobStore) InsertEquitySnapshot(
-	_ context.Context, accountID uuid.UUID, epoch int32, takenAt time.Time, equity, netDeposits decimal.Decimal,
+	_ context.Context, accountID uuid.UUID, epoch int32, takenAt time.Time, equity, netDeposits, _ decimal.Decimal,
 ) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

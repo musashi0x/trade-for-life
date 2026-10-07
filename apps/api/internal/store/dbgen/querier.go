@@ -21,8 +21,8 @@ type Querier interface {
 	// itself are unchanged either way; only the timestamp moves, which is why the add stays a
 	// no-op from the caller's point of view.
 	AddWatchlistSymbol(ctx context.Context, arg AddWatchlistSymbolParams) error
-	// A reset zeroes net_deposits along with the epoch: top-ups belong to the epoch they were made
-	// in, so the deposit cap and the PnL baseline both start over.
+	// A reset zeroes net_deposits and net_transfers along with the epoch: top-ups and transfers
+	// belong to the epoch they were made in, so the deposit cap and the PnL baseline both start over.
 	BumpPaperAccountEpoch(ctx context.Context, arg BumpPaperAccountEpochParams) (PaperAccount, error)
 	CancelOpenPaperFuturesOrders(ctx context.Context, arg CancelOpenPaperFuturesOrdersParams) ([]PaperFuturesOrder, error)
 	// RETURNING the pre-update reservation would need a subquery; the caller sums locked_amount
@@ -347,6 +347,10 @@ type Querier interface {
 	ListOptOut(ctx context.Context, clerkUserID string) ([]ListOptOutRow, error)
 	// Entries after the client's cursor, oldest first, current epoch only. The ACCOUNT_RESET entry
 	// is written under the new epoch, so a client polling across a reset still sees it.
+	//
+	// Spot and futures share the feed and its seq; a read names its market and gets that market's
+	// entries plus the two kinds that belong to both, TRANSFER and ACCOUNT_RESET. The cursor stays
+	// valid under the filter because it only ever skips forward over the other market's entries.
 	ListPaperActivityAfter(ctx context.Context, arg ListPaperActivityAfterParams) ([]PaperActivity, error)
 	ListPaperBalances(ctx context.Context, accountID pgtype.UUID) ([]PaperBalance, error)
 	ListPaperBalancesForAccounts(ctx context.Context, accountIds []pgtype.UUID) ([]PaperBalance, error)
@@ -362,13 +366,16 @@ type Querier interface {
 	ListPaperFuturesEquity(ctx context.Context, arg ListPaperFuturesEquityParams) ([]ListPaperFuturesEquityRow, error)
 	ListPaperFuturesFills(ctx context.Context, arg ListPaperFuturesFillsParams) ([]PaperFuturesFill, error)
 	ListPaperFuturesFillsByIDs(ctx context.Context, arg ListPaperFuturesFillsByIDsParams) ([]PaperFuturesFill, error)
+	// A filled order's legs, oldest first, for an idempotent replay of its placement.
+	ListPaperFuturesFillsByOrder(ctx context.Context, orderID pgtype.UUID) ([]PaperFuturesFill, error)
 	ListPaperFuturesIncome(ctx context.Context, arg ListPaperFuturesIncomeParams) ([]PaperFuturesIncome, error)
 	ListPaperFuturesIncomeByIDs(ctx context.Context, arg ListPaperFuturesIncomeByIDsParams) ([]PaperFuturesIncome, error)
 	ListPaperFuturesLeverage(ctx context.Context, accountID pgtype.UUID) ([]ListPaperFuturesLeverageRow, error)
 	// Current-epoch orders, newest first. open_only narrows to resting orders.
 	ListPaperFuturesOrders(ctx context.Context, arg ListPaperFuturesOrdersParams) ([]PaperFuturesOrder, error)
 	ListPaperFuturesOrdersByIDs(ctx context.Context, arg ListPaperFuturesOrdersByIDsParams) ([]PaperFuturesOrder, error)
-	// Open and closed positions of the current epoch, newest first, keyset-paged by opened_at.
+	// Open and closed positions of the current epoch, newest first, keyset-paged by (opened_at, id)
+	// like the spot lists.
 	ListPaperFuturesPositions(ctx context.Context, arg ListPaperFuturesPositionsParams) ([]PaperFuturesPosition, error)
 	ListPaperFuturesPositionsByIDs(ctx context.Context, arg ListPaperFuturesPositionsByIDsParams) ([]PaperFuturesPosition, error)
 	// Positions that held size at funding time T: opened by a sample before T and not closed by a

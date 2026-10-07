@@ -226,9 +226,11 @@ func (j *Jobs) SnapshotEquity(ctx context.Context, now time.Time) (SnapshotStats
 				stats.StaleAccounts++
 			}
 			writeCtx, cancel := context.WithTimeout(ctx, jobStepTimeout)
-			// NetDeposits is the value read with these balances, so the snapshot's equity and
-			// its PnL baseline describe the same moment even if a deposit lands before the write.
-			err := j.store.InsertEquitySnapshot(writeCtx, acct.AccountID, acct.Epoch, takenAt, equity, acct.NetDeposits)
+			// NetDeposits and NetTransfers are the values read with these balances, so the
+			// snapshot's equity and its PnL baseline describe the same moment even if a deposit
+			// or transfer lands before the write.
+			err := j.store.InsertEquitySnapshot(
+				writeCtx, acct.AccountID, acct.Epoch, takenAt, equity, acct.NetDeposits, acct.NetTransfers)
 			cancel()
 			if err != nil {
 				if ctx.Err() != nil {

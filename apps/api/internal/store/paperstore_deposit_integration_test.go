@@ -68,7 +68,7 @@ func TestPaperStoreDeposit_CreditsFreeUSDTAndIsNotProfit(t *testing.T) {
 	wantBalance(t, state, papertrade.QuoteAsset, "15000", "0")
 	wantNetDeposits(t, state, "5000")
 	equity, _ := papertrade.Equity(state.Balances, nil, 0, 0)
-	if pnl := papertrade.TotalPnL(equity, state.Account.StartingBalance, state.Account.NetDeposits); !pnl.IsZero() {
+	if pnl := papertrade.TotalPnL(equity, state.Account.StartingBalance, state.Account.NetDeposits, state.Account.NetTransfers); !pnl.IsZero() {
 		t.Errorf("total PnL after a top-up with no trades = %s, want 0 (equity %s)", pnl, equity)
 	}
 
@@ -381,7 +381,7 @@ func TestPaperStoreDeposit_BetweenSnapshotsLeavesPnLUnchanged(t *testing.T) {
 			t.Fatalf("account %v not among the active accounts", acct.ID)
 		}
 		equity, _ := papertrade.Equity(mine.Balances, nil, 0, 0)
-		if err := s.InsertEquitySnapshot(ctx, mine.AccountID, mine.Epoch, at, equity, mine.NetDeposits); err != nil {
+		if err := s.InsertEquitySnapshot(ctx, mine.AccountID, mine.Epoch, at, equity, mine.NetDeposits, mine.NetTransfers); err != nil {
 			t.Fatalf("insert snapshot: %v", err)
 		}
 	}

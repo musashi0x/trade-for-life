@@ -333,7 +333,7 @@ func TestPaperStore_ResetHidesOldEpoch(t *testing.T) {
 	}
 	before := mustState(t, s, user)
 	snapAt := time.Now().Add(-time.Hour).Truncate(time.Second)
-	if err := s.InsertEquitySnapshot(ctx, before.Account.ID, before.Account.Epoch, snapAt, dec("10000"), decimal.Zero); err != nil {
+	if err := s.InsertEquitySnapshot(ctx, before.Account.ID, before.Account.Epoch, snapAt, dec("10000"), decimal.Zero, decimal.Zero); err != nil {
 		t.Fatalf("insert pre-reset snapshot: %v", err)
 	}
 
@@ -786,7 +786,7 @@ func TestPaperStore_EquityJobAndPrune(t *testing.T) {
 
 	now := time.Now().Truncate(time.Second)
 	for range 2 { // the second write is a silent no-op
-		if err := s.InsertEquitySnapshot(ctx, acct.ID, acct.Epoch, now, dec("10001.5"), dec("0")); err != nil {
+		if err := s.InsertEquitySnapshot(ctx, acct.ID, acct.Epoch, now, dec("10001.5"), dec("0"), dec("0")); err != nil {
 			t.Fatalf("insert snapshot: %v", err)
 		}
 	}
@@ -811,7 +811,7 @@ func TestPaperStore_EquityJobAndPrune(t *testing.T) {
 			t.Fatalf("backdate: %v", err)
 		}
 	}
-	if err := s.InsertEquitySnapshot(ctx, acct.ID, acct.Epoch, old, dec("1"), dec("0")); err != nil {
+	if err := s.InsertEquitySnapshot(ctx, acct.ID, acct.Epoch, old, dec("1"), dec("0"), dec("0")); err != nil {
 		t.Fatalf("insert old snapshot: %v", err)
 	}
 

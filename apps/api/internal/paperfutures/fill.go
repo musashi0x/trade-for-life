@@ -123,7 +123,7 @@ func PlanFill(in FillInput) (FillPlan, error) {
 	}
 
 	newQty := pos.Quantity.Add(remaining)
-	if err := checkLeverage(newQty.Mul(in.Price), leverage, in.Brackets); err != nil {
+	if err := CheckLeverage(newQty.Mul(in.Price), leverage, in.Brackets); err != nil {
 		return FillPlan{}, err
 	}
 
@@ -212,9 +212,11 @@ func averageEntry(pos Position, addQty, price decimal.Decimal) decimal.Decimal {
 	return down(entry)
 }
 
-// checkLeverage refuses a position whose notional falls in a tier that does not allow the
-// leverage, or past every tier.
-func checkLeverage(notional decimal.Decimal, leverage int, b Brackets) error {
+// CheckLeverage refuses a position whose notional falls in a tier that does not allow the
+// leverage, or past every tier. PlanFill applies it to every fill that adds exposure; the store
+// also applies it when a resting order is placed, so an order that could never fill is refused
+// up front rather than expiring later.
+func CheckLeverage(notional decimal.Decimal, leverage int, b Brackets) error {
 	tier, ok := b.TierFor(notional)
 	if !ok {
 		return reject(ErrLeverageNotAllowed,

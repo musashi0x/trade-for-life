@@ -54,9 +54,11 @@ func Unrealized(pos Position, quantity, markPrice decimal.Decimal) decimal.Decim
 }
 
 // TotalPnL is the account's profit or loss since its last reset: equity minus what the user
-// put in, which is the starting balance plus every virtual top-up since (netDeposits). Taking
-// the top-ups out is what keeps a deposit from reading as profit. The API reports it and each
-// equity point carries it, so the browser never derives PnL itself.
-func TotalPnL(equity, startingBalance, netDeposits decimal.Decimal) decimal.Decimal {
-	return equity.Sub(startingBalance).Sub(netDeposits)
+// put in, which is the starting balance plus every virtual top-up since (netDeposits) plus the
+// signed net of transfers with the futures wallet (netTransfers, negative when more went out
+// than came back). Taking both out is what keeps a deposit from reading as profit and a
+// transfer to futures from reading as a loss. The API reports it and each equity point carries
+// it, so the browser never derives PnL itself.
+func TotalPnL(equity, startingBalance, netDeposits, netTransfers decimal.Decimal) decimal.Decimal {
+	return equity.Sub(startingBalance).Sub(netDeposits).Sub(netTransfers)
 }

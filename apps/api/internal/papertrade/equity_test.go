@@ -117,22 +117,28 @@ func TestTotalPnL(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name                       string
-		equity, starting, deposits string
-		want                       string
+		name                                  string
+		equity, starting, deposits, transfers string
+		want                                  string
 	}{
 		{name: "untouched account", equity: "10000", starting: "10000", deposits: "0", want: "0"},
 		{name: "a top-up is not profit", equity: "15000", starting: "10000", deposits: "5000", want: "0"},
 		{name: "gain on top of a top-up", equity: "15250.5", starting: "10000", deposits: "5000", want: "250.5"},
 		{name: "loss", equity: "9500", starting: "10000", deposits: "0", want: "-500"},
 		{name: "loss after a top-up", equity: "12000", starting: "10000", deposits: "5000", want: "-3000"},
+		{name: "a transfer out is not a loss", equity: "6000", starting: "10000", deposits: "0", transfers: "-4000", want: "0"},
+		{name: "a transfer back is not a gain", equity: "11000", starting: "10000", deposits: "0", transfers: "1000", want: "0"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			got := TotalPnL(d(tt.equity), d(tt.starting), d(tt.deposits))
+			transfers := tt.transfers
+			if transfers == "" {
+				transfers = "0"
+			}
+			got := TotalPnL(d(tt.equity), d(tt.starting), d(tt.deposits), d(transfers))
 			eqDec(t, "TotalPnL", got, d(tt.want))
 		})
 	}

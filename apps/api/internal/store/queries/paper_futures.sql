@@ -204,14 +204,18 @@ WHERE symbol = sqlc.arg(symbol)
   AND (closed_at IS NULL OR (closed_time >= sqlc.arg(funding_time) AND close_reason <> 'RESET'))
 ORDER BY id;
 
--- Open and closed positions of the current epoch, newest first, keyset-paged by opened_at.
+-- Open and closed positions of the current epoch, newest first, keyset-paged by (opened_at, id)
+-- like the spot lists.
 -- name: ListPaperFuturesPositions :many
 SELECT p.*
 FROM paper_futures_positions p
 JOIN paper_accounts a ON a.id = p.account_id AND a.epoch = p.epoch
 WHERE a.clerk_user_id = sqlc.arg(clerk_user_id)
-  AND (sqlc.narg(before)::TIMESTAMPTZ IS NULL OR p.opened_at < sqlc.narg(before)::TIMESTAMPTZ)
-ORDER BY p.opened_at DESC
+  AND (
+      sqlc.narg(cursor_at)::TIMESTAMPTZ IS NULL
+      OR (p.opened_at, p.id) < (sqlc.narg(cursor_at)::TIMESTAMPTZ, sqlc.narg(cursor_id)::UUID)
+  )
+ORDER BY p.opened_at DESC, p.id DESC
 LIMIT sqlc.arg(row_limit);
 
 -- name: ListPaperFuturesPositionsByIDs :many
@@ -304,8 +308,11 @@ JOIN paper_accounts a ON a.id = o.account_id AND a.epoch = o.epoch
 WHERE a.clerk_user_id = sqlc.arg(clerk_user_id)
   AND (NOT sqlc.arg(open_only)::BOOLEAN OR o.status = 'NEW')
   AND (sqlc.narg(symbol)::TEXT IS NULL OR o.symbol = sqlc.narg(symbol)::TEXT)
-  AND (sqlc.narg(before)::TIMESTAMPTZ IS NULL OR o.accepted_at < sqlc.narg(before)::TIMESTAMPTZ)
-ORDER BY o.accepted_at DESC
+  AND (
+      sqlc.narg(cursor_at)::TIMESTAMPTZ IS NULL
+      OR (o.accepted_at, o.id) < (sqlc.narg(cursor_at)::TIMESTAMPTZ, sqlc.narg(cursor_id)::UUID)
+  )
+ORDER BY o.accepted_at DESC, o.id DESC
 LIMIT sqlc.arg(row_limit);
 
 -- name: ListPaperFuturesOrdersByIDs :many
@@ -324,6 +331,10 @@ INSERT INTO paper_futures_fills (
 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 RETURNING *;
 
+-- A filled order's legs, oldest first, for an idempotent replay of its placement.
+-- name: ListPaperFuturesFillsByOrder :many
+SELECT * FROM paper_futures_fills WHERE order_id = $1 ORDER BY filled_at, id;
+
 -- The size a position held at funding time T is the size after its last fill priced before T.
 -- No row means the position had not opened by T.
 -- name: GetPaperFuturesPositionAmtBefore :one
@@ -339,8 +350,11 @@ FROM paper_futures_fills f
 JOIN paper_accounts a ON a.id = f.account_id AND a.epoch = f.epoch
 WHERE a.clerk_user_id = sqlc.arg(clerk_user_id)
   AND (sqlc.narg(symbol)::TEXT IS NULL OR f.symbol = sqlc.narg(symbol)::TEXT)
-  AND (sqlc.narg(before)::TIMESTAMPTZ IS NULL OR f.filled_at < sqlc.narg(before)::TIMESTAMPTZ)
-ORDER BY f.filled_at DESC
+  AND (
+      sqlc.narg(cursor_at)::TIMESTAMPTZ IS NULL
+      OR (f.filled_at, f.id) < (sqlc.narg(cursor_at)::TIMESTAMPTZ, sqlc.narg(cursor_id)::UUID)
+  )
+ORDER BY f.filled_at DESC, f.id DESC
 LIMIT sqlc.arg(row_limit);
 
 -- name: ListPaperFuturesFillsByIDs :many
@@ -368,8 +382,11 @@ FROM paper_futures_income i
 JOIN paper_accounts a ON a.id = i.account_id AND a.epoch = i.epoch
 WHERE a.clerk_user_id = sqlc.arg(clerk_user_id)
   AND (sqlc.narg(income_type)::TEXT IS NULL OR i.type = sqlc.narg(income_type)::TEXT)
-  AND (sqlc.narg(before)::TIMESTAMPTZ IS NULL OR i.created_at < sqlc.narg(before)::TIMESTAMPTZ)
-ORDER BY i.created_at DESC
+  AND (
+      sqlc.narg(cursor_at)::TIMESTAMPTZ IS NULL
+      OR (i.created_at, i.id) < (sqlc.narg(cursor_at)::TIMESTAMPTZ, sqlc.narg(cursor_id)::UUID)
+  )
+ORDER BY i.created_at DESC, i.id DESC
 LIMIT sqlc.arg(row_limit);
 
 -- name: ListPaperFuturesIncomeByIDs :many
