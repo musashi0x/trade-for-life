@@ -36,6 +36,24 @@
   --color-chart-grid: #151c25;
   --color-overlay: rgba(4, 6, 9, 0.72);
   --color-modal-shadow: rgba(0, 0, 0, 0.6);
+
+  /*
+   * Paper-trading workspace (/paper). Bid and ask are their own pair rather than up/down:
+   * the book, tape, candles and order buttons read as one Binance-style market surface, while
+   * up/down stay the scanner's trend colours. Depth and volume tints are rgba so the canvas
+   * chart can take them verbatim from getComputedStyle.
+   */
+  --color-bid: #0ecb81;
+  --color-ask: #f6465d;
+  --color-bid-depth: rgba(14, 203, 129, 0.13);
+  --color-ask-depth: rgba(246, 70, 93, 0.13);
+  --color-bid-volume: rgba(14, 203, 129, 0.38);
+  --color-ask-volume: rgba(246, 70, 93, 0.38);
+  --color-on-signal: #ffffff;
+  --color-desk: #06080b;
+  --color-desk-panel: #0d1116;
+  --color-desk-field: #161b22;
+  --color-desk-border: #1b222c;
 }
 
 /*
@@ -78,6 +96,18 @@
   --color-overlay: rgba(23, 30, 41, 0.42);
   /* A dark-theme drop shadow reads as smudge on white — lift is carried by the border there. */
   --color-modal-shadow: rgba(15, 23, 42, 0.16);
+
+  --color-bid: #03a66d;
+  --color-ask: #cf304a;
+  --color-bid-depth: rgba(3, 166, 109, 0.11);
+  --color-ask-depth: rgba(207, 48, 74, 0.1);
+  --color-bid-volume: rgba(3, 166, 109, 0.32);
+  --color-ask-volume: rgba(207, 48, 74, 0.32);
+  --color-on-signal: #ffffff;
+  --color-desk: #eef1f5;
+  --color-desk-panel: #ffffff;
+  --color-desk-field: #f4f6f9;
+  --color-desk-border: #e3e7ee;
 }
 
 html {
@@ -113,6 +143,19 @@ body {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+/*
+ * No visible scrollbars anywhere: panes still scroll by wheel, trackpad, touch and keyboard,
+ * the bar itself is just hidden. `scrollbar-width` covers Firefox and current Chromium;
+ * the pseudo-element covers Safari.
+ */
+* {
+  scrollbar-width: none;
+}
+
+*::-webkit-scrollbar {
+  display: none;
 }
 
 /* Numeric table columns stay aligned as prices update in place. */
@@ -157,6 +200,73 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .skeleton {
     background-image: none;
+    animation: none;
+  }
+}
+
+/*
+ * Route transition (app/template.tsx). The outgoing `page` snapshot fades and lifts a little;
+ * the incoming one fades in from just below. The exit is shorter than the enter so the new page
+ * is already arriving while the old one clears. Reduced motion skips every view transition, so
+ * navigation swaps the page instantly.
+ */
+::view-transition-group(page) {
+  animation-duration: 280ms;
+}
+
+::view-transition-old(page) {
+  animation: tfl-page-out 160ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
+::view-transition-new(page) {
+  animation: tfl-page-in 280ms cubic-bezier(0.2, 0, 0, 1) 60ms both;
+}
+
+@keyframes tfl-page-out {
+  to {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+}
+
+@keyframes tfl-page-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+}
+
+/*
+ * Header ticker strip (components/TickerStrip.tsx). The track holds the list twice, so
+ * sliding it by half its width loops seamlessly. Hover pauses it so a price can be read.
+ */
+.ticker-track {
+  animation: tfl-ticker-scroll 60s linear infinite;
+}
+
+.ticker-track:hover {
+  animation-play-state: paused;
+}
+
+@keyframes tfl-ticker-scroll {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-50%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ticker-track {
     animation: none;
   }
 }

@@ -486,3 +486,40 @@ func TestLegacyNewKlineCacheConstructorStillBuilds(t *testing.T) {
 			got, binance.DefaultKlineCacheMaxEntries)
 	}
 }
+
+// The futures cache lives under its own prefix: the same symbol and timeframe on the two
+// markets are different series, and neither market's order list may evict the other's.
+func TestKlineCacheKeyPrefixSeparatesMarkets(t *testing.T) {
+	client := testRedis(t)
+	lastClose := int64(1_700_000_000_000)
+	clock := &fixedClock{now: time.UnixMilli(lastClose + 10*60*1000)}
+	ctx := context.Background()
+
+	spot := binance.NewKlineCache(client, nil, clock.Now)
+	futures := binance.NewKlineCacheWithOptions(binance.KlineCacheOptions{
+		Redis: client, Now: clock.Now, KeyPrefix: binance.FuturesKlineCacheKeyPrefix,
+	})
+
+	futures.Put(ctx, "BTCUSDT", indicators.TF1h, hourlyCandles(lastClose, 3))
+	if _, ok := spot.Get(ctx, "BTCUSDT", indicators.TF1h); ok {
+		t.Fatal("the spot cache served a futures series")
+	}
+	if got, ok := futures.Get(ctx, "BTCUSDT", indicators.TF1h); !ok || len(got) != 3 {
+		t.Fatalf("futures Get = %d candles, %v", len(got), ok)
+	}
+
+	tests := []struct {
+		key  string
+		want int64
+	}{
+		{"binance:fapi:klines:BTCUSDT:1h", 1},
+		{"binance:fapi:klines:order", 1},
+		{"binance:klines:BTCUSDT:1h", 0},
+		{"binance:klines:order", 0},
+	}
+	for _, tt := range tests {
+		if got := client.Exists(ctx, tt.key).Val(); got != tt.want {
+			t.Errorf("EXISTS %s = %d, want %d", tt.key, got, tt.want)
+		}
+	}
+}

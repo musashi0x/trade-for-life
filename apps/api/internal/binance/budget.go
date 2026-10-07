@@ -33,10 +33,10 @@ const (
 	Ticker24hAllWeight = 80
 )
 
-const (
-	windowKey  = "binance:weight:window"
-	backoffKey = "binance:weight:backoff_until"
-)
+// DefaultBudgetKeyPrefix names the spot budget's Redis keys. Binance counts weight per API
+// family — spot and USDⓈ-M futures each have their own allowance per IP — so a second family
+// gets its own prefix, and a futures refresh can never spend weight the spot kline sweep needs.
+const DefaultBudgetKeyPrefix = "binance:weight"
 
 // ErrWeightExceedsCeiling means the request could never run: even an empty window has no
 // room for it. Waiting would block forever, so this is returned rather than retried.
@@ -135,13 +135,16 @@ type State struct {
 // parallelism would still burst past the ceiling in the gap between reserving and
 // accounting.
 type Budget struct {
-	redis   *redis.Client
-	ceiling int
-	window  time.Duration
-	slots   chan struct{}
-	logger  *slog.Logger
-	now     func() time.Time
-	sleep   func(context.Context, time.Duration) error
+	redis *redis.Client
+	// windowKey and backoffKey are this budget's Redis keys, derived from its key prefix.
+	windowKey  string
+	backoffKey string
+	ceiling    int
+	window     time.Duration
+	slots      chan struct{}
+	logger     *slog.Logger
+	now        func() time.Time
+	sleep      func(context.Context, time.Duration) error
 
 	inFlight atomic.Int64
 	nonce    string
@@ -163,6 +166,8 @@ type Budget struct {
 
 // BudgetOptions configures a Budget. Zero values take the documented defaults.
 type BudgetOptions struct {
+	// KeyPrefix names the Redis keys. Empty means DefaultBudgetKeyPrefix, the spot budget.
+	KeyPrefix     string
 	Ceiling       int
 	Window        time.Duration
 	MaxConcurrent int
@@ -173,6 +178,9 @@ type BudgetOptions struct {
 
 // NewBudget builds a shared budget over the given Redis client.
 func NewBudget(client *redis.Client, opts BudgetOptions) *Budget {
+	if opts.KeyPrefix == "" {
+		opts.KeyPrefix = DefaultBudgetKeyPrefix
+	}
 	if opts.Ceiling <= 0 {
 		opts.Ceiling = WeightSafetyCeiling
 	}
@@ -196,15 +204,17 @@ func NewBudget(client *redis.Client, opts BudgetOptions) *Budget {
 	_, _ = rand.Read(buf)
 
 	return &Budget{
-		redis:    client,
-		ceiling:  opts.Ceiling,
-		window:   opts.Window,
-		slots:    make(chan struct{}, opts.MaxConcurrent),
-		logger:   opts.Logger,
-		now:      opts.Now,
-		sleep:    opts.Sleep,
-		nonce:    hex.EncodeToString(buf),
-		fallback: newLocalWindow(opts.Window),
+		redis:      client,
+		windowKey:  opts.KeyPrefix + ":window",
+		backoffKey: opts.KeyPrefix + ":backoff_until",
+		ceiling:    opts.Ceiling,
+		window:     opts.Window,
+		slots:      make(chan struct{}, opts.MaxConcurrent),
+		logger:     opts.Logger,
+		now:        opts.Now,
+		sleep:      opts.Sleep,
+		nonce:      hex.EncodeToString(buf),
+		fallback:   newLocalWindow(opts.Window),
 	}
 }
 
@@ -286,7 +296,7 @@ func (b *Budget) tryReserve(ctx context.Context, weight int) (granted bool, wait
 		member := fmt.Sprintf("%s-%d:%d", b.nonce, b.counter.Add(1), weight)
 
 		result, redisErr := acquireScript.Run(ctx, b.redis,
-			[]string{windowKey, backoffKey},
+			[]string{b.windowKey, b.backoffKey},
 			now, weight, b.ceiling, b.window.Milliseconds(), member,
 		).Int64Slice()
 
@@ -356,7 +366,7 @@ func (b *Budget) Backoff(ctx context.Context, d time.Duration) {
 		return
 	}
 	if err := backoffScript.Run(ctx, b.redis,
-		[]string{backoffKey}, now.UnixMilli(), until.UnixMilli(),
+		[]string{b.backoffKey}, now.UnixMilli(), until.UnixMilli(),
 	).Err(); err != nil && ctx.Err() == nil {
 		logging.FromContext(ctx).Warn("failed to publish the shared backoff",
 			slog.String("error", err.Error()),
@@ -406,7 +416,7 @@ func (b *Budget) State(ctx context.Context) State {
 	}
 
 	now := b.now().UnixMilli()
-	entries, err := b.redis.ZRangeByScore(ctx, windowKey, &redis.ZRangeBy{
+	entries, err := b.redis.ZRangeByScore(ctx, b.windowKey, &redis.ZRangeBy{
 		Min: fmt.Sprintf("%d", now-b.window.Milliseconds()),
 		Max: "+inf",
 	}).Result()
@@ -421,7 +431,7 @@ func (b *Budget) State(ctx context.Context) State {
 	}
 	state.UsedWeight = used
 
-	if raw, err := b.redis.Get(ctx, backoffKey).Int64(); err == nil && raw > now {
+	if raw, err := b.redis.Get(ctx, b.backoffKey).Int64(); err == nil && raw > now {
 		state.BackoffUntil = raw
 	}
 

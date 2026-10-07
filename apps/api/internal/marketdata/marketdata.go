@@ -38,6 +38,12 @@ type Store interface {
 	EligibleAmong(ctx context.Context, symbols []string) (map[string]struct{}, error)
 }
 
+// KlineFetcher fetches a closed-candle series upstream: *binance.Client for spot,
+// *binance.FuturesClient for perpetuals.
+type KlineFetcher interface {
+	FetchKlines(ctx context.Context, symbol string, timeframe indicators.Timeframe) ([]indicators.Candle, error)
+}
+
 // Options configures the handlers.
 type Options struct {
 	Store  Store
@@ -52,11 +58,14 @@ type Options struct {
 
 // Handlers serves the public market-data endpoints.
 type Handlers struct {
-	store  Store
-	cache  *binance.KlineCache
-	client *binance.Client
-	budget *binance.Budget
-	logger *slog.Logger
+	store Store
+	// isEligible decides whether a cache miss may become an upstream request. It is the
+	// store's IsEligible for spot and the futures universe's for FuturesKlines.
+	isEligible func(ctx context.Context, symbol string) (bool, error)
+	cache      *binance.KlineCache
+	client     KlineFetcher
+	budget     *binance.Budget
+	logger     *slog.Logger
 
 	// fetches collapses concurrent misses for the same series into one upstream request.
 	// Without it, the hundred-clients-one-candle case becomes a hundred Binance requests
@@ -74,7 +83,7 @@ func New(opts Options) *Handlers {
 	if opts.BatchMissWait <= 0 {
 		opts.BatchMissWait = DefaultBatchMissWait
 	}
-	return &Handlers{
+	h := &Handlers{
 		store:         opts.Store,
 		cache:         opts.Cache,
 		client:        opts.Client,
@@ -82,6 +91,10 @@ func New(opts Options) *Handlers {
 		logger:        opts.Logger,
 		batchMissWait: opts.BatchMissWait,
 	}
+	if opts.Store != nil {
+		h.isEligible = opts.Store.IsEligible
+	}
+	return h
 }
 
 // Register mounts the endpoints on the versioned group.
@@ -167,7 +180,7 @@ func (h *Handlers) Klines(c echo.Context) error {
 	// Eligibility is checked only on a miss, so the common path costs no query. An unknown
 	// symbol is refused here rather than forwarded: turning an arbitrary request parameter
 	// into upstream weight is exactly what the shared budget cannot afford.
-	eligible, err := h.store.IsEligible(ctx, symbol)
+	eligible, err := h.isEligible(ctx, symbol)
 	if err != nil {
 		return httpx.Internal(err)
 	}

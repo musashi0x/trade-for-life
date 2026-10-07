@@ -12,11 +12,11 @@ export type SelectOption<T extends string> = {
  * Radix refuses an empty-string item value — it reserves `''` for "clear the selection", so
  * an `<Item value="">` throws. Several filters here legitimately have an "All / Both" choice
  * whose domain value is `''`, so it is swapped for this sentinel at the Radix boundary and
- * swapped back on the way out. Callers keep using `''`.
+ * swapped back on the way out. Callers keep using `''`. When no option is `''`, the empty
+ * value is passed through as Radix's own "nothing selected", which shows the placeholder.
  */
 const EMPTY = '__empty__';
 
-const toRadix = (value: string) => (value === '' ? EMPTY : value);
 const fromRadix = (value: string) => (value === EMPTY ? '' : value);
 
 function Chevron({ className }: { className?: string }) {
@@ -83,6 +83,7 @@ export function Select<T extends string>({
   placeholder,
   className,
   size = 'md',
+  variant = 'box',
   disabled,
 }: {
   value: T;
@@ -94,9 +95,30 @@ export function Select<T extends string>({
   /** Applied to the trigger, for width only — type scale belongs to `size`. */
   className?: string;
   size?: SelectSize;
+  /**
+   * `box` is the bordered field. `bare` is just the value and chevron in the surrounding text's
+   * font and colour, for a dropdown that sits in a row of tabs.
+   */
+  variant?: 'box' | 'bare';
   disabled?: boolean;
 }) {
   const sz = sizeClass[size];
+  const hasEmptyOption = options.some((o) => o.value === '');
+  const toRadix = (v: string) => (v === '' && hasEmptyOption ? EMPTY : v);
+  const triggerClass =
+    variant === 'bare'
+      ? [
+          'flex items-center gap-1 bg-transparent outline-none',
+          'focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]',
+          'disabled:cursor-not-allowed disabled:text-[var(--color-text-faint)]',
+        ]
+      : [
+          'flex items-center justify-between gap-1.5 rounded border border-[var(--color-border-subtle)]',
+          'bg-[var(--color-surface-raised)] hover:bg-[var(--color-surface-hover)]',
+          'focus:outline-none focus-visible:border-[var(--color-border-focus)]',
+          'disabled:cursor-not-allowed disabled:text-[var(--color-text-faint)]',
+          sz.trigger,
+        ];
 
   return (
     <SelectPrimitive.Root
@@ -106,17 +128,10 @@ export function Select<T extends string>({
     >
       <SelectPrimitive.Trigger
         aria-label={label}
-        className={[
-          'flex items-center justify-between gap-1.5 rounded border border-[var(--color-border-subtle)]',
-          'bg-[var(--color-surface-raised)] hover:bg-[var(--color-surface-hover)]',
-          'focus:outline-none focus-visible:border-[var(--color-border-focus)]',
-          'disabled:cursor-not-allowed disabled:text-[var(--color-text-faint)]',
-          sz.trigger,
-          className ?? '',
-        ].join(' ')}
+        className={[...triggerClass, className ?? ''].join(' ')}
       >
         <SelectPrimitive.Value placeholder={placeholder} />
-        <SelectPrimitive.Icon className="text-[var(--color-text-muted)]">
+        <SelectPrimitive.Icon className={variant === 'bare' ? '' : 'text-[var(--color-text-muted)]'}>
           <Chevron />
         </SelectPrimitive.Icon>
       </SelectPrimitive.Trigger>

@@ -412,6 +412,34 @@ describe('ScanEngine batched sweep', () => {
     engine.stop();
   });
 
+  // A cold start must not hold every row back until the whole market is fetched.
+  it('classifies the first chunk before fetching the rest of the universe', async () => {
+    const universe = Array.from({ length: 120 }, (_, i) => symbolInfo(`S${i}USDT`));
+    const series = Object.fromEntries(universe.map((s) => [s.symbol, ribbonFlipUp()]));
+    const { client, batches } = batchClient(series, universe);
+
+    let batchesAtFirstResult: number | null = null;
+    const engine = new ScanEngine({
+      client,
+      cache: new KlineCache(),
+      callbacks: {
+        onResult: () => {
+          batchesAtFirstResult ??= batches.length;
+        },
+        onProgress: () => {},
+        onCycleComplete: () => {},
+      },
+    });
+
+    engine.start({ ...settings, enabledTimeframes: TIMEFRAMES });
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(batchesAtFirstResult).toBe(TIMEFRAMES.length);
+    expect(batches).toHaveLength(TIMEFRAMES.length * 3);
+    expect(engine.getProgress().processed).toBe(120);
+    engine.stop();
+  });
+
   it('reads a symbol the batch could not serve through the single-series path', async () => {
     const universe = [symbolInfo('FORMUSDT'), symbolInfo('FLAKYUSDT')];
     const { client, singles } = batchClient(

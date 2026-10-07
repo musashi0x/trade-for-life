@@ -34,10 +34,19 @@ SELECT COUNT(*) FROM symbols WHERE eligible;
 SELECT price_change_percent_24h FROM symbols WHERE symbol = $1;
 
 -- name: UpsertSymbol :exec
+-- The trading rules are overwritten on every refresh, including with NULL: exchangeInfo is
+-- the source of truth, and a rule Binance stopped publishing must not linger as a stale
+-- value that paper trading would keep validating against.
 INSERT INTO symbols (
     symbol, base_asset, quote_asset, quote_volume_24h,
-    last_price, price_change_percent_24h, eligible, updated_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+    last_price, price_change_percent_24h, eligible,
+    tick_size, step_size, min_qty, max_qty, min_notional,
+    min_trailing_above_delta, max_trailing_above_delta,
+    min_trailing_below_delta, max_trailing_below_delta,
+    allow_trailing_stop, oco_allowed, updated_at
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, NOW()
+)
 ON CONFLICT (symbol) DO UPDATE SET
     base_asset               = EXCLUDED.base_asset,
     quote_asset              = EXCLUDED.quote_asset,
@@ -45,10 +54,38 @@ ON CONFLICT (symbol) DO UPDATE SET
     last_price               = EXCLUDED.last_price,
     price_change_percent_24h = EXCLUDED.price_change_percent_24h,
     eligible                 = EXCLUDED.eligible,
+    tick_size                = EXCLUDED.tick_size,
+    step_size                = EXCLUDED.step_size,
+    min_qty                  = EXCLUDED.min_qty,
+    max_qty                  = EXCLUDED.max_qty,
+    min_notional             = EXCLUDED.min_notional,
+    min_trailing_above_delta = EXCLUDED.min_trailing_above_delta,
+    max_trailing_above_delta = EXCLUDED.max_trailing_above_delta,
+    min_trailing_below_delta = EXCLUDED.min_trailing_below_delta,
+    max_trailing_below_delta = EXCLUDED.max_trailing_below_delta,
+    allow_trailing_stop      = EXCLUDED.allow_trailing_stop,
+    oco_allowed              = EXCLUDED.oco_allowed,
     updated_at               = NOW();
 
 -- Delisted pairs are marked ineligible rather than deleted, so historical alerts that
 -- reference them still resolve.
--- name: MarkSymbolsIneligible :exec
+--
+-- Only rows still eligible are touched, so RETURNING names exactly the symbols this refresh
+-- retired rather than every pair ever delisted. Paper trading cancels open orders on those.
+-- name: MarkSymbolsIneligible :many
 UPDATE symbols SET eligible = FALSE, updated_at = NOW()
-WHERE symbol <> ALL($1::TEXT[]);
+WHERE eligible
+  AND symbol <> ALL($1::TEXT[])
+RETURNING symbol;
+
+-- name: GetTradableSymbol :one
+-- What paper trading needs to validate an order on one symbol. Ineligible and filterless
+-- rows are returned rather than filtered out, so the caller can tell "no such symbol" from
+-- "not tradable right now".
+SELECT symbol, base_asset, quote_asset, eligible,
+       tick_size, step_size, min_qty, max_qty, min_notional,
+       min_trailing_above_delta, max_trailing_above_delta,
+       min_trailing_below_delta, max_trailing_below_delta,
+       allow_trailing_stop, oco_allowed
+FROM symbols
+WHERE symbol = $1;

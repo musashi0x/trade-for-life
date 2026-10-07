@@ -6,15 +6,20 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/shopspring/decimal"
+
 	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/news"
 )
 
 // Environment names the deployment context. It gates behaviour that should differ between
@@ -55,6 +60,31 @@ const (
 // worse thing to have to explain than one rule for everybody.
 const DefaultAlertRetentionDays = 30
 
+// DefaultSignalRetention is how long a market signal stays in the public feed. Thirty days
+// for the reason alerts use the same window: a crossover from two months ago describes a
+// market that has since moved, and the feed is for reading what happened recently.
+const DefaultSignalRetention = 30 * 24 * time.Hour
+
+// KnownSignalKinds are the names SIGNAL_KINDS accepts: the signal kinds the worker can detect
+// beyond the crossover, which has its own flag. They are spelled out here because this package
+// stays free of the detectors' dependencies; signaldetect's tests fail if the two lists drift.
+var KnownSignalKinds = []string{"RVOL_SPIKE", "DONCHIAN_BREAKOUT", "SQUEEZE_BREAKOUT"}
+
+// MinSignalRetention is the shortest SIGNALS_RETENTION accepted. Anything shorter would
+// delete a 1d crossover before the next 1d candle closes, which is a misread unit rather
+// than a deliberate choice.
+const MinSignalRetention = 24 * time.Hour
+
+// News feed defaults and floors. A poll interval under a minute would be impolite to the
+// sources for no gain: none of them publishes that often, and the feeds advertise a 5 minute
+// TTL.
+const (
+	DefaultNewsPollInterval = 5 * time.Minute
+	MinNewsPollInterval     = time.Minute
+	DefaultNewsRetention    = 30 * 24 * time.Hour
+	MinNewsRetention        = 24 * time.Hour
+)
+
 // RecommendedWatchlistRetention is the production value for WATCHLIST_RETENTION.
 //
 // It is not a default. Watchlist rows are data the user put there deliberately, so a
@@ -63,6 +93,49 @@ const DefaultAlertRetentionDays = 30
 // that a list curated last weekend is still there, short enough that a symbol added once and
 // forgotten stops costing a stream subscription.
 const RecommendedWatchlistRetention = 7 * 24 * time.Hour
+
+// Paper trading defaults. Fees match Binance's base spot tier (0.1% maker and taker) so a
+// result on paper is comparable to what the same trades would have cost without a BNB
+// discount. Slippage pads the gap between the sampled last price and the price a real market
+// order would get from the book; five basis points is about the spread of a liquid USDT pair.
+const (
+	DefaultPaperStartingBalance = "10000"
+	DefaultPaperFeeRate         = "0.001"
+	DefaultPaperSlippageBps     = 5
+	DefaultPaperPriceStaleAfter = 10 * time.Second
+	DefaultPaperMaxOpenOrders   = 50
+	// Virtual top-up limits: the most one request may add, and the most an account may hold
+	// in starting balance plus net deposits. Both are in USDT.
+	DefaultPaperTopupMax   = "100000"
+	DefaultPaperBalanceCap = "1000000"
+)
+
+// Paper futures defaults. Fees match Binance's base USDⓈ-M tier (0.02% maker, 0.05% taker),
+// and 20× is the leverage Binance gives a symbol nobody has set. The leverage ceiling only
+// catches a typo: every symbol's own bracket caps leverage again, lower, when an order is
+// placed.
+const (
+	DefaultPaperFuturesMakerFee = "0.0002"
+	DefaultPaperFuturesTakerFee = "0.0005"
+	DefaultPaperFuturesLeverage = 20
+	MaxPaperFuturesLeverage     = 200
+)
+
+// Live market stream defaults.
+//
+// The symbol cap bounds what the worker's focus connections carry: seven streams a symbol
+// (book, trades, five candle intervals), so 25 symbols is 175 streams on the spot socket.
+// MaxMarketStreamSymbols keeps 7×N under Binance's 1024-stream connection limit with room
+// to spare. The futures stream (paper futures on) applies the same cap to its own symbols,
+// split over two sockets: 1×N on fstream's public path (the book) and 6×N on its market
+// path (trades and candles). The per-caller cap is a workspace in a few tabs; the per-replica ceiling bounds
+// the goroutines and buffers one API process will hold for open streams.
+const (
+	DefaultMarketStreamMaxSymbols   = 25
+	MaxMarketStreamSymbols          = 100
+	DefaultMarketStreamMaxPerCaller = 4
+	DefaultMarketStreamMaxStreams   = 1000
+)
 
 // Config is the fully validated configuration for either binary.
 type Config struct {
@@ -158,6 +231,72 @@ type Config struct {
 	// how a rollout verifies the detection rate against the live market before any user
 	// receives a notification.
 	CrossoverEnabled bool
+
+	// SignalsEnabled gates the public signals feed in both binaries: the worker records each
+	// confirmed crossover and sweeps old ones, and the API mounts GET /v1/signals. Signals
+	// come from the crossover producer, so the worker refuses to start with this on and
+	// CrossoverEnabled off (see CheckWorker); the API does not read CrossoverEnabled.
+	SignalsEnabled bool
+	// SignalKinds are the detector kinds the worker runs and records, from SIGNAL_KINDS.
+	// Empty means none, which is the unchanged behaviour. The API does not read it: it serves
+	// whatever kinds are stored.
+	SignalKinds []string
+	// SignalRetention is how long a recorded signal stays before the worker's sweep deletes
+	// it.
+	SignalRetention time.Duration
+
+	// NewsEnabled gates the news feed in both binaries: the worker polls the sources and the
+	// API mounts GET /v1/news. NewsSources, NewsPollInterval and NewsRetention are read by the
+	// worker only; the API serves whatever is stored.
+	NewsEnabled      bool
+	NewsSources      []string
+	NewsPollInterval time.Duration
+	NewsRetention    time.Duration
+
+	// PaperTradingEnabled gates simulated trading in both binaries. Off, the API does not
+	// mount /v1/paper and the worker builds neither the price feed nor the matcher, so the
+	// feature costs nothing until a deployment opts in.
+	//
+	// The remaining Paper* settings are server policy, never client input: a fee or slippage
+	// a caller could choose would make every result on paper meaningless.
+	PaperTradingEnabled  bool
+	PaperStartingBalance decimal.Decimal
+	PaperMakerFee        decimal.Decimal
+	PaperTakerFee        decimal.Decimal
+	PaperSlippageBps     int
+	// PaperPriceStaleAfter is how old a sampled price may be before a market order refuses to
+	// fill against it.
+	PaperPriceStaleAfter time.Duration
+	PaperMaxOpenOrders   int
+	// PaperTopupMax is the largest single virtual deposit. PaperBalanceCap bounds starting
+	// balance plus net deposits for one reset epoch. The cap is on what was put in, not on
+	// equity, so it needs no prices and losing money first cannot raise the allowance.
+	PaperTopupMax   decimal.Decimal
+	PaperBalanceCap decimal.Decimal
+
+	// PaperFuturesEnabled gates simulated USDⓈ-M futures in both binaries. Off, the API does
+	// not mount /v1/paper/futures or /v1/futures and the worker opens no futures connection.
+	// It requires PaperTradingEnabled: the futures wallet is funded from the spot paper
+	// account and shares its reset epoch.
+	//
+	// The fees and the default leverage are server policy, never client input.
+	PaperFuturesEnabled         bool
+	PaperFuturesMakerFee        decimal.Decimal
+	PaperFuturesTakerFee        decimal.Decimal
+	PaperFuturesDefaultLeverage int
+
+	// MarketStreamEnabled gates the live market stream in both binaries: the worker's focus
+	// connection (depth, trades, forming candles for viewed symbols) and the API's
+	// `/v1/market/stream` route. It also starts the mini-ticker feed, which the 24h ticker
+	// reads, when paper trading is off.
+	//
+	// MarketStreamMaxSymbols caps how many symbols the worker focuses at once (worker only).
+	// MarketStreamMaxPerCaller and MarketStreamMaxStreams cap concurrent streams per caller
+	// and per API replica (API only). Both caps are process-local, like the rate limiters.
+	MarketStreamEnabled      bool
+	MarketStreamMaxSymbols   int
+	MarketStreamMaxPerCaller int
+	MarketStreamMaxStreams   int
 }
 
 // AuthEnabled reports whether the authenticated endpoints can be served.
@@ -165,6 +304,25 @@ func (c *Config) AuthEnabled() bool { return c.ClerkSecretKey != "" }
 
 // IsProduction reports whether the process is running in a deployed environment.
 func (c *Config) IsProduction() bool { return c.Env == Production }
+
+// CheckWorker reports settings that are valid on their own but contradictory in the worker.
+//
+// It is separate from Load because the API shares the config but not the producer: the API
+// never reads CROSSOVER_ENABLED, so a deployment should not have to set it there for the API
+// to start.
+func (c *Config) CheckWorker() error {
+	if len(c.SignalKinds) > 0 && !c.SignalsEnabled {
+		// Kinds are recorded into the feed. With the feed off the worker would start
+		// cleanly and run detectors whose output goes nowhere.
+		return errors.New("SIGNAL_KINDS names a kind but SIGNALS_ENABLED=false in the worker")
+	}
+	if c.SignalsEnabled && !c.CrossoverEnabled && len(c.SignalKinds) == 0 {
+		// The feed is recorded from the crossover producer or from a named kind. With
+		// neither the worker would start cleanly and the feed would stay empty forever.
+		return errors.New("SIGNALS_ENABLED=true requires CROSSOVER_ENABLED=true or SIGNAL_KINDS in the worker")
+	}
+	return nil
+}
 
 // String renders the config for logging with the connection strings redacted.
 //
@@ -207,6 +365,30 @@ func (c *Config) LogValue() slog.Value {
 		slog.String("telegram_bot_username", c.TelegramBotUsername),
 		slog.Int("telegram_dispatch_rate_per_sec", c.TelegramDispatchRatePerSecond),
 		slog.Bool("crossover_enabled", c.CrossoverEnabled),
+		slog.Bool("signals_enabled", c.SignalsEnabled),
+		slog.Any("signal_kinds", c.SignalKinds),
+		slog.Int64("signal_retention_hours", int64(c.SignalRetention/time.Hour)),
+		slog.Bool("news_enabled", c.NewsEnabled),
+		slog.Any("news_sources", c.NewsSources),
+		slog.Int64("news_poll_interval_s", int64(c.NewsPollInterval/time.Second)),
+		slog.Int64("news_retention_hours", int64(c.NewsRetention/time.Hour)),
+		slog.Bool("paper_trading_enabled", c.PaperTradingEnabled),
+		slog.String("paper_starting_balance", c.PaperStartingBalance.String()),
+		slog.String("paper_maker_fee", c.PaperMakerFee.String()),
+		slog.String("paper_taker_fee", c.PaperTakerFee.String()),
+		slog.Int("paper_slippage_bps", c.PaperSlippageBps),
+		slog.Int64("paper_price_stale_after_ms", c.PaperPriceStaleAfter.Milliseconds()),
+		slog.Int("paper_max_open_orders", c.PaperMaxOpenOrders),
+		slog.String("paper_topup_max", c.PaperTopupMax.String()),
+		slog.String("paper_balance_cap", c.PaperBalanceCap.String()),
+		slog.Bool("paper_futures_enabled", c.PaperFuturesEnabled),
+		slog.String("paper_futures_maker_fee", c.PaperFuturesMakerFee.String()),
+		slog.String("paper_futures_taker_fee", c.PaperFuturesTakerFee.String()),
+		slog.Int("paper_futures_default_leverage", c.PaperFuturesDefaultLeverage),
+		slog.Bool("market_stream_enabled", c.MarketStreamEnabled),
+		slog.Int("market_stream_max_symbols", c.MarketStreamMaxSymbols),
+		slog.Int("market_stream_max_per_caller", c.MarketStreamMaxPerCaller),
+		slog.Int("market_stream_max_streams", c.MarketStreamMaxStreams),
 	)
 }
 
@@ -341,6 +523,158 @@ func Load(service string) (*Config, error) {
 	// deployment opts in. It is read by cmd/worker only; the API and the dispatcher ignore
 	// it.
 	cfg.CrossoverEnabled = strings.EqualFold(os.Getenv("CROSSOVER_ENABLED"), "true")
+
+	// Signals default off. The retention window is validated even with the flag off, so a
+	// bad value surfaces at deploy time rather than the day the flag is flipped.
+	cfg.SignalsEnabled = strings.EqualFold(os.Getenv("SIGNALS_ENABLED"), "true")
+	cfg.SignalRetention, err = optionalDuration("SIGNALS_RETENTION")
+	switch {
+	case err != nil:
+		problems = append(problems, err.Error())
+	case cfg.SignalRetention == 0:
+		cfg.SignalRetention = DefaultSignalRetention
+	case cfg.SignalRetention < MinSignalRetention:
+		problems = append(problems, fmt.Sprintf(
+			"SIGNALS_RETENTION must be at least %s, got %s", MinSignalRetention, cfg.SignalRetention))
+	}
+
+	// Signal kinds default to none. The names are validated even with the feed off, so a typo
+	// surfaces at deploy time; naming a kind with the feed off is CheckWorker's refusal, since
+	// only the worker reads it.
+	cfg.SignalKinds, err = signalKinds()
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+
+	// News feed. Like signals, the settings are validated with the flag off so a typo in
+	// NEWS_SOURCES surfaces at deploy time.
+	cfg.NewsEnabled = strings.EqualFold(os.Getenv("NEWS_ENABLED"), "true")
+	cfg.NewsSources, err = newsSources(cfg.NewsEnabled)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+	cfg.NewsPollInterval, err = durationAtLeast("NEWS_POLL_INTERVAL", DefaultNewsPollInterval, MinNewsPollInterval)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+	cfg.NewsRetention, err = durationAtLeast("NEWS_RETENTION", DefaultNewsRetention, MinNewsRetention)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+
+	// Paper trading. Every setting has a working default, and the values are validated even
+	// with the flag off so a bad setting surfaces at deploy time rather than the day the flag
+	// is flipped.
+	cfg.PaperTradingEnabled = strings.EqualFold(os.Getenv("PAPER_TRADING_ENABLED"), "true")
+
+	cfg.PaperStartingBalance, err = decimalInRange(
+		"PAPER_STARTING_BALANCE", DefaultPaperStartingBalance, decimal.Zero, false, decimal.New(1, 12))
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+
+	// A fee is a fraction, so 0.1% is written 0.001. The 5% ceiling exists to catch someone
+	// writing the percentage instead, which would otherwise quietly charge 10% per trade.
+	maxFee := decimal.RequireFromString("0.05")
+	cfg.PaperMakerFee, err = decimalInRange("PAPER_MAKER_FEE", DefaultPaperFeeRate, decimal.Zero, true, maxFee)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+	cfg.PaperTakerFee, err = decimalInRange("PAPER_TAKER_FEE", DefaultPaperFeeRate, decimal.Zero, true, maxFee)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+
+	cfg.PaperSlippageBps, err = intInRange("PAPER_SLIPPAGE_BPS", DefaultPaperSlippageBps, 0, 1000)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+
+	cfg.PaperPriceStaleAfter, err = optionalDuration("PAPER_PRICE_STALE_AFTER")
+	switch {
+	case err != nil:
+		problems = append(problems, err.Error())
+	case cfg.PaperPriceStaleAfter == 0:
+		cfg.PaperPriceStaleAfter = DefaultPaperPriceStaleAfter
+	}
+
+	cfg.PaperMaxOpenOrders, err = positiveInt("PAPER_MAX_OPEN_ORDERS", DefaultPaperMaxOpenOrders)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+
+	// Top-up limits. They share the starting balance's ceiling, which is far inside what
+	// NUMERIC(38,18) holds. The cross-checks run only when every value parsed: against the
+	// zero a failed parse leaves behind, they would add a second, misleading complaint.
+	topupMaxOK, balanceCapOK := true, true
+	cfg.PaperTopupMax, err = decimalInRange(
+		"PAPER_TOPUP_MAX", DefaultPaperTopupMax, decimal.Zero, false, decimal.New(1, 12))
+	if err != nil {
+		topupMaxOK = false
+		problems = append(problems, err.Error())
+	}
+	cfg.PaperBalanceCap, err = decimalInRange(
+		"PAPER_BALANCE_CAP", DefaultPaperBalanceCap, decimal.Zero, false, decimal.New(1, 12))
+	if err != nil {
+		balanceCapOK = false
+		problems = append(problems, err.Error())
+	}
+	if balanceCapOK {
+		if topupMaxOK && cfg.PaperTopupMax.GreaterThan(cfg.PaperBalanceCap) {
+			problems = append(problems, fmt.Sprintf(
+				"PAPER_TOPUP_MAX (%s) must not exceed PAPER_BALANCE_CAP (%s)",
+				cfg.PaperTopupMax, cfg.PaperBalanceCap))
+		}
+		// An account that starts at or over the cap could never be topped up, and a reset
+		// would restore it to a state the cap already forbids.
+		if !cfg.PaperStartingBalance.IsZero() && cfg.PaperStartingBalance.GreaterThanOrEqual(cfg.PaperBalanceCap) {
+			problems = append(problems, fmt.Sprintf(
+				"PAPER_STARTING_BALANCE (%s) must be below PAPER_BALANCE_CAP (%s)",
+				cfg.PaperStartingBalance, cfg.PaperBalanceCap))
+		}
+	}
+
+	// Paper futures. Validated even with the flag off, like paper trading. The flag cannot be
+	// on without paper trading in either binary: the API would mount transfers into a spot
+	// account it does not serve, and the worker would liquidate positions nobody can see.
+	cfg.PaperFuturesEnabled = strings.EqualFold(os.Getenv("PAPER_FUTURES_ENABLED"), "true")
+	if cfg.PaperFuturesEnabled && !cfg.PaperTradingEnabled {
+		problems = append(problems, "PAPER_FUTURES_ENABLED=true requires PAPER_TRADING_ENABLED=true")
+	}
+	cfg.PaperFuturesMakerFee, err = decimalInRange(
+		"PAPER_FUTURES_MAKER_FEE", DefaultPaperFuturesMakerFee, decimal.Zero, true, maxFee)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+	cfg.PaperFuturesTakerFee, err = decimalInRange(
+		"PAPER_FUTURES_TAKER_FEE", DefaultPaperFuturesTakerFee, decimal.Zero, true, maxFee)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+	cfg.PaperFuturesDefaultLeverage, err = intInRange(
+		"PAPER_FUTURES_DEFAULT_LEVERAGE", DefaultPaperFuturesLeverage, 1, MaxPaperFuturesLeverage)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+
+	// Live market stream. Off by default; the caps are validated even with the flag off so a
+	// bad value surfaces at deploy time rather than the day the flag is flipped.
+	cfg.MarketStreamEnabled = strings.EqualFold(os.Getenv("MARKET_STREAM_ENABLED"), "true")
+	cfg.MarketStreamMaxSymbols, err = intInRange(
+		"MARKET_STREAM_MAX_SYMBOLS", DefaultMarketStreamMaxSymbols, 1, MaxMarketStreamSymbols)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+	cfg.MarketStreamMaxPerCaller, err = positiveInt(
+		"MARKET_STREAM_MAX_PER_CALLER", DefaultMarketStreamMaxPerCaller)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+	cfg.MarketStreamMaxStreams, err = positiveInt(
+		"MARKET_STREAM_MAX_STREAMS", DefaultMarketStreamMaxStreams)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
 
 	cfg.ClerkSecretKey = os.Getenv("CLERK_SECRET_KEY")
 	cfg.ClerkAuthorizedParties = csvList("CLERK_AUTHORIZED_PARTIES")
@@ -487,6 +821,78 @@ func positiveInt(key string, fallback int) (int, error) {
 // Zero is a meaningful value for the settings that use this — it is how a window is turned
 // off — so only an unparseable or negative value is a problem. A negative window would mean
 // a cutoff in the future, which is "delete everything".
+// durationAtLeast reads an optional Go duration, defaulting when unset and refusing values
+// below minimum.
+func durationAtLeast(key string, fallback, minimum time.Duration) (time.Duration, error) {
+	value, err := optionalDuration(key)
+	switch {
+	case err != nil:
+		return 0, err
+	case value == 0:
+		return fallback, nil
+	case value < minimum:
+		return 0, fmt.Errorf("%s must be at least %s, got %s", key, minimum, value)
+	}
+	return value, nil
+}
+
+// newsSources reads NEWS_SOURCES: a comma list of known source ids, defaulting to all of
+// them. An empty list is refused while news is enabled, since the feed would never fill.
+// signalKinds parses SIGNAL_KINDS: trimmed, case-insensitive, de-duplicated, in the order
+// named. Unset or empty is no kinds. An unknown name is an error naming the variable and the
+// name, so a typo cannot silently leave a detector off.
+func signalKinds() ([]string, error) {
+	var kinds, unknown []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(os.Getenv("SIGNAL_KINDS"), ",") {
+		kind := strings.ToUpper(strings.TrimSpace(part))
+		if kind == "" || seen[kind] {
+			continue
+		}
+		seen[kind] = true
+		if !slices.Contains(KnownSignalKinds, kind) {
+			unknown = append(unknown, kind)
+			continue
+		}
+		kinds = append(kinds, kind)
+	}
+	if len(unknown) > 0 {
+		return nil, fmt.Errorf("SIGNAL_KINDS has unknown kind(s) %s; known: %s",
+			strings.Join(unknown, ", "), strings.Join(KnownSignalKinds, ", "))
+	}
+	return kinds, nil
+}
+
+func newsSources(enabled bool) ([]string, error) {
+	raw, set := os.LookupEnv("NEWS_SOURCES")
+	if !set {
+		return append([]string(nil), news.SourceIDs...), nil
+	}
+	var sources []string
+	var unknown []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		id := strings.ToLower(strings.TrimSpace(part))
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if !news.IsKnownSource(id) {
+			unknown = append(unknown, id)
+			continue
+		}
+		sources = append(sources, id)
+	}
+	if len(unknown) > 0 {
+		return nil, fmt.Errorf("NEWS_SOURCES has unknown source(s) %s; known: %s",
+			strings.Join(unknown, ", "), strings.Join(news.SourceIDs, ", "))
+	}
+	if enabled && len(sources) == 0 {
+		return nil, errors.New("NEWS_SOURCES is empty while NEWS_ENABLED=true")
+	}
+	return sources, nil
+}
+
 func optionalDuration(key string) (time.Duration, error) {
 	raw := os.Getenv(key)
 	if raw == "" {
@@ -498,6 +904,41 @@ func optionalDuration(key string) (time.Duration, error) {
 	}
 	if value < 0 {
 		return 0, fmt.Errorf("%s must not be negative, got %q", key, raw)
+	}
+	return value, nil
+}
+
+// decimalInRange reads an optional decimal bounded below by min (inclusive when
+// minInclusive) and above by max (inclusive).
+func decimalInRange(
+	key, fallback string, minimum decimal.Decimal, minInclusive bool, maximum decimal.Decimal,
+) (decimal.Decimal, error) {
+	raw := getenvDefault(key, fallback)
+	value, err := decimal.NewFromString(strings.TrimSpace(raw))
+	if err != nil {
+		return decimal.Zero, fmt.Errorf("%s must be a decimal number, got %q", key, raw)
+	}
+	belowMin := value.LessThan(minimum) || (!minInclusive && value.Equal(minimum))
+	if belowMin || value.GreaterThan(maximum) {
+		bound := ">"
+		if minInclusive {
+			bound = ">="
+		}
+		return decimal.Zero, fmt.Errorf("%s must be %s %s and <= %s, got %q", key, bound, minimum, maximum, raw)
+	}
+	return value, nil
+}
+
+// intInRange reads an optional integer within [minimum, maximum]. Unlike positiveInt it
+// accepts zero when the range does, because zero slippage is a legitimate setting.
+func intInRange(key string, fallback, minimum, maximum int) (int, error) {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < minimum || value > maximum {
+		return 0, fmt.Errorf("%s must be an integer between %d and %d, got %q", key, minimum, maximum, raw)
 	}
 	return value, nil
 }

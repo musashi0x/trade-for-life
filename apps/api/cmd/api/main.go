@@ -31,7 +31,12 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/marketdata"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/marketstream"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/newsapi"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/paperapi"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/prices"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/scanapi"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/signalapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store/dbgen"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/telegram"
@@ -122,6 +127,38 @@ func run() error {
 			Degraded: budget.Degraded,
 		},
 	)
+	// One price store serves both the readiness detail and the paper endpoints. It is only
+	// built when the feature is on, so a deployment with the flag off carries no trace of it.
+	// The worker runs the mini-ticker feed when either flag is on, so the 24h ticker hash
+	// the header strip reads exists under the same condition.
+	priceFeedRunning := cfg.PaperTradingEnabled || cfg.MarketStreamEnabled
+	var priceStore *prices.Store
+	if priceFeedRunning {
+		priceStore = prices.NewStore(redis.Client, time.Now)
+	}
+	if cfg.PaperTradingEnabled {
+		checker.WithDegradations(priceFeedDegradation(priceStore, cfg.PaperPriceStaleAfter))
+	}
+	// Paper futures reads the worker's futures hashes. Built once and shared by the public
+	// premium-index route and the authenticated routes; absent while the flag is off, so both
+	// answer 404 and the readiness probe carries no futures line.
+	var futuresHandlers *paperapi.FuturesHandlers
+	if cfg.PaperFuturesEnabled {
+		futuresPrices := prices.NewFuturesStore(redis.Client, time.Now)
+		checker.WithDegradations(health.Degradation{
+			Name: prices.DegradationFuturesPriceFeed,
+			DegradedContext: func(ctx context.Context) bool {
+				return futuresPrices.FeedDegraded(ctx, cfg.PaperPriceStaleAfter)
+			},
+		})
+		futuresHandlers = paperapi.NewFutures(paperapi.FuturesOptions{
+			Store:     store.NewPaperFuturesStore(db),
+			Prices:    futuresPrices,
+			Publisher: paperapi.NewFuturesBusPublisher(redis.Client),
+			Config:    paperapi.FuturesConfigFrom(cfg),
+			Logger:    logger,
+		})
+	}
 	checker.Register(e)
 
 	v1 := httpx.V1(e)
@@ -182,6 +219,90 @@ func run() error {
 		Store:  store.NewScanStore(db),
 		Logger: logger,
 	}).Register(public)
+
+	// The signals feed. Public for the screener's reason: one recorded set served to
+	// everyone. Not mounted when the flag is off, so the 404 tells the page the feature is
+	// disabled rather than empty.
+	if cfg.SignalsEnabled {
+		signalapi.New(signalapi.Options{
+			Store:  store.NewSignalStore(db),
+			Logger: logger,
+		}).Register(public)
+	}
+
+	// The news feed, on the same terms as signals: public, and absent while the flag is off.
+	if cfg.NewsEnabled {
+		newsapi.New(newsapi.Options{
+			Store:  store.NewNewsStore(db),
+			Logger: logger,
+		}).Register(public)
+	}
+
+	// The futures premium index (mark, index, funding) and the perpetuals' candle series are
+	// public for the screener's reason. The klines route is /v1/klines over the futures
+	// universe: its own REST client and weight budget (Binance counts futures weight apart
+	// from spot) and its own cache namespace, since BTCUSDT names a series on both markets.
+	if futuresHandlers != nil {
+		futuresHandlers.RegisterPublic(public)
+		marketdata.NewFuturesKlines(marketdata.FuturesKlinesOptions{
+			Store: store.NewFuturesSymbolStore(db),
+			Cache: binance.NewKlineCacheWithOptions(binance.KlineCacheOptions{
+				Redis: redis.Client, Logger: logger, KeyPrefix: binance.FuturesKlineCacheKeyPrefix,
+			}),
+			Client: binance.NewFuturesClient(binance.ClientOptions{
+				Budget: binance.NewBudget(redis.Client, binance.BudgetOptions{
+					KeyPrefix: binance.FuturesBudgetKeyPrefix,
+					Ceiling:   binance.FuturesWeightSafetyCeiling,
+					Logger:    logger,
+				}),
+				Logger: logger,
+			}),
+			Logger: logger,
+		}).Register(public)
+	}
+
+	// The busiest pairs' 24h windows, for the header strip. Public for the screener's
+	// reason, and absent (404) when no price feed fills the hash.
+	if priceFeedRunning {
+		marketstream.NewTickersHandler(priceStore).Register(public)
+	}
+
+	// The live market stream: book, trades, forming candle, and 24h ticker for one symbol
+	// over SSE. It shares the public group's access rule and address limit, and is mounted
+	// only when its flag is on, so with the flag off the path answers 404. The hub stops with
+	// the root context, which ends every stream before Shutdown starts waiting.
+	marketStream := mountMarketStream(public, cfg.MarketStreamEnabled, func() *marketstream.Handler {
+		hub := marketstream.NewHub(marketstream.HubOptions{Redis: redis.Client, Logger: logger})
+		go hub.Run(ctx)
+		checker.WithDegradations(marketStreamDegradation(redis.Client, marketstream.SpotKeys))
+		return marketstream.NewHandler(marketstream.HandlerOptions{
+			Hub:          hub,
+			Eligibility:  store.NewMarketStore(db),
+			MaxPerCaller: cfg.MarketStreamMaxPerCaller,
+			MaxStreams:   cfg.MarketStreamMaxStreams,
+			Logger:       logger,
+		})
+	})
+
+	// The futures twin at /v1/futures/market/stream: the same events from the worker's
+	// futures namespace (tfl:fmd:*, tfl:ft24), eligible over the futures universe. It needs
+	// both flags; its stream caps are the spot values with separate counters.
+	futuresMarketStream := mountMarketStream(public, cfg.MarketStreamEnabled && cfg.PaperFuturesEnabled,
+		func() *marketstream.Handler {
+			hub := marketstream.NewHub(marketstream.HubOptions{
+				Redis: redis.Client, Logger: logger, Keys: marketstream.FuturesKeys,
+			})
+			go hub.Run(ctx)
+			checker.WithDegradations(marketStreamDegradation(redis.Client, marketstream.FuturesKeys))
+			return marketstream.NewHandler(marketstream.HandlerOptions{
+				Hub:          hub,
+				Eligibility:  store.NewFuturesSymbolStore(db),
+				MaxPerCaller: cfg.MarketStreamMaxPerCaller,
+				MaxStreams:   cfg.MarketStreamMaxStreams,
+				Logger:       logger,
+				Path:         "/futures/market/stream",
+			})
+		})
 
 	// Browser error reports. Reachable without a session even when RequireAuth is set, for a
 	// reason the other endpoints do not share: a signed-out visitor is precisely the case
@@ -266,6 +387,23 @@ func run() error {
 			Enabled: cfg.TelegramEnabled,
 			Logger:  logger,
 		}).Register(authenticated)
+
+		// Paper trading. Mounted on the same authenticated group, so it inherits Clerk
+		// verification and the per-account rate limiter, and only when the flag is on.
+		mountPaperTrading(authenticated, cfg.PaperTradingEnabled, func() *paperapi.Handlers {
+			return paperapi.New(paperapi.Options{
+				Store:     store.NewPaperStore(db),
+				Symbols:   dbgen.New(db.Pool),
+				Prices:    priceStore,
+				Publisher: paperapi.NewBusPublisher(redis.Client),
+				Config:    paperapi.ConfigFrom(cfg),
+				Logger:    logger,
+			})
+		})
+		// Paper futures, on the same group and terms, only with its own flag on.
+		if futuresHandlers != nil {
+			futuresHandlers.Register(authenticated)
+		}
 	} else {
 		logger.Warn("clerk is not configured; account endpoints are not mounted",
 			slog.String("variable", "CLERK_SECRET_KEY"))
@@ -331,6 +469,12 @@ func run() error {
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       120 * time.Second,
+	}
+	// Shutdown waits for active requests, and a stream never ends on its own.
+	for _, stream := range []*marketstream.Handler{marketStream, futuresMarketStream} {
+		if stream != nil {
+			server.RegisterOnShutdown(stream.Shutdown)
+		}
 	}
 
 	errs := make(chan error, 1)
@@ -413,6 +557,19 @@ func (a *telegramStoreAdapter) EnsureUserSettings(ctx context.Context, userID st
 	return a.account.EnsureUserSettings(ctx, userID)
 }
 
+// mountPaperTrading registers the /v1/paper routes on the authenticated group when enabled.
+//
+// With the flag off nothing is registered and build is never called, so the paths fall
+// through to Echo's router and answer 404 in the standard error envelope, and no paper
+// dependency is constructed. It reports whether it mounted, for the startup log and tests.
+func mountPaperTrading(g *echo.Group, enabled bool, build func() *paperapi.Handlers) bool {
+	if !enabled {
+		return false
+	}
+	build().Register(g)
+	return true
+}
+
 // rateLimitByAddressExceptAccount applies the per-address limit only to a caller that has
 // no verified account.
 //
@@ -438,5 +595,46 @@ func rateLimitByAddressExceptAccount(limiter *httpx.RateLimiter) echo.Middleware
 			}
 			return limited(next)(c)
 		}
+	}
+}
+
+// priceFeedDegradation reports the worker's price feed on this replica's readiness probe.
+//
+// The feed runs in the worker, but only the API serves /readyz, so freshness is read from
+// the timestamp the worker writes to Redis with every batch. A stale feed is a degradation
+// and not a readiness failure: every endpoint except paper market orders still works, and
+// those refuse on their own with a stale-price error. Pulling the replica out of rotation
+// would take the whole API down for a condition only one feature depends on.
+func priceFeedDegradation(store *prices.Store, staleAfter time.Duration) health.Degradation {
+	return health.Degradation{
+		Name: prices.DegradationPriceFeed,
+		DegradedContext: func(ctx context.Context) bool {
+			return store.FeedDegraded(ctx, staleAfter)
+		},
+	}
+}
+
+// mountMarketStream registers the SSE route on the public group when enabled, and returns
+// the handler so the server can end its streams on shutdown. With the flag off build is never
+// called, nothing is constructed, and the path answers 404 in the standard envelope.
+func mountMarketStream(g *echo.Group, enabled bool, build func() *marketstream.Handler) *marketstream.Handler {
+	if !enabled {
+		return nil
+	}
+	handler := build()
+	handler.Register(g)
+	return handler
+}
+
+// marketStreamDegradation reports one market's worker focus stream on this replica's readiness
+// probe, read from the heartbeat the worker writes with every publish (or every idle poll,
+// when nobody is viewing anything). Like the price feed it is a degradation, not a failure:
+// trading and every other endpoint still work while the live book is stale.
+func marketStreamDegradation(client *redisclient.Client, keys marketstream.Keys) health.Degradation {
+	return health.Degradation{
+		Name: keys.DegradationName,
+		DegradedContext: func(ctx context.Context) bool {
+			return keys.FocusDegraded(ctx, client, time.Now(), marketstream.StaleAfter)
+		},
 	}
 }

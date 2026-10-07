@@ -17,6 +17,7 @@
   "dependencies": {
     "@clerk/nextjs": "^7.6.4",
     "@trade-for-life/contracts": "workspace:*",
+    "lightweight-charts": "^5.2.1",
     "next": "^16.2.12",
     "radix-ui": "^1.6.7",
     "react": "^19.2.0",

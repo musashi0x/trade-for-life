@@ -6,6 +6,7 @@ package dbgen
 
 import (
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/shopspring/decimal"
 )
 
 type Alert struct {
@@ -26,6 +27,286 @@ type Alert struct {
 	SuppressedReason *string
 	CycleID          *string
 	ReadAt           pgtype.Timestamptz
+}
+
+type FuturesSymbol struct {
+	Symbol            string
+	BaseAsset         string
+	QuoteAsset        string
+	Eligible          bool
+	TickSize          decimal.NullDecimal
+	MinPrice          decimal.NullDecimal
+	MaxPrice          decimal.NullDecimal
+	StepSize          decimal.NullDecimal
+	MinQty            decimal.NullDecimal
+	MaxQty            decimal.NullDecimal
+	MarketStepSize    decimal.NullDecimal
+	MarketMinQty      decimal.NullDecimal
+	MarketMaxQty      decimal.NullDecimal
+	MinNotional       decimal.NullDecimal
+	Brackets          []byte
+	BracketsUpdatedAt pgtype.Timestamptz
+	UpdatedAt         pgtype.Timestamptz
+}
+
+type MarketSignal struct {
+	Seq            int64
+	EventID        string
+	Kind           string
+	Symbol         string
+	Timeframe      string
+	Direction      string
+	Price          decimal.Decimal
+	EmaFast        decimal.NullDecimal
+	EmaSlow        decimal.NullDecimal
+	CandleOpenTime pgtype.Timestamptz
+	CrossOpenTime  pgtype.Timestamptz
+	DetectedAt     pgtype.Timestamptz
+	CatchUp        bool
+	CreatedAt      pgtype.Timestamptz
+	Details        []byte
+}
+
+type NewsItem struct {
+	ID          int64
+	Source      string
+	ExternalID  string
+	Title       string
+	Url         string
+	Category    string
+	Symbols     []string
+	PublishedAt pgtype.Timestamptz
+	CreatedAt   pgtype.Timestamptz
+}
+
+type PaperAccount struct {
+	ID              pgtype.UUID
+	ClerkUserID     string
+	Epoch           int32
+	StartingBalance decimal.Decimal
+	CreatedAt       pgtype.Timestamptz
+	UpdatedAt       pgtype.Timestamptz
+	NetDeposits     decimal.Decimal
+	NetTransfers    decimal.Decimal
+}
+
+type PaperActivity struct {
+	Seq               int64
+	AccountID         pgtype.UUID
+	Epoch             int32
+	Type              string
+	OrderID           pgtype.UUID
+	FillID            pgtype.UUID
+	CreatedAt         pgtype.Timestamptz
+	DepositID         pgtype.UUID
+	OrderListID       pgtype.UUID
+	Market            string
+	TransferID        pgtype.UUID
+	FuturesOrderID    pgtype.UUID
+	FuturesFillID     pgtype.UUID
+	FuturesPositionID pgtype.UUID
+	FuturesIncomeID   pgtype.UUID
+}
+
+type PaperBalance struct {
+	AccountID pgtype.UUID
+	Asset     string
+	Free      decimal.Decimal
+	Locked    decimal.Decimal
+}
+
+type PaperDeposit struct {
+	ID        pgtype.UUID
+	AccountID pgtype.UUID
+	Epoch     int32
+	ClientRef string
+	Amount    decimal.Decimal
+	CreatedAt pgtype.Timestamptz
+}
+
+type PaperEquitySnapshot struct {
+	AccountID    pgtype.UUID
+	Epoch        int32
+	TakenAt      pgtype.Timestamptz
+	Equity       decimal.Decimal
+	NetDeposits  decimal.Decimal
+	NetTransfers decimal.Decimal
+}
+
+type PaperFill struct {
+	ID             pgtype.UUID
+	OrderID        pgtype.UUID
+	AccountID      pgtype.UUID
+	Epoch          int32
+	Price          decimal.Decimal
+	Quantity       decimal.Decimal
+	QuoteAmount    decimal.Decimal
+	Fee            decimal.Decimal
+	FeeRate        decimal.Decimal
+	Liquidity      string
+	ReferencePrice decimal.Decimal
+	ReferenceTime  int64
+	FilledAt       pgtype.Timestamptz
+}
+
+type PaperFuturesAccount struct {
+	AccountID    pgtype.UUID
+	Balance      decimal.Decimal
+	NetTransfers decimal.Decimal
+	CreatedAt    pgtype.Timestamptz
+	UpdatedAt    pgtype.Timestamptz
+}
+
+type PaperFuturesEquitySnapshot struct {
+	AccountID    pgtype.UUID
+	Epoch        int32
+	TakenAt      pgtype.Timestamptz
+	Equity       decimal.Decimal
+	NetTransfers decimal.Decimal
+}
+
+type PaperFuturesFill struct {
+	ID               pgtype.UUID
+	OrderID          pgtype.UUID
+	PositionID       pgtype.UUID
+	AccountID        pgtype.UUID
+	Epoch            int32
+	Symbol           string
+	Side             string
+	Price            decimal.Decimal
+	Quantity         decimal.Decimal
+	Fee              decimal.Decimal
+	FeeRate          decimal.Decimal
+	Liquidity        string
+	IsLiquidation    bool
+	RealizedPnl      decimal.Decimal
+	PositionAmtAfter decimal.Decimal
+	ReferencePrice   decimal.Decimal
+	ReferenceTime    int64
+	FilledAt         pgtype.Timestamptz
+}
+
+type PaperFuturesIncome struct {
+	ID          pgtype.UUID
+	AccountID   pgtype.UUID
+	Epoch       int32
+	Type        string
+	Symbol      *string
+	Amount      decimal.Decimal
+	PositionID  pgtype.UUID
+	FillID      pgtype.UUID
+	TransferID  pgtype.UUID
+	FundingTime *int64
+	FundingRate decimal.NullDecimal
+	MarkPrice   decimal.NullDecimal
+	CreatedAt   pgtype.Timestamptz
+}
+
+type PaperFuturesLeverage struct {
+	AccountID pgtype.UUID
+	Symbol    string
+	Leverage  int32
+}
+
+type PaperFuturesOrder struct {
+	ID                pgtype.UUID
+	AccountID         pgtype.UUID
+	Epoch             int32
+	ClientOrderID     string
+	Symbol            string
+	Side              string
+	Type              string
+	Quantity          decimal.NullDecimal
+	Price             decimal.NullDecimal
+	StopPrice         decimal.NullDecimal
+	WorkingType       string
+	ReduceOnly        bool
+	ClosePosition     bool
+	Leverage          int32
+	Status            string
+	CancelReason      *string
+	ExpiryReason      *string
+	LockedAmount      decimal.Decimal
+	AcceptedAt        pgtype.Timestamptz
+	AcceptedPriceTime int64
+	WorkingTime       *int64
+	UpdatedAt         pgtype.Timestamptz
+}
+
+type PaperFuturesPosition struct {
+	ID             pgtype.UUID
+	AccountID      pgtype.UUID
+	Epoch          int32
+	Symbol         string
+	Side           string
+	Quantity       decimal.Decimal
+	EntryPrice     decimal.Decimal
+	IsolatedMargin decimal.Decimal
+	Leverage       int32
+	RealizedPnl    decimal.Decimal
+	OpenedTime     int64
+	OpenedAt       pgtype.Timestamptz
+	ClosedAt       pgtype.Timestamptz
+	ClosedTime     *int64
+	CloseReason    *string
+	UpdatedAt      pgtype.Timestamptz
+}
+
+type PaperOrder struct {
+	ID                  pgtype.UUID
+	AccountID           pgtype.UUID
+	Epoch               int32
+	ClientOrderID       string
+	Symbol              string
+	Side                string
+	Type                string
+	Price               decimal.NullDecimal
+	Quantity            decimal.Decimal
+	QuoteQuantity       decimal.NullDecimal
+	Status              string
+	CancelReason        *string
+	LockedAsset         *string
+	LockedAmount        decimal.Decimal
+	AcceptedAt          pgtype.Timestamptz
+	AcceptedPriceTime   int64
+	UpdatedAt           pgtype.Timestamptz
+	StopPrice           decimal.NullDecimal
+	TrailingDelta       *int32
+	WorkingTime         *int64
+	TrailingTime        *int64
+	TrailingExtreme     decimal.NullDecimal
+	TrailingExtremeTime *int64
+	OrderListID         pgtype.UUID
+}
+
+type PaperOrderList struct {
+	ID                pgtype.UUID
+	AccountID         pgtype.UUID
+	Epoch             int32
+	ListClientOrderID string
+	ContingencyType   string
+	ListStatus        string
+	LockedAsset       string
+	LockedAmount      decimal.Decimal
+	CreatedAt         pgtype.Timestamptz
+	UpdatedAt         pgtype.Timestamptz
+}
+
+type PaperPosition struct {
+	AccountID   pgtype.UUID
+	Asset       string
+	AvgCost     decimal.Decimal
+	RealizedPnl decimal.Decimal
+}
+
+type PaperTransfer struct {
+	ID        pgtype.UUID
+	AccountID pgtype.UUID
+	Epoch     int32
+	Direction string
+	Amount    decimal.Decimal
+	ClientRef *string
+	CreatedAt pgtype.Timestamptz
 }
 
 type ScanResult struct {
@@ -51,6 +332,17 @@ type Symbol struct {
 	PriceChangePercent24h float64
 	Eligible              bool
 	UpdatedAt             pgtype.Timestamptz
+	TickSize              decimal.NullDecimal
+	StepSize              decimal.NullDecimal
+	MinQty                decimal.NullDecimal
+	MaxQty                decimal.NullDecimal
+	MinNotional           decimal.NullDecimal
+	MinTrailingAboveDelta *int32
+	MaxTrailingAboveDelta *int32
+	MinTrailingBelowDelta *int32
+	MaxTrailingBelowDelta *int32
+	AllowTrailingStop     *bool
+	OcoAllowed            *bool
 }
 
 type TelegramLink struct {

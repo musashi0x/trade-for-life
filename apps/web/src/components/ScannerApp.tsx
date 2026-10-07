@@ -7,11 +7,12 @@ import { FOCUS_PANE, TRIAGE_PANE } from '@/lib/layout';
 import { AccountBar } from './AccountBar';
 import { MigrationPrompt } from './MigrationPrompt';
 import { StatusBar } from './StatusBar';
-import { ThemeToggle } from './ThemeToggle';
+import { TickerStrip } from './TickerStrip';
 import { FocusPane } from './workstation/FocusPane';
 import { ResultList } from './workstation/ResultList';
 import { SettingsModal } from './workstation/SettingsModal';
 import { TriagePanel } from './workstation/TriagePanel';
+import { BrandLogo } from './BrandLogo';
 
 /**
  * Workstation shell (design direction 1B): triage · list · focus.
@@ -22,6 +23,7 @@ import { TriagePanel } from './workstation/TriagePanel';
  * - Alerts → client alert engine on sweep + watchlist stream closes
  * - Watchlist / settings → accountStore (localStorage or Clerk-backed API)
  * - Status weight / degraded → `/v1/status`
+ * - Header ticker strip → `/v1/market/tickers` (polled by `TickerStrip` itself)
  * - Server scan freshness (optional) → `/v1/scan` when NEXT_PUBLIC_SERVER_SCAN=true
  */
 export function ScannerApp() {
@@ -155,18 +157,17 @@ export function ScannerApp() {
   const initialLoading =
     !paused && scanner.progress.lastCompletedAt === null && scanner.results.length === 0;
   const apiOnline = scanner.api !== null;
-  const weight = scanner.api?.upstream?.budget;
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-[var(--color-page)]">
       <header className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-[var(--color-border-subtle)] bg-[var(--color-panel)] px-3 py-2">
-        <div className="flex items-baseline gap-2">
-          <h1 className="text-[13px] font-semibold tracking-[0.04em]">EMA TREND SCANNER</h1>
-          <span className="mono text-[10px] text-[var(--color-text-faint)]">
-            {scanner.settings.emaPeriods.join('·')} · anchor {scanner.settings.anchorTimeframe} ·
-            confirm {scanner.settings.minAlignedTimeframes}+
-          </span>
+        <div className="flex items-center gap-2">
+          <h1>
+            <BrandLogo />
+          </h1>
         </div>
+
+        <TickerStrip />
 
         {scanner.settings.muted && (
           <span className="rounded border border-[var(--color-warn-border)] bg-[var(--color-warn-bg)] px-1.5 py-0.5 text-[10px] text-[var(--color-warn)]">
@@ -180,34 +181,8 @@ export function ScannerApp() {
           </span>
         )}
 
-        {weight && (
-          <span className="hidden mono text-[10px] text-[var(--color-text-faint)] md:inline">
-            weight {weight.usedWeight}/{weight.ceiling}
-          </span>
-        )}
-
-        <span className="hidden text-[10px] text-[var(--color-text-faint)] lg:inline">
-          J/K row · W watch · S settings
-        </span>
-
-        <div className="ml-auto flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={paused ? scanner.resume : scanner.pause}
-            className="rounded border border-[var(--color-border-subtle)] px-2 py-1 text-[11px] text-[var(--color-text-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]"
-          >
-            {paused ? 'Resume' : 'Pause'}
-          </button>
-          <button
-            type="button"
-            onClick={() => setSettingsOpen(true)}
-            className="rounded border border-[var(--color-border-subtle)] px-2 py-1 text-[11px] text-[var(--color-text-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]"
-          >
-            Settings
-          </button>
-          <ThemeToggle />
-          <AccountBar />
-        </div>
+        {/* Pause/Resume lives in the StatusBar row below, so the header carries no copy of it. */}
+        <AccountBar onOpenSettings={() => setSettingsOpen(true)} />
       </header>
 
       <div className="shrink-0 border-b border-[var(--color-border-subtle)]">

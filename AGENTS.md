@@ -17,8 +17,8 @@ Architecture direction (in progress under OpenSpec change `backend-platform-foun
 
 Do **not** implement unless the user explicitly asks and the design is updated:
 
-- Trade execution or any exchange write path
-- Exchanges other than Binance spot
+- Trade execution or any exchange write path. **Paper trading is in scope**: orders are simulated inside the backend against sampled live prices, and nothing is ever sent to a Binance order or account endpoint. Never accept, store, or forward exchange API keys.
+- Exchanges other than Binance spot. **Exception:** Binance USDⓈ-M futures *public market data* (mark price, funding, last price, exchangeInfo, leverage brackets) is in scope solely to price paper futures. No futures order or account endpoint, no COIN-M, no cross margin or hedge mode.
 - Mobile push / email / third-party webhook alert channels (SSE + in-app + browser notifications only)
 - Multi-tenant organizations or shared accounts
 - Dropping client-side indicator code (it stays for optimistic UI; server is authoritative)
@@ -175,7 +175,7 @@ Also useful for this repo: `golang-code-style`, `golang-structs-interfaces`, `go
 | Store | Owns |
 | ----- | ---- |
 | **Postgres** | watchlists, settings, alert history, universe snapshot (`symbols`) |
-| **Redis** | kline cache, weight budget, alert dedupe TTLs, SSE fan-out |
+| **Redis** | kline cache, weight budget, alert dedupe TTLs, SSE fan-out, live prices, market-stream snapshots and viewer interest |
 
 - SQL: **sqlc** generates `internal/store/dbgen` — **never hand-edit generated code**. Edit `internal/store/queries/*.sql` then `sqlc generate`.
 - Migrations: **goose** under `migrations/`; apply only via `cmd/migrate`.
@@ -228,6 +228,116 @@ New endpoints (all under `/v1`, Clerk-gated):
 
 Integration tests: `go test -tags=integration ./apps/api/internal/...` against the local docker-compose stack. The non-integration suite is unaffected.
 
+### Paper trading (`apps/api/internal/papertrade`)
+
+Simulated Binance spot trading per Clerk user, gated by `PAPER_TRADING_ENABLED` (default `false`; off means `/v1/paper` is not mounted and the worker builds neither the matcher nor the equity jobs; the price feed still runs when `MARKET_STREAM_ENABLED` is on). Order semantics follow Binance's spot docs (checked 2026-10-06); a bullet says so where the simulator decides for itself. Fills are full, good-till-cancelled, and priced from the last-price sample, never from the book.
+
+- **`internal/papertrade`** — pure engine, no I/O: validation against Binance filters, placement, strict trade-through triggering, stop and trailing triggers (`trigger.go`), OCO planning (`oco.go`), fees, locks, average cost, PnL, equity, top-ups (`deposit.go`). All amounts are `shopspring/decimal` rounded to 18 places; persist the exact `FillPlan.Fee` and `RestPlan.LockAmount` it returns and never recompute them.
+- **Price feed** — the worker holds one `!miniTicker@arr` connection (`internal/binance/pricefeed.go`) and writes last prices to Redis hash `tfl:px` (`price|eventTimeMs`) plus `tfl:px:last`; `internal/prices` reads them. The 24h figures go to a separate hash (`tfl:t24`, see Market stream), so the `tfl:px` encoding that fills decode never changes. `/readyz` reports `price_feed` as degraded (still 200) when stale.
+- **Store** — `internal/store` `PaperStore` (`paperstore.go`, plus `paperstore_triggers.go`, `paperstore_lists.go`, `paperstore_deposit.go`). Every mutation locks the `paper_accounts` row `FOR UPDATE` first and writes its `paper_activity` row in the same transaction; order status changes are conditional on `status='NEW'`. Rows carry an `epoch`; reset bumps it instead of deleting history.
+- **Matcher** — worker keeps an in-memory index of open orders, updated from Redis channel `tfl.paper.orders` and fully reloaded every 60s; fills and triggers go through the store (`FillOrder`, `TriggerOrder`), never from the read loop. The store re-checks every reported fill or trigger, so a stale index can delay one but never invent one. The matcher skips bus messages of an order type it does not know, and `FillOrder` refuses an untriggered stop with an error, so deploy skew with an older worker stays visible rather than silent.
+- **Money in SQL** is `NUMERIC(38,18)` mapped to `decimal.Decimal` by an sqlc override; money in JSON and `packages/contracts` is decimal strings.
+
+Order types (`MARKET`, `LIMIT`, `LIMIT_MAKER`, `STOP_LOSS_LIMIT`, `TAKE_PROFIT_LIMIT`; statuses `NEW`, `FILLED`, `CANCELED`, and `EXPIRED` for the losing OCO leg). Not built: market-type `STOP_LOSS`/`TAKE_PROFIT`, OTO/OTOCO lists, iceberg, time-in-force other than GTC, partial fills.
+
+- **Stop-limit** (`STOP_LOSS_LIMIT`, `TAKE_PROFIT_LIMIT`; needs `stopPrice`, `trailingDelta`, or both) — a limit that waits for a trigger. `STOP_LOSS_LIMIT` triggers when last ≤ stop for a SELL and ≥ stop for a BUY; `TAKE_PROFIT_LIMIT` the reverse. The trigger is **inclusive** (a touch triggers), unlike limit fills, which need a strict trade-through: for a protective stop the missed trigger is the harmful error. Only samples with a Binance event time after `accepted_price_time` count.
+- **Stop placement** — a stop whose condition already holds against the reference price is refused with `PAPER_WOULD_TRIGGER_IMMEDIATELY` (so `stopPrice == last` is refused too; Binance does not document that edge, it is the simulator's call). A waiting stop reserves exactly what a resting limit at its limit price would (`RestLock`), so a triggered stop can always pay for its own fill.
+- **Triggered stops stay `NEW`** — the trigger sets `working_time` (event ms of the triggering sample) and writes an `ORDER_TRIGGERED` entry. The DTO's `isWorking`/`workingTime` are false/null for a stop until then and true (acceptance time) for every other type. In the same transaction `TriggerOrder` converts the order: if its limit is marketable against the triggering sample (strict `Marketable`), it fills at once as a taker at the slipped sample price capped at the limit, which keeps a BUY inside its lock; otherwise it rests as a maker, and `working_time` is its maker gate, so the sample that triggered it can never also fill it. A stop whose limit equals its stop price therefore usually rests.
+- **`LIMIT_MAKER`** (post-only) — refused with `PAPER_WOULD_MATCH_IMMEDIATELY` when it is strictly marketable against the last price; after that it rests and fills like a `LIMIT`, always as maker. Binance checks the best opposite book price inclusively, so one priced exactly at the last trade rests here where Binance might refuse it.
+- **Trailing** (`trailingDelta` in basis points on a stop type, with or without `stopPrice`) — needs the symbol's `allowTrailingStop` (a NULL flag counts as not allowed) and a delta inside its `TRAILING_DELTA` bounds, else `PAPER_INVALID_TRAILING_DELTA`. "Above" bounds apply to `STOP_LOSS_LIMIT` BUY and `TAKE_PROFIT_LIMIT` SELL, "Below" to `STOP_LOSS_LIMIT` SELL and `TAKE_PROFIT_LIMIT` BUY; a symbol with no filter gets 10–2000. Tracking starts at the first sample after acceptance, or with a `stopPrice` at the first sample that meets the type's stop condition; that sample seeds the extreme with its own price (not the stop price), is recorded as `trailing_time`, and never triggers the order itself. A SELL tracks the highest price H and triggers at last ≤ H×(1−δ/10000); a BUY tracks the lowest L and triggers at last ≥ L×(1+δ/10000). The limit price stays fixed.
+- **Trailing extreme** — held in the matcher's in-memory side map (keyed by order id, so the 60s reload does not reset it) and checkpointed to `paper_orders.trailing_extreme` off the hot path at most every 5s per order, with a monotonic update (`GREATEST` for SELL, `LEAST` for BUY), once more on shutdown, and by the trigger's own transaction. `TriggerOrder` takes whichever of the worker's extreme and the checkpoint is further from the market and recomputes the trigger from it, so a restarted or stale tracker can delay a trigger but never move the extreme back toward the price.
+- **OCO** (`POST /v1/paper/orderList/oco`, Binance's legacy body) — a `LIMIT_MAKER` leg at `price` and a `STOP_LOSS_LIMIT` leg at `stopPrice`/`stopLimitPrice`, same side and quantity, optional `listClientOrderId`. The prices must straddle the last price strictly (SELL: `price` > last > `stopPrice`; BUY: `price` < last < `stopPrice`), else `PAPER_INVALID_OCO_PRICES`; a symbol without `ocoAllowed` is `PAPER_INVALID_ORDER`. No `TAKE_PROFIT` legs, no `trailingDelta` on a leg.
+- **OCO funds and legs** — the list row holds the one reservation (a SELL list the base quantity, a BUY list the dearer leg at the larger fee rate) and both legs carry `locked_amount = 0`, so "released exactly once" is structural; Binance does not document how it reserves for a list, so this is the simulator's choice. When either leg fills, the same transaction expires the other leg (`EXPIRED`, `cancel_reason = 'OCO_TRIGGER'`, surfaced as `expiryReason`, an `ORDER_EXPIRED` entry), releases the reservation and closes the list (`ALL_DONE`). When the stop leg triggers, it expires the limit leg the same way but the list stays `EXEC_STARTED` and keeps its reservation until the stop leg fills (a taker conversion closes it at once) or is cancelled. Cancelling either leg, or `DELETE /v1/paper/orderList/:id`, cancels both and releases once; reset and delisting close lists too. Both legs count toward `PAPER_MAX_OPEN_ORDERS`, and `listClientOrderId` follows the `clientOrderId` idempotency rules, including refusing a key from before the last reset.
+- **Sampling caveat** — prices arrive as 1-second mini-ticker samples, so a wick between two samples is invisible and a protective stop can fail to trigger where Binance's would. The inclusive trigger narrows that gap and does not close it; the web says so beside the stop form. Do not "fix" a missed trigger by loosening limit fills.
+- **Top-up** (`POST /v1/paper/account/deposit {amount, clientRef?}`) — in one transaction under the account lock: a `paper_deposits` row, free USDT credited, `net_deposits` raised, an `ACCOUNT_DEPOSIT` entry. Two caps: `PAPER_TOPUP_MAX` per request and `PAPER_BALANCE_CAP` on starting balance plus `net_deposits` since the last reset (it counts what was put in, not what the account is worth, so it needs no prices and losing money first cannot raise the allowance); breaking either is `PAPER_DEPOSIT_LIMIT`, naming the amount, the limit and the room left. Reset zeroes `net_deposits`. A deposit is never profit: the account's `totalPnl` and each equity point's `pnl` are server-computed as equity − starting balance − `netDeposits`, the hourly snapshot stores `net_deposits` beside the balances it values, and the web plots `pnl`, not equity. `clientRef` is idempotent (`201`, then `200` and nothing credited on a replay, even after the deposit has pushed the account to its cap); the same ref with another amount, or one from before the last reset, is `PAPER_INVALID_ORDER`. The account response carries `topupMax` and `depositRemaining` so the UI does no money math.
+- **Validation messages** — rejections for price, quantity and notional name the offending value and the limit, and the web shows them verbatim. `GET /v1/paper/rules/:symbol` serves tick and step size, quantity and notional limits, the trailing bounds, `allowTrailingStop`, `ocoAllowed` and the fee rates (`Cache-Control: private, max-age=3600`) so the web can snap inputs before submit. A new error code must land in `papertrade/errors.go`, `paperapi/errors.go` `statusByCode` (it fails closed to 500) and the contracts' `PaperErrorCode` together.
+
+Env vars (`internal/config/config.go`): `PAPER_TRADING_ENABLED`, `PAPER_STARTING_BALANCE` (10000), `PAPER_MAKER_FEE` / `PAPER_TAKER_FEE` (0.001, a fraction), `PAPER_SLIPPAGE_BPS` (5), `PAPER_PRICE_STALE_AFTER` (10s), `PAPER_MAX_OPEN_ORDERS` (50), `PAPER_TOPUP_MAX` (100000), `PAPER_BALANCE_CAP` (1000000). Config refuses a top-up maximum above the cap or a starting balance at or above it.
+
+Endpoints (all under `/v1/paper`, Clerk-gated): `GET /account`, `POST /account/reset`, `POST /account/deposit`, `POST /orders`, `GET /orders`, `DELETE /orders/:id`, `POST /orderList/oco`, `DELETE /orderList/:id`, `GET /fills`, `GET /activity?after=`, `GET /equity`, `GET /rules/:symbol`. Order DTOs carry `stopPrice`, `trailingDelta`, `trailingTime`, `trailingExtreme`, `isWorking`, `workingTime`, `orderListId` and `expiryReason`; order-list DTOs carry `contingencyType`, `listStatusType` and `listOrderStatus`; activity entries add `ORDER_TRIGGERED`, `ORDER_EXPIRED`, `ACCOUNT_DEPOSIT`, `orderListId` and `deposit`.
+
+New tables and columns (migration `00009_paper_trading_parity.sql`, additive):
+
+- `paper_order_lists` — one row per OCO list, `UNIQUE(account_id, list_client_order_id)`, holding `locked_asset`/`locked_amount` and `list_status` (`EXEC_STARTED` → `ALL_DONE`).
+- `paper_deposits` — one row per top-up, `UNIQUE(account_id, client_ref)`, `amount > 0`.
+- `paper_orders` gains `stop_price`, `trailing_delta`, `working_time`, `trailing_time`, `trailing_extreme`, `trailing_extreme_time`, `order_list_id` (cascades from the list), wider type and status CHECKs and a per-type trigger CHECK; `paper_accounts` and `paper_equity_snapshots` gain `net_deposits`; `paper_activity` gains `deposit_id`, `order_list_id` and the three new entry types; `symbols` gains the four `TRAILING_DELTA` bounds plus `allow_trailing_stop` and `oco_allowed`, parsed from exchangeInfo on each universe refresh.
+- The daily prune also removes old-epoch deposits and lists. The down migration returns any funds still reserved by the orders and lists it deletes, then drops everything above, so only run it if the feature is abandoned.
+
+Deploy order: apply the migration with `cmd/migrate`, then deploy the **worker**, then the **API**. A worker older than the API indexes a stop as a plain limit and errors on every sample (log noise, never a wrong fill); a new worker ignores unknown bus types, so the reverse skew is quiet.
+
+### Paper futures (`apps/api/internal/paperfutures`)
+
+Simulated Binance USDⓈ-M perpetuals per Clerk user: isolated margin, one-way mode, gated by `PAPER_FUTURES_ENABLED` (requires `PAPER_TRADING_ENABLED`; off means `/v1/paper/futures` and `/v1/futures` are not mounted and the worker opens no futures connection). Spec and design: OpenSpec change `paper-futures-trading`.
+
+- **Market data** — public only. REST `https://fapi.binance.com` with its own Redis weight budget (futures weight is counted separately from spot). Streams on `wss://fstream.binance.com/market/stream`: the legacy `/stream` and `/ws` paths accept a connection and then send nothing, so a silent socket there is this, not an outage. Universe is USDT `PERPETUAL` in `TRADING`; `TRADIFI_PERPETUAL`, quarterlies and other margin assets are dropped.
+- **Brackets** — `GET /fapi/v1/leverageBracket` is signed, so never call it. Brackets come from Binance's public website endpoint (`www.binance.com/bapi/futures/v1/friendly/future/common/brackets`, unofficial, fail soft, refreshed daily), then a committed snapshot, then a conservative fallback. Its numbers are JSON floats: decode with `json.Number`, never `float64`.
+- **Money** — the futures wallet starts empty and is funded by transfers from the spot paper account; both sides carry `net_transfers`, which is never profit and never counts toward `PAPER_BALANCE_CAP`. Lock order is always `paper_accounts` then `paper_futures_accounts`. A spot reset clears the futures wallet too (shared epoch), whatever the flag says, or reset-then-transfer would mint money.
+- **Liquidation** — on every fresh mark sample, inclusive: margin + uPnL(mark) ≤ maintenance margin. Decided by that condition from stored values, never by comparing against the displayed liquidation price. A missed liquidation is a free bailout, so the conservative direction here is the opposite of fills.
+- **Funding** — settled at each `nextFundingTime` from the stream (intervals are 1h, 4h or 8h per symbol), at the realized rate and mark from `GET /fapi/v1/fundingRate`, on the position size held at that time (`position_amt_after` of its last fill before T), once per position and time.
+- **Chart data** — `GET /v1/futures/klines?symbol=&timeframe=` (public, mounted with `PAPER_FUTURES_ENABLED`) is `/v1/klines` over the futures universe: same parameters, response and errors (404 for a symbol not listed as an eligible perpetual), fetched from `/fapi/v1/klines` through `FuturesClient` on the futures budget (a 500-candle request weighs 5, `FuturesKlineWeight`) and cached under `binance:fapi:klines:*` by its own `marketdata.FuturesKlines`, so neither cache nor singleflight is shared with spot. The futures mini-ticker's 24h window is kept and written to `tfl:ft24` in the `tfl:t24` encoding; `tfl:flast` and `tfl:fpx` are unchanged. The live book, trades and candle are the futures market stream (see Live market stream).
+
+### Live market stream (`apps/api/internal/marketstream`)
+
+Depth, trades, the forming candle and 24h stats for the symbols people are viewing, so the browser opens no Binance connection of its own. It is gated by `MARKET_STREAM_ENABLED` (default `false`) in **both** binaries and is independent of paper trading. Off, `/v1/market/stream` is not mounted (404), the worker opens no focus connection, and the workspace shows "live market data off" while trading and closed candles keep working. The mini-ticker feed (and so `tfl:t24`) runs when either flag is on; the matcher and equity jobs stay paper-only.
+
+- **Path** — worker `binance.FocusStream` → Redis → per-replica API hub → SSE. Only the worker holds a Binance connection; an API replica only reads Redis.
+- **Focus stream** (`internal/binance/focusstream.go`, `focusparse.go`; worker `cmd/worker/marketstream.go`) — one combined-stream socket outside the kline pool, carrying `depth20@100ms`, `aggTrade` and `kline_<tf>` for the five timeframes of each focused symbol (seven streams a symbol). The socket is closed while nothing is viewed. Subscription changes are coalesced on a 1s tick, at most one `UNSUBSCRIBE` and one `SUBSCRIBE` frame, to stay under Binance's 5 incoming messages per second. The parsers match keys exactly (`aggTrade`'s `m`/`M` and `e`/`E` collide under Go's case-insensitive JSON matching) and keep forming kline frames, which the closed-candle parser drops.
+- **Interest** — Redis ZSET `tfl:md:interest` (member `SYMBOL`, score expiry ms). Each API replica `ZADD GT`s the symbols it serves every 15s with a 45s expiry; the worker polls every second, prunes the expired, intersects with the eligible universe and focuses the newest `MARKET_STREAM_MAX_SYMBOLS`. A ZSET rather than pub/sub: a lost message would leave a viewed symbol dark, while a score just expires and heals; the 45s linger stops a page reload from churning subscriptions.
+- **Publishing** — one pub/sub channel per symbol, `tfl.md.<SYMBOL>`, carrying `{kind, …}` envelopes, plus a snapshot key per kind so a new viewer starts from current state: book `tfl:md:depth:<SYMBOL>` (5s TTL), trades `tfl:md:trades:<SYMBOL>` (newest 50, 2m), forming candle `tfl:md:kline:<SYMBOL>:<tf>` (2m). Depth is a full top-20 snapshot, published latest-wins at most 5/s; trades batch every 250ms; every kline frame goes out. `tfl:md:last` is the worker's last publish (or idle heartbeat) time, read by `/readyz` (`market_stream` degraded, still 200). A bounded queue keeps Redis off the socket's read loop and drops frames rather than block; a dropped book frame costs nothing because the next one replaces it.
+- **24h ticker** — the mini-ticker parser also keeps `o,h,l,v,q`; a separate writer stores hash `tfl:t24` (`SYMBOL → o|h|l|c|v|q|eventMs`), which the hub reads once a second. Thin pairs update only when they trade.
+- **API hub** — one go-redis PubSub per replica, ref-counted per symbol with subscribe and unsubscribe serialized. Each client gets a latest-wins book slot and a bounded event queue; a client that falls behind is cut off and reconnects to a fresh snapshot.
+- **Endpoint** — `GET /v1/market/stream?symbol=&interval=` on the public group (same session rule and address limit as `/v1/scan`). A malformed or ineligible symbol or an unknown interval is `400`. The caller key is the verified account, else the address; over `MARKET_STREAM_MAX_PER_CALLER` (4) or the replica's `MARKET_STREAM_MAX_STREAMS` (1000) is `429`, both process-local; an unreachable hub or snapshot is `503`. Events: `ticker`, `depth`, `trades`, `kline` (the requested interval only) and `status`, sent as a snapshot first, then live, with `: ping` every 15s; `status` is `stale` after 10s without data for the symbol and `live` when it resumes. Headers `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`, no gzip. The 60s server `WriteTimeout` is cleared per stream in favour of a rolling 10s per-write deadline, and `RegisterOnShutdown` ends open streams so a deploy does not hang.
+- **Header tickers** — `GET /v1/market/tickers?limit=` (1–50, default 20; public group) serves the busiest pairs from `tfl:t24` by quote volume, minus a curated list of stablecoin and euro pegs (`peggedSymbols` in `marketstream/tickers.go`), in the stream's ticker shape. Mounted when either `PAPER_TRADING_ENABLED` or `MARKET_STREAM_ENABLED` is on (the worker's price-feed condition), else 404; the scanner header's `TickerStrip` polls it every 5s and hides on 404.
+- **Futures stream** — the same path for USDⓈ-M perpetuals at `GET /v1/futures/market/stream?symbol=&interval=` (identical events, limits and 400/429/503 rules; eligibility is the futures universe), mounted only when `MARKET_STREAM_ENABLED` and `PAPER_FUTURES_ENABLED` are both on. Each market's Redis names live in a `marketstream.Keys` (`SpotKeys` is today's `tfl:md:*`/`tfl.md.`/`tfl:t24`/`market_stream`, unchanged; `FuturesKeys` is `tfl:fmd:*`/`tfl.fmd.`/`tfl:ft24`/`futures_market_stream`), threaded through the hub, handler, publisher, interest poller and readiness. fstream serves `depth20@100ms` only on `wss://fstream.binance.com/public` and `aggTrade`/`kline_<tf>` only on `.../market`, so the worker runs two `FocusStream`s (`StreamNames`: `FocusDepthStreamNames`, `FocusMarketStreamNames`) under one interest poller; each socket keeps its own control budget and the futures symbols share `MARKET_STREAM_MAX_SYMBOLS`. Futures depth frames are `depthUpdate` events (`u`, `b`, `a`) parsed into the spot `depth` payload. Worker logs carry `"market":"spot"|"futures"`.
+- **Web** — `apps/web/src/lib/trade/marketStream.ts` reads the stream with `fetch` and a `ReadableStream`, because `EventSource` cannot send `Authorization`. It takes a fresh `getToken()` on every attempt, reconnects with jittered exponential backoff (the proxy's maximum request duration is unknown, so reconnecting is mandatory) and treats 45s of silence as a dead connection. Frames land in an external store (`marketStore.ts`) that components subscribe to by slice, so a depth tick re-renders the book and nothing else.
+- **Env vars** — `MARKET_STREAM_ENABLED`, `MARKET_STREAM_MAX_SYMBOLS` (25, worker only, 1–100), `MARKET_STREAM_MAX_PER_CALLER` (4, API only), `MARKET_STREAM_MAX_STREAMS` (1000, API only). Validated even while the flag is off.
+- **Rollout** — migration, worker, API as in Paper trading, with the flag off. Then set `MARKET_STREAM_ENABLED=true` on the worker, check `tfl:md:last` and `/readyz`, then on the API, then ship the web build. The futures stream follows the same order (check `tfl:fmd:last` and `futures_market_stream`); a worker older than the API only leaves the futures stream empty and degraded.
+
+### Signals feed (`apps/api/internal/signalapi`)
+
+A public, market-wide feed of confirmed EMA7×EMA25 crossovers, gated by `SIGNALS_ENABLED` (default `false`). Off, `/v1/signals` is not mounted, so the page shows "not enabled", and the worker records nothing.
+
+- **Recording.** `crossover.Publisher` takes an optional `Recorder`, which the worker sets to `store.SignalStore`. `publishOne` records each confirmed cross before publishing it. The two outputs are independent: a DB failure never costs a Telegram alert, and the reverse holds too. Record failures appear as `record_failures` in the `telegram.cross.cycle` summary.
+- **Store.** Table `market_signals` (migration `00006`) is unique on the producer's `event_id`, and the insert is `ON CONFLICT DO NOTHING`. `seq` is the paging cursor, which is safe only while the single-instance worker is the only writer. Prices are `NUMERIC(38,18)`.
+- **Retention.** The worker prunes rows older than `SIGNALS_RETENTION` (Go duration, default `720h`, minimum `24h`). It runs on start and then hourly, in batches of 500, under advisory lock `4_820_117`.
+- **Config.** The worker refuses to start with `SIGNALS_ENABLED=true` when nothing can record: `CROSSOVER_ENABLED=false` and `SIGNAL_KINDS` empty (`Config.CheckWorker`). It also refuses `SIGNAL_KINDS` naming a kind while `SIGNALS_ENABLED=false`. The API reads neither `CROSSOVER_ENABLED` nor `SIGNAL_KINDS`.
+- **Kinds.** Beyond the crossover, `SIGNAL_KINDS` (comma list of `RVOL_SPIKE`, `DONCHIAN_BREAKOUT`, `SQUEEZE_BREAKOUT`; default empty) turns on stateless detectors in `internal/signaldetect`. Each evaluates only the newest closed candle of every `1h`/`4h`/`1d` series against the candles before it, keeps no Redis state, and derives its event id from kind, symbol, timeframe and candle open time, so a repeat is absorbed by the unique `event_id`. `signaldetect.Sink` records through `SignalStore.RecordSignal`, keeps a small in-process set of recorded ids (current and previous candle per timeframe) and logs one `signals.detect.cycle` line per timeframe. `scanloop.NewFanOutSink` feeds the series to the crossover publisher and the sink; the new kinds never reach `tfl.alerts.cross` or Telegram. Thresholds are constants in `internal/signaldetect/signal.go`; change them there and in the spec together. Rows carry `details JSONB`; `ema_fast`, `ema_slow` and `cross_open_time` are null for every kind but a crossover (migration `00010`, with a CHECK that a crossover has all three). `GET /v1/signals` adds the `kind` filter and `details`, and serves `emaFast`, `emaSlow` and `crossOpenTime` as `null` for the new kinds.
+- **Endpoint.** `GET /v1/signals` sits on the public group, with the same access rule and rate limit as `/v1/scan`. It returns signals newest first. Optional filters: `timeframe` (`1h|4h|1d`), `direction` (`UP|DOWN`), `symbol` (comma list, ≤ 50), `before` (cursor) and `limit` (1–100). The response is `{ signals, nextBefore }`.
+- **Web.** `/signals` is a tab shell; tabs are data in `app/signals/page.tsx`. The Signals tab polls every 30 s while visible. "Watchlist only" sends the watchlist as the `symbol` filter, so the API never needs the caller's identity.
+
+### News feed (`apps/api/internal/news`, `apps/api/internal/newsapi`)
+
+The worker polls public news sources and stores headlines tagged with the USDT pairs they name. It is gated by `NEWS_ENABLED` (default `false`). Off, `/v1/news` is not mounted and the worker polls nothing.
+
+- **Sources** (`NEWS_SOURCES`, default all):
+  - `binance`: Binance's public CMS JSON for the listing, delisting and latest-news catalogs. The endpoint is unofficial, so the source must fail soft.
+  - RSS 2.0 feeds: `decrypt`, `bitcoinmagazine`, `coindesk`, `cointelegraph`. CoinDesk's and Cointelegraph's terms forbid automated collection; the principal accepted that risk, and `NEWS_SOURCES` drops them without a code change.
+- **Stored data.** Only headline, link, publish time, source, category and symbols. Never article bodies.
+- **Links.** A link must be http(s) on the source's own domain; `utm_*` parameters are stripped. The web checks the scheme again (`safeHref`).
+- **Polling** (`news.Poller`, in the single-instance worker):
+  - Polls at start and every `NEWS_POLL_INTERVAL` (default `5m`, minimum `1m`), visiting sources one after another.
+  - Requests are conditional (ETag / Last-Modified).
+  - A failing source does not stop the others.
+  - Each cycle emits one `news.poll` summary line with per-source counts.
+  - If the USDT universe is empty or cannot be loaded, the cycle is skipped. Storing items untagged would be permanent.
+- **Tagging** (`news.Tagger`):
+  - all-uppercase tokens (with optional `$`), minus a stoplist of word-like tickers (`AI`, `ONE`, `ETF`, …);
+  - `(TICKER)` groups in Binance titles, which override the stoplist;
+  - a curated name map for majors ("Bitcoin" → BTC).
+
+  Extend the stoplist and the name map deliberately; never generate them.
+- **Store.**
+  - Table `news_items` (migration `00008`) is unique on `(source, external_id)`.
+  - The feed is ordered and keyset-paged by `(published_at, id)`. The cursor is `<millis>_<id>`.
+  - Symbol filtering uses a GIN index.
+  - Items are pruned by publish time past `NEWS_RETENTION` (default `720h`), hourly, under advisory lock `4_820_118`.
+- **Migration numbering.** The paper-trading-parity migration is `00009_paper_trading_parity.sql`, and the sequence has no `00007`. `cmd/migrate` runs goose without `allowMissing`, so a database that has applied `00009` refuses any migration numbered below it: new migrations must be numbered above `00009`.
+- **Endpoint.** `GET /v1/news` sits on the public group. Optional filters: `source`, `category` (`news|listing|delisting`), `symbol` (≤ 50), `before` and `limit`. The response is `{ items, nextBefore }`.
+- **Web.**
+  - The News tab of `/signals` polls every 60 s while visible.
+  - `?symbol=` filters the tab, and symbol chips set it.
+  - Each Signals row links to `/signals?tab=news&symbol=<SYMBOL>`.
+
 ### Indicator / scan parity (critical)
 
 1. **Fixtures are the cross-language spec.** Generate once, then freeze (`packages/fixtures/README.md`).
@@ -262,8 +372,10 @@ Integration tests: `go test -tags=integration ./apps/api/internal/...` against t
 - Prefer function components and hooks.
 - Keep server-authoritative data flowing through the API client. The browser issues no Binance REST
   request and keeps no request-weight budget of its own — the backend owns the one shared budget.
-  The public kline WebSocket (`lib/binance/klineStream.ts`) is the only direct Binance connection the
-  web app still holds, and it stays only until the API exposes server-side candle-close fan-out.
+  The public kline WebSocket (`lib/binance/klineStream.ts`, used by the scanner) is the only direct
+  Binance connection the web app still holds, and it stays only until the API exposes server-side
+  candle-close fan-out. The `/paper` workspace opens none: book, trades, the forming candle and 24h
+  stats all arrive through `GET /v1/market/stream`.
 - When changing shared domain types, update `packages/contracts` and both consumers.
 
 ### Commits / PRs
@@ -323,5 +435,32 @@ Before finishing a non-trivial change:
 | Shared types | `packages/contracts` |
 | Golden vectors | `packages/fixtures/vectors` |
 | Telegram delivery docs | `docs/telegram.md` |
+| Paper engine (pure) | `apps/api/internal/papertrade` |
+| Stop / trailing / OCO rules (pure) | `apps/api/internal/papertrade/trigger.go`, `oco.go` |
+| Paper API handlers | `apps/api/internal/paperapi` (`orders.go`, `orderlists.go`, `deposit.go`) |
+| Paper store (orders, triggers, lists, top-ups) | `apps/api/internal/store/paperstore.go`, `paperstore_triggers.go`, `paperstore_lists.go`, `paperstore_deposit.go` |
+| Paper matcher / jobs (worker) | `apps/api/internal/papermatch`, `apps/api/internal/paperbus` |
+| Live price feed / price store / 24h ticker | `apps/api/internal/binance/pricefeed.go`, `miniticker.go`, `apps/api/internal/prices` (`ticker.go`) |
+| Market stream focus socket / parsers (worker) | `apps/api/internal/binance/focusstream.go`, `focusparse.go` |
+| Market stream publisher / interest poller (worker) | `apps/api/cmd/worker/marketstream.go` |
+| Market stream hub / SSE endpoint (API) | `apps/api/internal/marketstream` |
+| Paper web page / client | `apps/web/src/app/paper`, `apps/web/src/lib/api/paperClient.ts` |
+| Trade workspace components | `apps/web/src/components/trade` (layout, chart, book, trades, order forms, OCO, top-up) |
+| Trade workspace logic (node-tested) | `apps/web/src/lib/trade` (`orderMath`, `bookModel`, `candleSeries`, `marketStream`, `marketStore`, `orderGroups`) |
+| Trade workspace hooks | `apps/web/src/hooks/useMarketStream.ts`, `useMarketDataClient.ts`, `useSymbolRules.ts`, `useUniverse.ts` |
+| Signals API / store | `apps/api/internal/signalapi`, `apps/api/internal/store/signalstore.go` |
+| Signal detectors / sink (RVOL, Donchian, squeeze) | `apps/api/internal/signaldetect`, `apps/api/internal/scanloop/fanout.go` |
+| Signals page / client | `apps/web/src/app/signals`, `apps/web/src/components/signals`, `apps/web/src/lib/api/signalsClient.ts` |
+| News sources / tagger / poller | `apps/api/internal/news` |
+| News API / store | `apps/api/internal/newsapi`, `apps/api/internal/store/newsstore.go` |
+| Paper futures engine (pure) | `apps/api/internal/paperfutures` (`fill.go`, `margin.go`, `events.go`, `brackets.go`, `snapshot.json`) |
+| Paper futures store | `apps/api/internal/store/paperfuturesstore*.go`, `futuressymbols.go` |
+| Paper futures matcher / jobs (worker) | `apps/api/internal/paperfuturesmatch`, `apps/api/cmd/worker/futures.go` |
+| Futures market data (fstream, exchangeInfo, brackets) | `apps/api/internal/binance/futures.go`, `futuresstream.go`, `brackets.go`, `apps/api/internal/prices/futures.go` |
+| Paper futures API | `apps/api/internal/paperapi/futures.go`, `futures_dto.go` |
+| Futures klines / market stream (API) | `apps/api/internal/marketdata/futures.go`, `apps/api/internal/marketstream` (`FuturesKeys`) |
+| Futures focus sockets (worker) | `apps/api/cmd/worker/marketstream.go` (`futuresFocusOptions`, `focusGroup`) |
+| Paper futures web | `apps/web/src/app/paper/futures`, `apps/web/src/components/futures`, `apps/web/src/lib/api/paperFuturesClient.ts`, `docs/paper-futures.md` |
+| News tab / client | `apps/web/src/components/signals/NewsTab.tsx`, `apps/web/src/lib/api/newsClient.ts`, `apps/web/src/lib/news` |
 
 When unsure, read `apps/api/README.md` and the active OpenSpec design before inventing new patterns.

@@ -47,14 +47,27 @@ type fakeStore struct {
 	replaceErr error
 }
 
-func (s *fakeStore) ReplaceUniverse(_ context.Context, universe []binance.SymbolInfo) error {
+func (s *fakeStore) ReplaceUniverse(_ context.Context, universe []binance.SymbolInfo) ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.replaceErr != nil {
-		return s.replaceErr
+		return nil, s.replaceErr
 	}
+
+	// Mirrors the store: what was eligible before and is absent now has been retired.
+	kept := make(map[string]struct{}, len(universe))
+	for _, info := range universe {
+		kept[info.Symbol] = struct{}{}
+	}
+	var retired []string
+	for _, info := range s.universe {
+		if _, ok := kept[info.Symbol]; !ok {
+			retired = append(retired, info.Symbol)
+		}
+	}
+
 	s.universe = universe
-	return nil
+	return retired, nil
 }
 
 func (s *fakeStore) ScanSymbols(context.Context, float64, int) ([]string, error) {
@@ -256,6 +269,85 @@ func TestContiguousCandleCloseAppendsWithoutRefetching(t *testing.T) {
 	}
 }
 
+// A close event can only arrive once its candle has closed, and by then the stored series
+// is stale under the candle clock: its next candle is the one that just closed. Reading the
+// series through the freshness rule here found nothing every time, so every close fell
+// through to a refetch and the whole universe hit the weight budget at once.
+func TestCandleCloseAppendsWhenTheEventArrivesAfterTheClose(t *testing.T) {
+	redisClient := testRedis(t)
+	stub := &binanceStub{}
+	closingOpen := int64(1_700_000_000_000)
+	nowMs := closingOpen
+	now := func() time.Time { return time.UnixMilli(nowMs) }
+
+	service, klineCache := newService(t, redisClient, stub, &fakeStore{}, now, nil)
+	ctx := context.Background()
+
+	klineCache.Put(ctx, "BTCUSDT", indicators.TF1h, []indicators.Candle{
+		candle(closingOpen-2*hourMs, closingOpen-hourMs-1),
+		candle(closingOpen-hourMs, closingOpen-1),
+	})
+
+	// The closing candle has closed and the event arrives a second later.
+	nowMs = closingOpen + hourMs + 1_000
+	service.handleCandleClose(binance.CandleCloseEvent{
+		Symbol:    "BTCUSDT",
+		Timeframe: indicators.TF1h,
+		Candle:    candle(closingOpen, closingOpen+hourMs-1),
+	})
+
+	got, ok := klineCache.Get(ctx, "BTCUSDT", indicators.TF1h)
+	if !ok {
+		t.Fatal("a close that arrived after its candle closed was not appended")
+	}
+	if len(got) != 3 || got[2].OpenTime != closingOpen {
+		t.Fatalf("series after the close = %d candles ending at %d, want 3 ending at %d",
+			len(got), got[len(got)-1].OpenTime, closingOpen)
+	}
+	if stub.calls() != 0 {
+		t.Errorf("issued %d kline requests for a contiguous close, want 0", stub.calls())
+	}
+}
+
+// Appending on every close must not grow a series without bound: it is kept at the length
+// a fresh fetch would return, so the entry and its decode cost stay constant.
+func TestCandleCloseAppendKeepsTheSeriesAtTheFetchLength(t *testing.T) {
+	redisClient := testRedis(t)
+	stub := &binanceStub{}
+	limit := binance.KlineLimitFor(indicators.TF1h, binance.DefaultLongestEMA)
+	closingOpen := int64(1_700_000_000_000)
+	nowMs := closingOpen
+	now := func() time.Time { return time.UnixMilli(nowMs) }
+
+	service, klineCache := newService(t, redisClient, stub, &fakeStore{}, now, nil)
+	ctx := context.Background()
+
+	seeded := make([]indicators.Candle, limit)
+	for i := range seeded {
+		open := closingOpen - int64(limit-i)*hourMs
+		seeded[i] = candle(open, open+hourMs-1)
+	}
+	klineCache.Put(ctx, "BTCUSDT", indicators.TF1h, seeded)
+
+	nowMs = closingOpen + hourMs + 1_000
+	service.handleCandleClose(binance.CandleCloseEvent{
+		Symbol:    "BTCUSDT",
+		Timeframe: indicators.TF1h,
+		Candle:    candle(closingOpen, closingOpen+hourMs-1),
+	})
+
+	got, ok := klineCache.Get(ctx, "BTCUSDT", indicators.TF1h)
+	if !ok {
+		t.Fatal("series went missing after a contiguous close")
+	}
+	if len(got) != limit {
+		t.Fatalf("series length = %d, want %d", len(got), limit)
+	}
+	if got[0].OpenTime != seeded[1].OpenTime || got[limit-1].OpenTime != closingOpen {
+		t.Errorf("trimmed the wrong end: first open %d, last open %d", got[0].OpenTime, got[limit-1].OpenTime)
+	}
+}
+
 // A gap means candles closed while the shard was disconnected. Appending across it would
 // leave a hole in the series and classify on discontinuous data.
 func TestGappedCandleCloseInvalidatesRatherThanAppending(t *testing.T) {
@@ -424,6 +516,71 @@ func TestUniverseCycleEmitsTheSummaryWithNumericAttributes(t *testing.T) {
 	}
 	if summary["symbols_errored"] != float64(0) {
 		t.Errorf("symbols_errored = %v, want 0", summary["symbols_errored"])
+	}
+}
+
+// Paper trading keeps its eligible-symbol set and its open orders in step with the universe
+// through this hook, so it must see both the new set and exactly what was retired.
+func TestUniverseRefreshReportsEligibleAndRetiredSymbols(t *testing.T) {
+	redisClient := testRedis(t)
+	stub := &binanceStub{}
+	now := func() time.Time { return time.UnixMilli(1_700_000_000_000) }
+
+	store := &fakeStore{universe: []binance.SymbolInfo{
+		{Symbol: "BTCUSDT"}, {Symbol: "ETHUSDT"}, {Symbol: "XRPUSDT"},
+	}}
+	service, _ := newService(t, redisClient, stub, store, now, nil)
+
+	var calls int
+	var gotEligible, gotRetired []string
+	service.onUniverseRefreshed = func(_ context.Context, eligible, retired []string) {
+		calls++
+		gotEligible, gotRetired = eligible, retired
+	}
+
+	if err := service.refreshUniverse(context.Background()); err != nil {
+		t.Fatalf("refresh universe: %v", err)
+	}
+
+	if calls != 1 {
+		t.Fatalf("hook called %d times, want 1", calls)
+	}
+	if fmt.Sprint(gotEligible) != "[BTCUSDT ETHUSDT]" {
+		t.Errorf("eligible = %v, want [BTCUSDT ETHUSDT]", gotEligible)
+	}
+	if fmt.Sprint(gotRetired) != "[XRPUSDT]" {
+		t.Errorf("retired = %v, want [XRPUSDT]", gotRetired)
+	}
+
+	// The hook's slice is a copy: a consumer reordering it must not change what the
+	// reconcile path subscribes to.
+	gotEligible[0] = "MUTATED"
+	service.mu.Lock()
+	first := service.scanSymbols[0]
+	service.mu.Unlock()
+	if first != "BTCUSDT" {
+		t.Errorf("the hook shares the scan set's backing array: scanSymbols[0] = %s", first)
+	}
+}
+
+// A failed refresh must not reach the hook: an empty or partial view would read as every
+// symbol delisting at once.
+func TestFailedUniverseRefreshDoesNotCallTheHook(t *testing.T) {
+	redisClient := testRedis(t)
+	stub := &binanceStub{}
+	now := func() time.Time { return time.UnixMilli(1_700_000_000_000) }
+
+	store := &fakeStore{replaceErr: fmt.Errorf("database unavailable")}
+	service, _ := newService(t, redisClient, stub, store, now, nil)
+
+	called := false
+	service.onUniverseRefreshed = func(context.Context, []string, []string) { called = true }
+
+	if err := service.refreshUniverse(context.Background()); err == nil {
+		t.Fatal("refresh succeeded against a failing store")
+	}
+	if called {
+		t.Error("the hook ran after a failed refresh")
 	}
 }
 

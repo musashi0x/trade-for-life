@@ -447,3 +447,878 @@ export interface TelegramAlertMessage {
   /** The fully rendered Vietnamese text. */
   text: string;
 }
+
+/**
+ * Paper trading (`/v1/paper/*`, Clerk bearer token).
+ *
+ * Every order, fill and account is simulated: the API matches against live price samples and
+ * never touches a Binance order endpoint. Money, quantity and price fields are decimal
+ * STRINGS so no precision is lost between Go's decimal type and the browser. The web
+ * formats them for display and never does money math with them.
+ */
+
+/** A base-10 decimal serialised as a string, for example `"10000.00"`. */
+export type DecimalString = string;
+
+export type PaperSide = 'BUY' | 'SELL';
+/**
+ * `LIMIT_MAKER` is post-only: refused if it would take liquidity on arrival. The two stop
+ * types wait for a trigger (`stopPrice` and/or `trailingDelta`) before working as a limit.
+ */
+export type PaperOrderType =
+  'MARKET' | 'LIMIT' | 'LIMIT_MAKER' | 'STOP_LOSS_LIMIT' | 'TAKE_PROFIT_LIMIT';
+/**
+ * A stop order stays `NEW` before and after it triggers (see `PaperOrder.isWorking`), as on
+ * Binance. `EXPIRED` is the losing leg of an OCO list.
+ */
+export type PaperOrderStatus = 'NEW' | 'FILLED' | 'CANCELED' | 'EXPIRED';
+/** Whether a fill added liquidity (limit) or took it (market). */
+export type PaperLiquidity = 'MAKER' | 'TAKER';
+
+/** One asset's balance. `locked` is held by open limit orders. */
+export interface PaperBalance {
+  asset: string;
+  free: DecimalString;
+  locked: DecimalString;
+}
+
+/** An open holding in a non-quote asset, with PnL marked to the latest price sample. */
+export interface PaperPosition {
+  asset: string;
+  symbol: string;
+  quantity: DecimalString;
+  avgCost: DecimalString;
+  realizedPnl: DecimalString;
+  /** Null when no usable price sample exists for the symbol. */
+  markPrice: DecimalString | null;
+  /** Null exactly when `markPrice` is null. */
+  unrealizedPnl: DecimalString | null;
+  /** True when the mark is older than the server's staleness limit. */
+  priceStale: boolean;
+}
+
+/** `GET /v1/paper/account`, `POST /v1/paper/account/reset`. */
+export interface PaperAccount {
+  simulated: true;
+  /** Reset counter; increments on every reset. */
+  epoch: number;
+  startingBalance: DecimalString;
+  balances: PaperBalance[];
+  positions: PaperPosition[];
+  equity: DecimalString;
+  /** True when at least one holding was valued with a stale price. */
+  equityStale: boolean;
+  /** Virtual USDT topped up since the last reset. A reset zeroes it. */
+  netDeposits: DecimalString;
+  /**
+   * Signed net of transfers with the futures wallet since the last reset: negative when more
+   * went to futures than came back. A reset zeroes it.
+   */
+  netTransfers: DecimalString;
+  /**
+   * `equity - startingBalance - netDeposits - netTransfers`, computed by the server so neither a
+   * top-up nor a transfer reads as profit or loss. Valued with the same marks as `equity`, so it
+   * is approximate when `equityStale`.
+   */
+  totalPnl: DecimalString;
+  /** The most one top-up may add (`PAPER_TOPUP_MAX`). */
+  topupMax: DecimalString;
+  /**
+   * Room left under the account cap this epoch: the cap minus `startingBalance` minus
+   * `netDeposits`, never below zero. It is not limited by `topupMax`; the next deposit may add
+   * the smaller of the two. A reset restores it.
+   */
+  depositRemaining: DecimalString;
+  openOrderCount: number;
+  createdAt: string;
+}
+
+export interface PaperOrder {
+  simulated: true;
+  id: string;
+  clientOrderId: string;
+  symbol: string;
+  side: PaperSide;
+  type: PaperOrderType;
+  /** Limit price; null for `MARKET`. */
+  price: DecimalString | null;
+  /** Base-asset quantity; the executed quantity for a quote-amount market order. */
+  quantity: DecimalString;
+  /** Quote amount a market buy was placed with; null otherwise. */
+  quoteQuantity: DecimalString | null;
+  status: PaperOrderStatus;
+  /** Why a `CANCELED` order was canceled, for example a user cancel or an account reset. */
+  cancelReason: string | null;
+  acceptedAt: string;
+  updatedAt: string;
+  /** Trigger price of a stop type (or, with `trailingDelta`, its activation price); else null. */
+  stopPrice: DecimalString | null;
+  /** Trailing distance in basis points (100 = 1%); null unless the order trails. */
+  trailingDelta: number | null;
+  /** Binance event ms at which trailing started tracking; null until then. */
+  trailingTime: number | null;
+  /**
+   * The tracked high (SELL) or low (BUY) of a trailing order as last checkpointed by the
+   * server; it may lag the live value by a few seconds. Null until tracking starts.
+   */
+  trailingExtreme: DecimalString | null;
+  /**
+   * False only for a stop order that has not triggered yet. Every other order works from
+   * acceptance.
+   */
+  isWorking: boolean;
+  /**
+   * Epoch ms the order started working: the triggering price sample's event time for a stop
+   * order (null until it triggers), the acceptance time for every other type.
+   */
+  workingTime: number | null;
+  /** The OCO list this order is a leg of; null for a standalone order. */
+  orderListId: string | null;
+  /** Why an `EXPIRED` order expired (`OCO_TRIGGER`); null for every other status. */
+  expiryReason: string | null;
+}
+
+export interface PaperFill {
+  simulated: true;
+  id: string;
+  orderId: string;
+  symbol: string;
+  side: PaperSide;
+  price: DecimalString;
+  quantity: DecimalString;
+  quoteAmount: DecimalString;
+  /** Charged in USDT. */
+  fee: DecimalString;
+  feeRate: DecimalString;
+  liquidity: PaperLiquidity;
+  /** The price sample the fill was derived from, before slippage. */
+  referencePrice: DecimalString;
+  filledAt: string;
+}
+
+export type PaperActivityType =
+  | 'ORDER_CREATED'
+  | 'ORDER_TRIGGERED'
+  | 'ORDER_FILLED'
+  | 'ORDER_EXPIRED'
+  | 'ORDER_CANCELED'
+  | 'ACCOUNT_RESET'
+  | 'ACCOUNT_DEPOSIT'
+  /** A transfer with the futures wallet; it appears on both the spot and the futures feed. */
+  | 'TRANSFER';
+
+/**
+ * One virtual USDT top-up: the body of `POST /v1/paper/account/deposit` and the `deposit` of an
+ * `ACCOUNT_DEPOSIT` activity entry.
+ */
+export interface PaperDeposit {
+  simulated: true;
+  id: string;
+  /** The idempotency key the deposit was made with (generated by the server when omitted). */
+  clientRef: string;
+  amount: DecimalString;
+  createdAt: string;
+}
+
+/** One entry of the per-account activity feed. `seq` increases monotonically per account. */
+export interface PaperActivityEntry {
+  seq: number;
+  type: PaperActivityType;
+  /** Null for the entries that are not about an order (`ACCOUNT_RESET`, `ACCOUNT_DEPOSIT`). */
+  order: PaperOrder | null;
+  /** Set only for `ORDER_FILLED`. */
+  fill: PaperFill | null;
+  /** Set only for `ACCOUNT_DEPOSIT`. */
+  deposit: PaperDeposit | null;
+  createdAt: string;
+  /** The OCO list the entry's order belongs to; null otherwise. */
+  orderListId: string | null;
+}
+
+export interface PaperEquityPoint {
+  takenAt: string;
+  equity: DecimalString;
+  /** The account's `netDeposits` at the moment of the snapshot. */
+  netDeposits: DecimalString;
+  /** The account's `netTransfers` at the moment of the snapshot. */
+  netTransfers: DecimalString;
+  /**
+   * `equity - startingBalance - netDeposits - netTransfers`: what to plot, since deposits and
+   * transfers move `equity`.
+   */
+  pnl: DecimalString;
+}
+
+/**
+ * `GET /v1/paper/rules/:symbol` (cacheable for an hour).
+ *
+ * The rules the server validates an order against, for display-time help only: snapping
+ * inputs to the grid, sizing the slider, showing the minimum order value. The server stays
+ * authoritative and re-validates every order. An untradable symbol is a `400`
+ * `PAPER_SYMBOL_UNAVAILABLE`.
+ */
+export interface PaperSymbolRules {
+  symbol: string;
+  baseAsset: string;
+  quoteAsset: string;
+  /** Price grid (`PRICE_FILTER.tickSize`); applies to `price` and `stopPrice`. */
+  tickSize: DecimalString;
+  /** Quantity grid (`LOT_SIZE.stepSize`). */
+  stepSize: DecimalString;
+  minQty: DecimalString;
+  /** Null when the symbol publishes no maximum quantity. */
+  maxQty: DecimalString | null;
+  /** Minimum order value in USDT, measured at the limit price for limit-style orders. */
+  minNotional: DecimalString;
+  /**
+   * `trailingDelta` bounds in basis points: the symbol's `TRAILING_DELTA` filter, or 10–2000
+   * when it publishes none. "Above" bounds apply when the stop sits above the market, "below"
+   * bounds when it sits below.
+   */
+  minTrailingAboveDelta: number;
+  maxTrailingAboveDelta: number;
+  minTrailingBelowDelta: number;
+  maxTrailingBelowDelta: number;
+  /** Binance's per-symbol permissions; false when exchangeInfo did not say. */
+  allowTrailingStop: boolean;
+  ocoAllowed: boolean;
+  /** The server's fee rates as fractions (`"0.001"` is 0.1%). */
+  makerFee: DecimalString;
+  takerFee: DecimalString;
+}
+
+/**
+ * `POST /v1/paper/orders` body.
+ *
+ * Provide `quantity` or, for a market buy, `quoteQuantity`. `price` is required for every type
+ * but `MARKET`. The stop types need `stopPrice`, `trailingDelta`, or both, and no other type
+ * may carry either. Resending the same `clientOrderId` returns the existing order instead of
+ * placing another.
+ */
+export interface PlacePaperOrderRequest {
+  symbol: string;
+  side: PaperSide;
+  type: PaperOrderType;
+  quantity?: DecimalString;
+  quoteQuantity?: DecimalString;
+  price?: DecimalString;
+  stopPrice?: DecimalString;
+  /** Basis points, an integer within the symbol's trailing bounds. */
+  trailingDelta?: number;
+  clientOrderId?: string;
+}
+
+/**
+ * `POST /v1/paper/account/deposit` body: add virtual USDT to the free balance.
+ *
+ * Capped per request (`PaperAccount.topupMax`) and per epoch (`PaperAccount.depositRemaining`);
+ * a breach is a `400` `PAPER_DEPOSIT_LIMIT` whose message names the figures. A deposit never
+ * counts as profit: it raises `equity` and `netDeposits` together, so `totalPnl` is unchanged.
+ * Resending the same `clientRef` with the same amount returns the original deposit (200, not
+ * 201) without crediting again; reusing it with another amount, or after a reset, is a `400`
+ * `PAPER_INVALID_ORDER`.
+ */
+export interface PaperDepositRequest {
+  amount: DecimalString;
+  clientRef?: string;
+}
+
+/**
+ * `POST /v1/paper/orderList/oco` body: Binance's legacy OCO shape. `price` is the `LIMIT_MAKER`
+ * leg; `stopPrice` and `stopLimitPrice` are the `STOP_LOSS_LIMIT` leg's trigger and limit. Both
+ * legs share `side` and `quantity`. The prices must straddle the market strictly: for a `SELL`
+ * `price > market > stopPrice`, for a `BUY` `price < market < stopPrice`, else `400`
+ * `PAPER_INVALID_OCO_PRICES`. Resending the same `listClientOrderId` returns the existing list.
+ */
+export interface PlacePaperOcoRequest {
+  symbol: string;
+  side: PaperSide;
+  quantity: DecimalString;
+  price: DecimalString;
+  stopPrice: DecimalString;
+  stopLimitPrice: DecimalString;
+  listClientOrderId?: string;
+}
+
+/** Binance's two views of a list's state, derived from one stored status. */
+export type PaperListStatusType = 'EXEC_STARTED' | 'ALL_DONE';
+export type PaperListOrderStatus = 'EXECUTING' | 'ALL_DONE';
+
+/**
+ * An OCO list: `POST /v1/paper/orderList/oco` (201, or 200 for a replay) and
+ * `DELETE /v1/paper/orderList/:id`. When one leg fills, or the stop leg triggers, the other
+ * leg ends `EXPIRED`; cancelling either leg (or the list) cancels both. The list reserves its
+ * funds once for both legs, so the legs' own balances show nothing locked.
+ */
+export interface PaperOrderList {
+  simulated: true;
+  orderListId: string;
+  listClientOrderId: string;
+  contingencyType: 'OCO';
+  listStatusType: PaperListStatusType;
+  listOrderStatus: PaperListOrderStatus;
+  symbol: string;
+  /** The `STOP_LOSS_LIMIT` leg first, then the `LIMIT_MAKER` leg. */
+  orders: PaperOrder[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** `POST /v1/paper/orders` (201). `fill` is null while a limit order rests. */
+export interface PlacePaperOrderResponse {
+  order: PaperOrder;
+  fill: PaperFill | null;
+}
+
+/** `GET /v1/paper/orders?status=open|all&cursor=`. */
+export interface PaperOrdersResponse {
+  orders: PaperOrder[];
+  nextCursor: string | null;
+}
+
+/** `GET /v1/paper/fills?cursor=`. */
+export interface PaperFillsResponse {
+  fills: PaperFill[];
+  nextCursor: string | null;
+}
+
+/**
+ * `GET /v1/paper/activity?after=<seq>&limit=`. Entries ascend by `seq`. `nextCursor` is the
+ * last returned `seq`, or the `after` the caller sent when there are no entries.
+ */
+export interface PaperActivityResponse {
+  entries: PaperActivityEntry[];
+  nextCursor: number;
+}
+
+/** `GET /v1/paper/equity?from=<ISO>&to=<ISO>`. */
+export interface PaperEquityResponse {
+  points: PaperEquityPoint[];
+}
+
+/** `ApiErrorResponse.error.code` values the paper endpoints can return. */
+export type PaperErrorCode =
+  | 'PAPER_SYMBOL_UNAVAILABLE'
+  | 'PAPER_INVALID_PRICE'
+  | 'PAPER_INVALID_QUANTITY'
+  | 'PAPER_MIN_NOTIONAL'
+  | 'PAPER_INSUFFICIENT_BALANCE'
+  | 'PAPER_PRICE_UNAVAILABLE'
+  | 'PAPER_TOO_MANY_OPEN_ORDERS'
+  | 'PAPER_ORDER_NOT_OPEN'
+  | 'PAPER_INVALID_ORDER'
+  | 'PAPER_WOULD_TRIGGER_IMMEDIATELY'
+  | 'PAPER_WOULD_MATCH_IMMEDIATELY'
+  | 'PAPER_INVALID_STOP_PRICE'
+  | 'PAPER_INVALID_TRAILING_DELTA'
+  | 'PAPER_INVALID_OCO_PRICES'
+  | 'PAPER_DEPOSIT_LIMIT'
+  | 'PAPER_FUTURES_SYMBOL_UNAVAILABLE'
+  | 'PAPER_FUTURES_INSUFFICIENT_MARGIN'
+  | 'PAPER_FUTURES_REDUCE_ONLY_REJECTED'
+  | 'PAPER_FUTURES_LEVERAGE_NOT_ALLOWED'
+  | 'PAPER_FUTURES_LEVERAGE_LOCKED'
+  | 'PAPER_FUTURES_MARGIN_REDUCE_LIMIT'
+  | 'PAPER_TRANSFER_INSUFFICIENT';
+
+/**
+ * Paper futures: simulated Binance USDⓈ-M perpetuals, isolated margin, one-way mode
+ * (`/v1/paper/futures/*`, Clerk-gated, and the public `GET /v1/futures/premiumIndex`).
+ *
+ * The futures wallet starts empty and is funded by transfers from the spot paper account.
+ * Every money field is a decimal string, and every derived figure (unrealized PnL, liquidation
+ * price, equity, PnL) is computed by the server, so the browser does no money math.
+ */
+
+export type PaperFuturesSide = 'BUY' | 'SELL';
+export type PaperPositionSide = 'LONG' | 'SHORT';
+export type PaperFuturesOrderType = 'MARKET' | 'LIMIT' | 'STOP_MARKET' | 'TAKE_PROFIT_MARKET';
+/** Which price a stop's condition reads: the last trade (Binance's default) or the mark. */
+export type PaperWorkingType = 'CONTRACT_PRICE' | 'MARK_PRICE';
+export type PaperFuturesOrderStatus = 'NEW' | 'FILLED' | 'CANCELED' | 'EXPIRED';
+export type PaperTransferType = 'SPOT_TO_FUTURES' | 'FUTURES_TO_SPOT';
+export type PaperFuturesIncomeType =
+  | 'TRANSFER'
+  | 'REALIZED_PNL'
+  | 'COMMISSION'
+  | 'FUNDING_FEE'
+  | 'LIQUIDATION';
+export type PaperFuturesCloseReason = 'CLOSED' | 'LIQUIDATED' | 'RESET' | 'DELISTED';
+export type PaperFuturesActivityType =
+  | 'ORDER_CREATED'
+  | 'ORDER_FILLED'
+  | 'ORDER_EXPIRED'
+  | 'ORDER_CANCELED'
+  | 'POSITION_LIQUIDATED'
+  | 'FUNDING_FEE'
+  | 'TRANSFER'
+  | 'ACCOUNT_RESET';
+
+/** An isolated position. Mark-derived fields are null while the mark is missing or stale. */
+export interface PaperFuturesPosition {
+  simulated: true;
+  id: string;
+  symbol: string;
+  side: PaperPositionSide;
+  quantity: DecimalString;
+  entryPrice: DecimalString;
+  markPrice: DecimalString | null;
+  /** Display only; liquidation is decided by the margin condition at each mark. Null: never. */
+  liquidationPrice: DecimalString | null;
+  bankruptcyPrice: DecimalString;
+  leverage: number;
+  isolatedMargin: DecimalString;
+  notional: DecimalString | null;
+  unrealizedPnl: DecimalString | null;
+  /** Unrealized PnL over the opening margin, as a fraction (0.25 is 25%). */
+  roe: DecimalString | null;
+  realizedPnl: DecimalString;
+  openedAt: string;
+  closedAt: string | null;
+  closeReason: PaperFuturesCloseReason | null;
+}
+
+/** `GET /v1/paper/futures/account`. */
+export interface PaperFuturesAccount {
+  simulated: true;
+  epoch: number;
+  /** Free: what new margin and transfers out can use. */
+  availableBalance: DecimalString;
+  /** Free plus isolated margin plus open-order reservations. */
+  walletBalance: DecimalString;
+  positionMargin: DecimalString;
+  orderMargin: DecimalString;
+  unrealizedPnl: DecimalString;
+  /** Wallet plus unrealized PnL, each isolated position floored at zero. */
+  equity: DecimalString;
+  equityStale: boolean;
+  netTransfers: DecimalString;
+  /** `equity - netTransfers`. */
+  totalPnl: DecimalString;
+  /** The spot account's free USDT, for the transfer dialog. */
+  spotAvailable: DecimalString;
+  positions: PaperFuturesPosition[];
+  openOrderCount: number;
+  /** Leverage the user has set, by symbol; anything absent uses `defaultLeverage`. */
+  leverage: Record<string, number>;
+  defaultLeverage: number;
+}
+
+export interface PaperFuturesOrder {
+  simulated: true;
+  id: string;
+  clientOrderId: string;
+  symbol: string;
+  side: PaperFuturesSide;
+  type: PaperFuturesOrderType;
+  /** Null only for a closePosition stop. */
+  quantity: DecimalString | null;
+  price: DecimalString | null;
+  stopPrice: DecimalString | null;
+  workingType: PaperWorkingType;
+  reduceOnly: boolean;
+  closePosition: boolean;
+  leverage: number;
+  status: PaperFuturesOrderStatus;
+  cancelReason: string | null;
+  /** Why an order ended without a fill: REDUCE_ONLY, NO_POSITION, INSUFFICIENT_MARGIN, ... */
+  expiryReason: string | null;
+  lockedAmount: DecimalString;
+  acceptedAt: string;
+  /** Binance event time (ms) of the sample that triggered a stop. */
+  workingTime: number | null;
+  updatedAt: string;
+}
+
+/** One fill leg; a flip writes a close leg and an open leg. */
+export interface PaperFuturesFill {
+  simulated: true;
+  id: string;
+  /** Null for a liquidation. */
+  orderId: string | null;
+  positionId: string;
+  symbol: string;
+  side: PaperFuturesSide;
+  price: DecimalString;
+  quantity: DecimalString;
+  fee: DecimalString;
+  feeRate: DecimalString;
+  liquidity: 'MAKER' | 'TAKER';
+  isLiquidation: boolean;
+  realizedPnl: DecimalString;
+  positionAmtAfter: DecimalString;
+  referencePrice: DecimalString;
+  referenceTime: number;
+  filledAt: string;
+}
+
+export interface PaperFuturesIncome {
+  id: string;
+  type: PaperFuturesIncomeType;
+  symbol: string | null;
+  /** Signed: what the wallet gained (positive) or lost (negative). */
+  amount: DecimalString;
+  positionId: string | null;
+  fundingTime: number | null;
+  fundingRate: DecimalString | null;
+  markPrice: DecimalString | null;
+  createdAt: string;
+}
+
+export interface PaperTransfer {
+  id: string;
+  type: PaperTransferType;
+  amount: DecimalString;
+  clientRef: string;
+  createdAt: string;
+}
+
+/** `POST /v1/paper/futures/transfer`. 201 when new, 200 for a `clientRef` replay. */
+export interface PaperTransferRequest {
+  type: PaperTransferType;
+  amount: DecimalString;
+  clientRef?: string;
+}
+
+export interface PaperTransferResponse {
+  simulated: true;
+  transfer: PaperTransfer;
+  spotAvailable: DecimalString;
+  futuresBalance: DecimalString;
+}
+
+/** `POST /v1/paper/futures/orders`. */
+export interface PaperFuturesOrderRequest {
+  symbol: string;
+  side: PaperFuturesSide;
+  type: PaperFuturesOrderType;
+  quantity?: DecimalString;
+  price?: DecimalString;
+  stopPrice?: DecimalString;
+  workingType?: PaperWorkingType;
+  reduceOnly?: boolean;
+  closePosition?: boolean;
+  clientOrderId?: string;
+}
+
+export interface PaperFuturesPlaceResponse {
+  order: PaperFuturesOrder;
+  fills: PaperFuturesFill[];
+  position: PaperFuturesPosition | null;
+}
+
+/** `POST /v1/paper/futures/leverage`. */
+export interface PaperFuturesLeverageRequest {
+  symbol: string;
+  leverage: number;
+}
+
+/** `POST /v1/paper/futures/positionMargin`. */
+export interface PaperFuturesMarginRequest {
+  symbol: string;
+  amount: DecimalString;
+  type: 'ADD' | 'REDUCE';
+}
+
+export interface PaperFuturesActivityEntry {
+  seq: number;
+  type: PaperFuturesActivityType;
+  market: 'SPOT' | 'FUTURES';
+  order: PaperFuturesOrder | null;
+  fill: PaperFuturesFill | null;
+  position: PaperFuturesPosition | null;
+  income: PaperFuturesIncome | null;
+  transfer: PaperTransfer | null;
+  createdAt: string;
+}
+
+/** `GET /v1/paper/futures/activity?after=<seq>`: futures entries plus TRANSFER and ACCOUNT_RESET. */
+export interface PaperFuturesActivityResponse {
+  entries: PaperFuturesActivityEntry[];
+  nextCursor: number;
+}
+
+export interface PaperFuturesTier {
+  notionalFloor: DecimalString;
+  notionalCap: DecimalString;
+  maintMarginRate: DecimalString;
+  maintAmount: DecimalString;
+  maxLeverage: number;
+}
+
+/** `GET /v1/paper/futures/rules/:symbol`. */
+export interface PaperFuturesRules {
+  symbol: string;
+  tickSize: DecimalString;
+  minPrice: DecimalString;
+  maxPrice: DecimalString;
+  stepSize: DecimalString;
+  minQty: DecimalString;
+  maxQty: DecimalString;
+  marketStepSize: DecimalString;
+  marketMinQty: DecimalString;
+  marketMaxQty: DecimalString;
+  minNotional: DecimalString;
+  makerFee: DecimalString;
+  takerFee: DecimalString;
+  maxLeverage: number;
+  brackets: PaperFuturesTier[];
+  /** LIVE (daily refresh), SNAPSHOT (committed table) or FALLBACK (conservative default). */
+  bracketSource: 'LIVE' | 'SNAPSHOT' | 'FALLBACK';
+  bracketsUpdatedAt: string | null;
+}
+
+export interface PaperFuturesEquityPoint {
+  takenAt: string;
+  equity: DecimalString;
+  netTransfers: DecimalString;
+  /** `equity - netTransfers`. */
+  pnl: DecimalString;
+}
+
+/** `GET /v1/futures/premiumIndex?symbol=` (public). */
+export interface FuturesPremiumIndex {
+  symbol: string;
+  markPrice: DecimalString;
+  indexPrice: DecimalString | null;
+  lastFundingRate: DecimalString | null;
+  /** Epoch ms of the next funding settlement. */
+  nextFundingTime: number | null;
+  /** Binance event time (ms) of the mark. */
+  time: number;
+  lastPrice: DecimalString | null;
+  lastPriceTime: number | null;
+}
+
+/**
+ * Market signals (`GET /v1/signals`, public market data).
+ *
+ * A signal is a fact about the market recorded once by the worker and served to everyone,
+ * newest first. Prices are decimal strings like every money field in the API.
+ */
+
+export type SignalKind =
+  | 'CROSSOVER_CONFIRMED'
+  | 'RVOL_SPIKE'
+  | 'DONCHIAN_BREAKOUT'
+  | 'SQUEEZE_BREAKOUT';
+export type SignalDirection = 'UP' | 'DOWN';
+/** The timeframes the crossover producer evaluates; the only ones the filter accepts. */
+export type SignalTimeframe = '1h' | '4h' | '1d';
+
+export interface MarketSignal {
+  /** The producer's idempotency key; stable across polls, so it is the merge key. */
+  eventId: string;
+  kind: SignalKind;
+  symbol: string;
+  timeframe: SignalTimeframe;
+  direction: SignalDirection;
+  /** Close of the evaluated candle (the confirm candle for a crossover). */
+  price: DecimalString;
+  /** EMA7 at the confirm candle. Null for every kind but a crossover. */
+  emaFast: DecimalString | null;
+  /** EMA25 at the confirm candle. Null for every kind but a crossover. */
+  emaSlow: DecimalString | null;
+  /** Open time of the evaluated candle, RFC 3339. */
+  candleOpenTime: string;
+  /** Open time of the cross candle, RFC 3339. Null for every kind but a crossover. */
+  crossOpenTime: string | null;
+  detectedAt: string;
+  /**
+   * The kind's own measurements, empty for a crossover. Typed loosely on purpose: a newer API
+   * can serve a kind this build has never seen, and a reader checks the keys it needs. The
+   * shapes per kind are `RvolSpikeDetails`, `DonchianBreakoutDetails` and
+   * `SqueezeBreakoutDetails`.
+   */
+  details: SignalDetails;
+  /** True when the worker replayed this confirm after a gap rather than seeing it live. */
+  catchUp: boolean;
+}
+
+export type SignalDetails = Record<string, unknown>;
+
+/** `details` of `RVOL_SPIKE`: the candle's volume against the prior 20 candles' mean. */
+export interface RvolSpikeDetails {
+  rvol: number;
+  avgVolume: number;
+  volume: number;
+}
+
+/** `details` of `DONCHIAN_BREAKOUT`: a close beyond the prior 20 candles' high or low. */
+export interface DonchianBreakoutDetails {
+  /** The broken high (direction UP) or low (DOWN). */
+  level: DecimalString;
+  period: number;
+  rvol: number;
+  /** True when `rvol` was at least 1.5. Volume never decides whether the signal is emitted. */
+  volumeConfirmed: boolean;
+}
+
+/** `details` of `SQUEEZE_BREAKOUT`: a close outside the bands after a narrow squeeze. */
+export interface SqueezeBreakoutDetails {
+  /** Band width, `(upper - lower) / middle`, at the candle before the break. */
+  bandwidth: number;
+  /** Fraction (0..1) of the 120 widths up to that candle that are no wider than it. */
+  bandwidthPercentile: number;
+  /** The band that was broken: `upperBand` for UP, `lowerBand` for DOWN. */
+  upperBand?: DecimalString;
+  lowerBand?: DecimalString;
+  rvol: number;
+}
+
+export interface SignalsResponse {
+  signals: MarketSignal[];
+  /** Pass back as `before` for the next older page; null on the last page. */
+  nextBefore: string | null;
+}
+
+/**
+ * News (`GET /v1/news`, public market data).
+ *
+ * Headlines the worker collects from public sources, tagged with the USDT pairs they name.
+ * Only the headline, link, time, source and category are stored; the article lives at `url`.
+ */
+
+export type NewsSource = 'binance' | 'decrypt' | 'bitcoinmagazine' | 'coindesk' | 'cointelegraph';
+/** `listing` and `delisting` come from Binance announcements; everything else is `news`. */
+export type NewsCategory = 'news' | 'listing' | 'delisting';
+
+export interface NewsItem {
+  /** Stable server id; the merge key across polls. */
+  id: string;
+  source: NewsSource;
+  /** Display name of the source, for example "Bitcoin Magazine". */
+  sourceName: string;
+  title: string;
+  /** Link to the original article. Always http(s); clients still check before linking. */
+  url: string;
+  category: NewsCategory;
+  /** USDT pairs the headline names, for example `["BTCUSDT"]`. May be empty. */
+  symbols: string[];
+  /** RFC 3339. */
+  publishedAt: string;
+}
+
+export interface NewsResponse {
+  items: NewsItem[];
+  /** Pass back as `before` for the next older page; null on the last page. */
+  nextBefore: string | null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live market stream — `GET /v1/market/stream?symbol=&interval=` (server-sent events)
+//
+// The stream opens with a snapshot (`ticker`, `depth`, `trades`, `kline` for the requested
+// interval, in that order, each only when the server holds one, then `status` when known) and
+// continues with live events. The SSE event name is the `type` below; the `data` line is the
+// JSON payload. Prices, quantities and volumes are Binance's decimal strings, passed through
+// verbatim so a book price clicked into the order form is the exact tick Binance printed.
+// A `: ping` comment arrives at least every 15 seconds.
+// ---------------------------------------------------------------------------------------------
+
+/** One order-book level: `[price, quantity]`. */
+export type MarketBookLevel = [price: DecimalString, quantity: DecimalString];
+
+/** `ticker`: Binance's rolling 24-hour window, with the change derived from open and last. */
+export interface MarketTicker24h {
+  symbol: string;
+  open: DecimalString;
+  high: DecimalString;
+  low: DecimalString;
+  last: DecimalString;
+  /** Base-asset volume. */
+  volume: DecimalString;
+  /** Quote-asset (USDT) volume. */
+  quoteVolume: DecimalString;
+  /** `last - open`. */
+  change: DecimalString;
+  /** `(last - open) / open × 100`, two decimal places; `"0.00"` when open is zero. */
+  changePercent: DecimalString;
+  /**
+   * Binance's time of the last update, epoch ms. A quiet pair only updates when it trades, so
+   * this is how old the figures are.
+   */
+  eventTime: number;
+}
+
+/** `GET /v1/market/tickers`: the busiest pairs by 24h quote volume, busiest first. */
+export interface MarketTickersResponse {
+  tickers: MarketTicker24h[];
+}
+
+/** `depth`: the top 20 levels each side, a full snapshot per event (≤ 5 per second). */
+export interface MarketDepth {
+  symbol: string;
+  /** Increases with every book change; keep the highest seen and ignore older events. */
+  lastUpdateId: number;
+  /** Best (highest) bid first. */
+  bids: MarketBookLevel[];
+  /** Best (lowest) ask first. */
+  asks: MarketBookLevel[];
+  /** When the server received the snapshot, epoch ms (Binance sends no time on this stream). */
+  time: number;
+}
+
+/** One aggregate trade. */
+export interface MarketTrade {
+  /** Binance's aggregate trade id, increasing per symbol. */
+  id: number;
+  price: DecimalString;
+  quantity: DecimalString;
+  /** Trade time, epoch ms. */
+  time: number;
+  /** True when the buyer's order was resting: the taker sold, so the trade prints as a sell. */
+  buyerMaker: boolean;
+}
+
+/**
+ * `trades`: a batch, newest first (≤ 50). A `snapshot` batch replaces the list; a live batch is
+ * prepended. Batches can overlap where the snapshot meets the live stream, so deduplicate on
+ * `id`.
+ */
+export interface MarketTrades {
+  symbol: string;
+  snapshot: boolean;
+  trades: MarketTrade[];
+}
+
+/** `kline`: one candle frame for the stream's interval, still forming until `closed`. */
+export interface MarketKlineFrame {
+  symbol: string;
+  interval: Timeframe;
+  openTime: number;
+  closeTime: number;
+  open: DecimalString;
+  high: DecimalString;
+  low: DecimalString;
+  close: DecimalString;
+  volume: DecimalString;
+  quoteVolume?: DecimalString;
+  closed: boolean;
+  /** Binance's event time, epoch ms. */
+  eventTime: number;
+}
+
+/** Whether the book, trades and candle are flowing for the symbol. */
+export type MarketStreamState = 'live' | 'stale';
+
+/**
+ * `status`: sent when the state changes. `stale` follows 10 seconds without data; `live`
+ * follows the first data after that. No status yet means the stream is still connecting.
+ */
+export interface MarketStreamStatus {
+  symbol: string;
+  state: MarketStreamState;
+  /** When the server last received data for the symbol, epoch ms; null when it never has. */
+  lastUpdate: number | null;
+}
+
+/** Every event the stream carries, discriminated by the SSE event name. */
+export type MarketStreamEvent =
+  | { type: 'ticker'; data: MarketTicker24h }
+  | { type: 'depth'; data: MarketDepth }
+  | { type: 'trades'; data: MarketTrades }
+  | { type: 'kline'; data: MarketKlineFrame }
+  | { type: 'status'; data: MarketStreamStatus };
+
+export type MarketStreamEventType = MarketStreamEvent['type'];

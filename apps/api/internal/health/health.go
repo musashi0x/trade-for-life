@@ -42,6 +42,12 @@ type Check struct {
 type Degradation struct {
 	Name     string
 	Degraded func() bool
+
+	// DegradedContext is the form for a subsystem whose state lives in another process —
+	// the worker's price feed, observed through Redis — and so needs I/O to answer. It runs
+	// under the probe's deadline, so a hung dependency cannot hang readiness. A
+	// degradation sets one of the two; when both are set either reporting true counts.
+	DegradedContext func(ctx context.Context) bool
 }
 
 // Checker runs the registered dependency probes.
@@ -66,15 +72,22 @@ func (c *Checker) WithDegradations(degradations ...Degradation) *Checker {
 
 // Degraded names the subsystems currently running in a reduced mode, sorted so the value is
 // stable between calls.
-func (c *Checker) Degraded() []string {
+func (c *Checker) Degraded(ctx context.Context) []string {
 	var names []string
 	for _, degradation := range c.degradations {
-		if degradation.Degraded != nil && degradation.Degraded() {
+		if degradation.isDegraded(ctx) {
 			names = append(names, degradation.Name)
 		}
 	}
 	sort.Strings(names)
 	return names
+}
+
+func (d Degradation) isDegraded(ctx context.Context) bool {
+	if d.Degraded != nil && d.Degraded() {
+		return true
+	}
+	return d.DegradedContext != nil && d.DegradedContext(ctx)
 }
 
 type dependencyStatus struct {
@@ -139,7 +152,7 @@ func (c *Checker) Ready(ectx echo.Context) error {
 		}
 	}
 
-	degraded := c.Degraded()
+	degraded := c.Degraded(ctx)
 	if code == http.StatusOK && len(degraded) > 0 {
 		// Still serving, but not at full capability. Reported in the body rather than as a
 		// failure so the platform keeps routing traffic here while an operator can still

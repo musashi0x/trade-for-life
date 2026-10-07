@@ -7,6 +7,8 @@ package dbgen
 
 import (
 	"context"
+
+	"github.com/shopspring/decimal"
 )
 
 const countEligibleSymbols = `-- name: CountEligibleSymbols :one
@@ -22,7 +24,7 @@ func (q *Queries) CountEligibleSymbols(ctx context.Context) (int64, error) {
 
 const getSymbol = `-- name: GetSymbol :one
 
-SELECT symbol, base_asset, quote_asset, quote_volume_24h, last_price, price_change_percent_24h, eligible, updated_at FROM symbols WHERE symbol = $1
+SELECT symbol, base_asset, quote_asset, quote_volume_24h, last_price, price_change_percent_24h, eligible, updated_at, tick_size, step_size, min_qty, max_qty, min_notional, min_trailing_above_delta, max_trailing_above_delta, min_trailing_below_delta, max_trailing_below_delta, allow_trailing_stop, oco_allowed FROM symbols WHERE symbol = $1
 `
 
 // Queries for the shared symbol universe.
@@ -42,6 +44,17 @@ func (q *Queries) GetSymbol(ctx context.Context, symbol string) (Symbol, error) 
 		&i.PriceChangePercent24h,
 		&i.Eligible,
 		&i.UpdatedAt,
+		&i.TickSize,
+		&i.StepSize,
+		&i.MinQty,
+		&i.MaxQty,
+		&i.MinNotional,
+		&i.MinTrailingAboveDelta,
+		&i.MaxTrailingAboveDelta,
+		&i.MinTrailingBelowDelta,
+		&i.MaxTrailingBelowDelta,
+		&i.AllowTrailingStop,
+		&i.OcoAllowed,
 	)
 	return i, err
 }
@@ -59,6 +72,60 @@ func (q *Queries) GetSymbolPriceChange24h(ctx context.Context, symbol string) (f
 	var price_change_percent_24h float64
 	err := row.Scan(&price_change_percent_24h)
 	return price_change_percent_24h, err
+}
+
+const getTradableSymbol = `-- name: GetTradableSymbol :one
+SELECT symbol, base_asset, quote_asset, eligible,
+       tick_size, step_size, min_qty, max_qty, min_notional,
+       min_trailing_above_delta, max_trailing_above_delta,
+       min_trailing_below_delta, max_trailing_below_delta,
+       allow_trailing_stop, oco_allowed
+FROM symbols
+WHERE symbol = $1
+`
+
+type GetTradableSymbolRow struct {
+	Symbol                string
+	BaseAsset             string
+	QuoteAsset            string
+	Eligible              bool
+	TickSize              decimal.NullDecimal
+	StepSize              decimal.NullDecimal
+	MinQty                decimal.NullDecimal
+	MaxQty                decimal.NullDecimal
+	MinNotional           decimal.NullDecimal
+	MinTrailingAboveDelta *int32
+	MaxTrailingAboveDelta *int32
+	MinTrailingBelowDelta *int32
+	MaxTrailingBelowDelta *int32
+	AllowTrailingStop     *bool
+	OcoAllowed            *bool
+}
+
+// What paper trading needs to validate an order on one symbol. Ineligible and filterless
+// rows are returned rather than filtered out, so the caller can tell "no such symbol" from
+// "not tradable right now".
+func (q *Queries) GetTradableSymbol(ctx context.Context, symbol string) (GetTradableSymbolRow, error) {
+	row := q.db.QueryRow(ctx, getTradableSymbol, symbol)
+	var i GetTradableSymbolRow
+	err := row.Scan(
+		&i.Symbol,
+		&i.BaseAsset,
+		&i.QuoteAsset,
+		&i.Eligible,
+		&i.TickSize,
+		&i.StepSize,
+		&i.MinQty,
+		&i.MaxQty,
+		&i.MinNotional,
+		&i.MinTrailingAboveDelta,
+		&i.MaxTrailingAboveDelta,
+		&i.MinTrailingBelowDelta,
+		&i.MaxTrailingBelowDelta,
+		&i.AllowTrailingStop,
+		&i.OcoAllowed,
+	)
+	return i, err
 }
 
 const listEligibleAmong = `-- name: ListEligibleAmong :many
@@ -91,7 +158,7 @@ func (q *Queries) ListEligibleAmong(ctx context.Context, symbols []string) ([]st
 }
 
 const listEligibleSymbols = `-- name: ListEligibleSymbols :many
-SELECT symbol, base_asset, quote_asset, quote_volume_24h, last_price, price_change_percent_24h, eligible, updated_at
+SELECT symbol, base_asset, quote_asset, quote_volume_24h, last_price, price_change_percent_24h, eligible, updated_at, tick_size, step_size, min_qty, max_qty, min_notional, min_trailing_above_delta, max_trailing_above_delta, min_trailing_below_delta, max_trailing_below_delta, allow_trailing_stop, oco_allowed
 FROM symbols
 WHERE eligible
   AND quote_volume_24h >= $1
@@ -122,6 +189,17 @@ func (q *Queries) ListEligibleSymbols(ctx context.Context, arg ListEligibleSymbo
 			&i.PriceChangePercent24h,
 			&i.Eligible,
 			&i.UpdatedAt,
+			&i.TickSize,
+			&i.StepSize,
+			&i.MinQty,
+			&i.MaxQty,
+			&i.MinNotional,
+			&i.MinTrailingAboveDelta,
+			&i.MaxTrailingAboveDelta,
+			&i.MinTrailingBelowDelta,
+			&i.MaxTrailingBelowDelta,
+			&i.AllowTrailingStop,
+			&i.OcoAllowed,
 		); err != nil {
 			return nil, err
 		}
@@ -133,23 +211,49 @@ func (q *Queries) ListEligibleSymbols(ctx context.Context, arg ListEligibleSymbo
 	return items, nil
 }
 
-const markSymbolsIneligible = `-- name: MarkSymbolsIneligible :exec
+const markSymbolsIneligible = `-- name: MarkSymbolsIneligible :many
 UPDATE symbols SET eligible = FALSE, updated_at = NOW()
-WHERE symbol <> ALL($1::TEXT[])
+WHERE eligible
+  AND symbol <> ALL($1::TEXT[])
+RETURNING symbol
 `
 
 // Delisted pairs are marked ineligible rather than deleted, so historical alerts that
 // reference them still resolve.
-func (q *Queries) MarkSymbolsIneligible(ctx context.Context, dollar_1 []string) error {
-	_, err := q.db.Exec(ctx, markSymbolsIneligible, dollar_1)
-	return err
+//
+// Only rows still eligible are touched, so RETURNING names exactly the symbols this refresh
+// retired rather than every pair ever delisted. Paper trading cancels open orders on those.
+func (q *Queries) MarkSymbolsIneligible(ctx context.Context, dollar_1 []string) ([]string, error) {
+	rows, err := q.db.Query(ctx, markSymbolsIneligible, dollar_1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var symbol string
+		if err := rows.Scan(&symbol); err != nil {
+			return nil, err
+		}
+		items = append(items, symbol)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const upsertSymbol = `-- name: UpsertSymbol :exec
 INSERT INTO symbols (
     symbol, base_asset, quote_asset, quote_volume_24h,
-    last_price, price_change_percent_24h, eligible, updated_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+    last_price, price_change_percent_24h, eligible,
+    tick_size, step_size, min_qty, max_qty, min_notional,
+    min_trailing_above_delta, max_trailing_above_delta,
+    min_trailing_below_delta, max_trailing_below_delta,
+    allow_trailing_stop, oco_allowed, updated_at
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, NOW()
+)
 ON CONFLICT (symbol) DO UPDATE SET
     base_asset               = EXCLUDED.base_asset,
     quote_asset              = EXCLUDED.quote_asset,
@@ -157,6 +261,17 @@ ON CONFLICT (symbol) DO UPDATE SET
     last_price               = EXCLUDED.last_price,
     price_change_percent_24h = EXCLUDED.price_change_percent_24h,
     eligible                 = EXCLUDED.eligible,
+    tick_size                = EXCLUDED.tick_size,
+    step_size                = EXCLUDED.step_size,
+    min_qty                  = EXCLUDED.min_qty,
+    max_qty                  = EXCLUDED.max_qty,
+    min_notional             = EXCLUDED.min_notional,
+    min_trailing_above_delta = EXCLUDED.min_trailing_above_delta,
+    max_trailing_above_delta = EXCLUDED.max_trailing_above_delta,
+    min_trailing_below_delta = EXCLUDED.min_trailing_below_delta,
+    max_trailing_below_delta = EXCLUDED.max_trailing_below_delta,
+    allow_trailing_stop      = EXCLUDED.allow_trailing_stop,
+    oco_allowed              = EXCLUDED.oco_allowed,
     updated_at               = NOW()
 `
 
@@ -168,8 +283,22 @@ type UpsertSymbolParams struct {
 	LastPrice             float64
 	PriceChangePercent24h float64
 	Eligible              bool
+	TickSize              decimal.NullDecimal
+	StepSize              decimal.NullDecimal
+	MinQty                decimal.NullDecimal
+	MaxQty                decimal.NullDecimal
+	MinNotional           decimal.NullDecimal
+	MinTrailingAboveDelta *int32
+	MaxTrailingAboveDelta *int32
+	MinTrailingBelowDelta *int32
+	MaxTrailingBelowDelta *int32
+	AllowTrailingStop     *bool
+	OcoAllowed            *bool
 }
 
+// The trading rules are overwritten on every refresh, including with NULL: exchangeInfo is
+// the source of truth, and a rule Binance stopped publishing must not linger as a stale
+// value that paper trading would keep validating against.
 func (q *Queries) UpsertSymbol(ctx context.Context, arg UpsertSymbolParams) error {
 	_, err := q.db.Exec(ctx, upsertSymbol,
 		arg.Symbol,
@@ -179,6 +308,17 @@ func (q *Queries) UpsertSymbol(ctx context.Context, arg UpsertSymbolParams) erro
 		arg.LastPrice,
 		arg.PriceChangePercent24h,
 		arg.Eligible,
+		arg.TickSize,
+		arg.StepSize,
+		arg.MinQty,
+		arg.MaxQty,
+		arg.MinNotional,
+		arg.MinTrailingAboveDelta,
+		arg.MaxTrailingAboveDelta,
+		arg.MinTrailingBelowDelta,
+		arg.MaxTrailingBelowDelta,
+		arg.AllowTrailingStop,
+		arg.OcoAllowed,
 	)
 	return err
 }

@@ -72,6 +72,36 @@ func TestReadinessReportsDegradationWithoutFailing(t *testing.T) {
 	}
 }
 
+// A degradation observed through another process gets the probe's context, so it can do
+// its read under the probe's deadline, and it is reported the same way as an in-memory one.
+func TestReadinessReportsAContextDegradation(t *testing.T) {
+	var sawDeadline bool
+	checker := health.New("api", "test",
+		health.Check{Name: "redis", Probe: func(context.Context) error { return nil }},
+	).WithDegradations(
+		health.Degradation{Name: "price_feed", DegradedContext: func(ctx context.Context) bool {
+			_, sawDeadline = ctx.Deadline()
+			return true
+		}},
+		health.Degradation{Name: "kline_cache", Degraded: func() bool { return false }},
+	)
+
+	code, body := probe(t, checker, "/readyz")
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 — a stale price feed does not fail readiness", code)
+	}
+	if body["status"] != "degraded" {
+		t.Errorf("status = %v, want degraded", body["status"])
+	}
+	degraded, _ := body["degraded"].([]any)
+	if len(degraded) != 1 || degraded[0] != "price_feed" {
+		t.Errorf("degraded = %v, want [price_feed]", degraded)
+	}
+	if !sawDeadline {
+		t.Error("the degradation probe ran without the readiness deadline")
+	}
+}
+
 func TestReadinessOmitsDegradedWhenEverythingIsHealthy(t *testing.T) {
 	checker := health.New("api", "test",
 		health.Check{Name: "postgres", Probe: func(context.Context) error { return nil }},

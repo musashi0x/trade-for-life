@@ -409,6 +409,15 @@ export class MarketDataClient {
     return response.candles;
   }
 
+  /** `GET /v1/futures/klines`: the USDⓈ-M perpetual's closed candles, in the spot shape. */
+  async fetchFuturesKlines(symbol: string, timeframe: Timeframe): Promise<Candle[]> {
+    timeframeMeta(timeframe);
+
+    const query = new URLSearchParams({ symbol, timeframe });
+    const response = await this.request<KlinesResponse>(`/v1/futures/klines?${query}`);
+    return response.candles;
+  }
+
   /**
    * Reads up to `KLINES_BATCH_SIZE` series of one timeframe in a single request.
    *

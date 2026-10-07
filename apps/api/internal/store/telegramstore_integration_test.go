@@ -46,7 +46,9 @@ func openTestDB(t *testing.T) *DB {
 
 func TestTelegramStore_Roundtrip_Integration(t *testing.T) {
 	db := openTestDB(t)
-	defer db.Close()
+	// A cleanup rather than a defer: cleanups run after the test function returns, so a
+	// deferred Close would shut the pool before the user_settings cleanup could delete the row.
+	t.Cleanup(db.Close)
 
 	queries := dbgen.New(db.Pool)
 	s := NewTelegramStore(queries)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"testing"
 	"time"
@@ -289,5 +290,112 @@ func TestPublisher_ReportCycleEmitsNumericSummary(t *testing.T) {
 	}
 	if summary["crosses_confirmed"] != float64(1) {
 		t.Errorf("crosses_confirmed = %v, want 1", summary["crosses_confirmed"])
+	}
+}
+
+// fakeRecorder captures recorded events and can be told to fail.
+type fakeRecorder struct {
+	err    error
+	events []*Event
+}
+
+func (r *fakeRecorder) Record(_ context.Context, event *Event) error {
+	r.events = append(r.events, event)
+	return r.err
+}
+
+// TestPublisher_RecordsConfirmedCross: with a Recorder configured, the confirmed event is
+// recorded once and is the same event the channel carries, and re-evaluating the same
+// series records nothing more.
+func TestPublisher_RecordsConfirmedCross(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	rec := &fakeRecorder{}
+	p := NewPublisher(PublisherOptions{Redis: rdb, Recorder: rec})
+	sub := subscribe(t, rdb)
+
+	candles := crossSeries()
+	ctx := context.Background()
+	p.Cross(ctx, "BTCUSDT", indicators.TF4h, candles[:31])
+	p.Cross(ctx, "BTCUSDT", indicators.TF4h, candles[:32])
+	p.Cross(ctx, "BTCUSDT", indicators.TF4h, candles[:32])
+
+	msg, ok := receiveWithin(t, sub, 2*time.Second)
+	if !ok {
+		t.Fatal("no event reached the channel")
+	}
+	var published Event
+	if err := json.Unmarshal([]byte(msg.Payload), &published); err != nil {
+		t.Fatalf("payload is not an Event: %v", err)
+	}
+
+	if len(rec.events) != 1 {
+		t.Fatalf("recorded %d events, want 1", len(rec.events))
+	}
+	if rec.events[0].EventID != published.EventID {
+		t.Errorf("recorded event id %q, published %q", rec.events[0].EventID, published.EventID)
+	}
+	if got := p.Snapshot()[0].RecordFailures; got != 0 {
+		t.Errorf("record_failures = %d, want 0", got)
+	}
+}
+
+// TestPublisher_RecordFailureStillPublishes: the feed's database being down must not cost a
+// Telegram alert.
+func TestPublisher_RecordFailureStillPublishes(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	rec := &fakeRecorder{err: errors.New("database is down")}
+	p := NewPublisher(PublisherOptions{Redis: rdb, Recorder: rec, Logger: logger})
+	sub := subscribe(t, rdb)
+
+	candles := crossSeries()
+	ctx := context.Background()
+	p.Cross(ctx, "BTCUSDT", indicators.TF4h, candles[:31])
+	p.Cross(ctx, "BTCUSDT", indicators.TF4h, candles[:32])
+
+	if _, ok := receiveWithin(t, sub, 2*time.Second); !ok {
+		t.Fatal("a record failure stopped the publish")
+	}
+	summary := p.Snapshot()[0]
+	if summary.RecordFailures != 1 {
+		t.Errorf("record_failures = %d, want 1", summary.RecordFailures)
+	}
+	if summary.PublishFailures != 0 {
+		t.Errorf("publish_failures = %d, want 0", summary.PublishFailures)
+	}
+	if !bytes.Contains(logs.Bytes(), []byte("crossover.record.failed")) {
+		t.Error("the record failure was counted but never logged")
+	}
+}
+
+// TestPublisher_PublishFailureStillRecords: Redis being down at publish time must not keep
+// the cross out of the feed. publishOne is driven directly so the detector, which also needs
+// Redis, is not in the way.
+func TestPublisher_PublishFailureStillRecords(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	rec := &fakeRecorder{}
+	p := NewPublisher(PublisherOptions{Redis: rdb, Recorder: rec,
+		Logger: slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil))})
+	mr.SetError("redis is down")
+
+	event := &Event{EventID: "abc", Symbol: "ETHUSDT", Timeframe: "1h", Direction: string(DirDown)}
+	p.publishOne(context.Background(), "ETHUSDT", "1h", event)
+
+	if len(rec.events) != 1 || rec.events[0] != event {
+		t.Fatalf("recorded %v, want the one event", rec.events)
+	}
+	summary := p.Snapshot()[0]
+	if summary.PublishFailures != 1 {
+		t.Errorf("publish_failures = %d, want 1", summary.PublishFailures)
+	}
+	if summary.RecordFailures != 0 {
+		t.Errorf("record_failures = %d, want 0", summary.RecordFailures)
 	}
 }

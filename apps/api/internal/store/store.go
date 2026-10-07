@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"time"
 
+	pgxdecimal "github.com/jackc/pgx-shopspring-decimal"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
@@ -31,6 +33,14 @@ func Open(ctx context.Context, databaseURL string) (*DB, error) {
 		// The driver's parse errors can quote the input, which would put the password in
 		// the error text and from there into a log line.
 		return nil, fmt.Errorf("parse DATABASE_URL (%s): invalid connection string", redacted)
+	}
+
+	// NUMERIC columns scan into decimal.Decimal (see the sqlc override). Registering the codec
+	// on every connection is what makes that mapping work at runtime; without it pgx refuses to
+	// scan a NUMERIC into a type it does not know.
+	cfg.AfterConnect = func(_ context.Context, conn *pgx.Conn) error {
+		pgxdecimal.Register(conn.TypeMap())
+		return nil
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, connectTimeout)

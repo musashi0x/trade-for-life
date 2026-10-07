@@ -72,7 +72,9 @@ func watchlistHas(t *testing.T, db *DB, userID, symbol string) bool {
 
 func TestPruneWatchlists_DeletesOnlyExpiredRows_Integration(t *testing.T) {
 	db := openTestDB(t)
-	defer db.Close()
+	// A cleanup rather than a defer: cleanups run after the test function returns, so a
+	// deferred Close would shut the pool before seedAccount's cleanup could delete the rows.
+	t.Cleanup(db.Close)
 
 	ctx := context.Background()
 	userID := "test-retention-" + time.Now().Format("20060102T150405.000")
@@ -141,7 +143,9 @@ func TestPruneWatchlists_DeletesOnlyExpiredRows_Integration(t *testing.T) {
 // Re-adding a symbol is how a user keeps it, so the add has to move created_at.
 func TestAddWatchlistSymbol_RefreshesTheRetentionClock_Integration(t *testing.T) {
 	db := openTestDB(t)
-	defer db.Close()
+	// A cleanup rather than a defer: cleanups run after the test function returns, so a
+	// deferred Close would shut the pool before seedAccount's cleanup could delete the rows.
+	t.Cleanup(db.Close)
 
 	ctx := context.Background()
 	userID := "test-refresh-" + time.Now().Format("20060102T150405.000")
@@ -174,7 +178,9 @@ func TestAddWatchlistSymbol_RefreshesTheRetentionClock_Integration(t *testing.T)
 // return rather than wait, and must say it did not sweep.
 func TestPruneWatchlists_IsLockedOutByAConcurrentSweep_Integration(t *testing.T) {
 	db := openTestDB(t)
-	defer db.Close()
+	// A cleanup rather than a defer: cleanups run after the test function returns, so a
+	// deferred Close would shut the pool before seedAccount's cleanup could delete the rows.
+	t.Cleanup(db.Close)
 
 	ctx := context.Background()
 	userID := "test-lock-" + time.Now().Format("20060102T150405.000")
@@ -216,7 +222,9 @@ func TestPruneWatchlists_IsLockedOutByAConcurrentSweep_Integration(t *testing.T)
 
 func TestCountExpiredWatchlistRows_CountsWithoutDeleting_Integration(t *testing.T) {
 	db := openTestDB(t)
-	defer db.Close()
+	// A cleanup rather than a defer: cleanups run after the test function returns, so a
+	// deferred Close would shut the pool before seedAccount's cleanup could delete the rows.
+	t.Cleanup(db.Close)
 
 	ctx := context.Background()
 	userID := "test-dryrun-" + time.Now().Format("20060102T150405.000")

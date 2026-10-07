@@ -1,4 +1,5 @@
-import type { ScanResponse, Timeframe } from '@/types';
+import type { ScanResponse, ScannerSettings, Timeframe } from '@/types';
+import { DEFAULT_SETTINGS } from '@/lib/constants';
 import { ApiError, API_BASE_URL, type TokenSource } from './marketData';
 
 /**
@@ -71,4 +72,30 @@ export function freshnessOf(response: ScanResponse): ScanFreshness {
     staleRows: response.results.filter((row) => row.stale).length,
     serverAt: response.serverAt,
   };
+}
+
+/**
+ * Whether the worker's screener answers the same question as these settings.
+ *
+ * The worker classifies with one fixed configuration (`apps/api/cmd/worker/main.go`), which
+ * mirrors the web defaults. Only a browser on those settings may be shown the server's rows:
+ * anything else would display one answer and replace it with a different one a sweep later.
+ * Alert-only settings (cooldown, mute, cross timeframes, notifications) do not change a row.
+ */
+export function matchesServerScan(settings: ScannerSettings): boolean {
+  const sameList = <T>(a: readonly T[], b: readonly T[]) =>
+    a.length === b.length && a.every((value, i) => value === b[i]);
+
+  return (
+    sameList(settings.emaPeriods, DEFAULT_SETTINGS.emaPeriods) &&
+    sameList(
+      [...settings.enabledTimeframes].sort(),
+      [...DEFAULT_SETTINGS.enabledTimeframes].sort(),
+    ) &&
+    settings.formationWindow === DEFAULT_SETTINGS.formationWindow &&
+    settings.touchThreshold === DEFAULT_SETTINGS.touchThreshold &&
+    settings.minAlignedTimeframes === DEFAULT_SETTINGS.minAlignedTimeframes &&
+    settings.anchorTimeframe === DEFAULT_SETTINGS.anchorTimeframe &&
+    settings.minQuoteVolume24h === DEFAULT_SETTINGS.minQuoteVolume24h
+  );
 }
