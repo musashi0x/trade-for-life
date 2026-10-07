@@ -18,7 +18,7 @@ Architecture direction (in progress under OpenSpec change `backend-platform-foun
 Do **not** implement unless the user explicitly asks and the design is updated:
 
 - Trade execution or any exchange write path. **Paper trading is in scope**: orders are simulated inside the backend against sampled live prices, and nothing is ever sent to a Binance order or account endpoint. Never accept, store, or forward exchange API keys.
-- Exchanges other than Binance spot
+- Exchanges other than Binance spot. **Exception:** Binance USDⓈ-M futures *public market data* (mark price, funding, last price, exchangeInfo, leverage brackets) is in scope solely to price paper futures. No futures order or account endpoint, no COIN-M, no cross margin or hedge mode.
 - Mobile push / email / third-party webhook alert channels (SSE + in-app + browser notifications only)
 - Multi-tenant organizations or shared accounts
 - Dropping client-side indicator code (it stays for optimistic UI; server is authoritative)
@@ -264,6 +264,16 @@ New tables and columns (migration `00009_paper_trading_parity.sql`, additive):
 - The daily prune also removes old-epoch deposits and lists. The down migration returns any funds still reserved by the orders and lists it deletes, then drops everything above, so only run it if the feature is abandoned.
 
 Deploy order: apply the migration with `cmd/migrate`, then deploy the **worker**, then the **API**. A worker older than the API indexes a stop as a plain limit and errors on every sample (log noise, never a wrong fill); a new worker ignores unknown bus types, so the reverse skew is quiet.
+
+### Paper futures (`apps/api/internal/paperfutures`)
+
+Simulated Binance USDⓈ-M perpetuals per Clerk user: isolated margin, one-way mode, gated by `PAPER_FUTURES_ENABLED` (requires `PAPER_TRADING_ENABLED`; off means `/v1/paper/futures` and `/v1/futures` are not mounted and the worker opens no futures connection). Spec and design: OpenSpec change `paper-futures-trading`.
+
+- **Market data** — public only. REST `https://fapi.binance.com` with its own Redis weight budget (futures weight is counted separately from spot). Streams on `wss://fstream.binance.com/market/stream`: the legacy `/stream` and `/ws` paths accept a connection and then send nothing, so a silent socket there is this, not an outage. Universe is USDT `PERPETUAL` in `TRADING`; `TRADIFI_PERPETUAL`, quarterlies and other margin assets are dropped.
+- **Brackets** — `GET /fapi/v1/leverageBracket` is signed, so never call it. Brackets come from Binance's public website endpoint (`www.binance.com/bapi/futures/v1/friendly/future/common/brackets`, unofficial, fail soft, refreshed daily), then a committed snapshot, then a conservative fallback. Its numbers are JSON floats: decode with `json.Number`, never `float64`.
+- **Money** — the futures wallet starts empty and is funded by transfers from the spot paper account; both sides carry `net_transfers`, which is never profit and never counts toward `PAPER_BALANCE_CAP`. Lock order is always `paper_accounts` then `paper_futures_accounts`. A spot reset clears the futures wallet too (shared epoch), whatever the flag says, or reset-then-transfer would mint money.
+- **Liquidation** — on every fresh mark sample, inclusive: margin + uPnL(mark) ≤ maintenance margin. Decided by that condition from stored values, never by comparing against the displayed liquidation price. A missed liquidation is a free bailout, so the conservative direction here is the opposite of fills.
+- **Funding** — settled at each `nextFundingTime` from the stream (intervals are 1h, 4h or 8h per symbol), at the realized rate and mark from `GET /fapi/v1/fundingRate`, on the position size held at that time (`position_amt_after` of its last fill before T), once per position and time.
 
 ### Live market stream (`apps/api/internal/marketstream`)
 

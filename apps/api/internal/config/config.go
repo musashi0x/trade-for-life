@@ -110,6 +110,17 @@ const (
 	DefaultPaperBalanceCap = "1000000"
 )
 
+// Paper futures defaults. Fees match Binance's base USDⓈ-M tier (0.02% maker, 0.05% taker),
+// and 20× is the leverage Binance gives a symbol nobody has set. The leverage ceiling only
+// catches a typo: every symbol's own bracket caps leverage again, lower, when an order is
+// placed.
+const (
+	DefaultPaperFuturesMakerFee = "0.0002"
+	DefaultPaperFuturesTakerFee = "0.0005"
+	DefaultPaperFuturesLeverage = 20
+	MaxPaperFuturesLeverage     = 200
+)
+
 // Live market stream defaults.
 //
 // The symbol cap bounds what the worker's single focus connection carries: seven streams a
@@ -261,6 +272,17 @@ type Config struct {
 	PaperTopupMax   decimal.Decimal
 	PaperBalanceCap decimal.Decimal
 
+	// PaperFuturesEnabled gates simulated USDⓈ-M futures in both binaries. Off, the API does
+	// not mount /v1/paper/futures or /v1/futures and the worker opens no futures connection.
+	// It requires PaperTradingEnabled: the futures wallet is funded from the spot paper
+	// account and shares its reset epoch.
+	//
+	// The fees and the default leverage are server policy, never client input.
+	PaperFuturesEnabled         bool
+	PaperFuturesMakerFee        decimal.Decimal
+	PaperFuturesTakerFee        decimal.Decimal
+	PaperFuturesDefaultLeverage int
+
 	// MarketStreamEnabled gates the live market stream in both binaries: the worker's focus
 	// connection (depth, trades, forming candles for viewed symbols) and the API's
 	// `/v1/market/stream` route. It also starts the mini-ticker feed, which the 24h ticker
@@ -357,6 +379,10 @@ func (c *Config) LogValue() slog.Value {
 		slog.Int("paper_max_open_orders", c.PaperMaxOpenOrders),
 		slog.String("paper_topup_max", c.PaperTopupMax.String()),
 		slog.String("paper_balance_cap", c.PaperBalanceCap.String()),
+		slog.Bool("paper_futures_enabled", c.PaperFuturesEnabled),
+		slog.String("paper_futures_maker_fee", c.PaperFuturesMakerFee.String()),
+		slog.String("paper_futures_taker_fee", c.PaperFuturesTakerFee.String()),
+		slog.Int("paper_futures_default_leverage", c.PaperFuturesDefaultLeverage),
 		slog.Bool("market_stream_enabled", c.MarketStreamEnabled),
 		slog.Int("market_stream_max_symbols", c.MarketStreamMaxSymbols),
 		slog.Int("market_stream_max_per_caller", c.MarketStreamMaxPerCaller),
@@ -604,6 +630,29 @@ func Load(service string) (*Config, error) {
 				"PAPER_STARTING_BALANCE (%s) must be below PAPER_BALANCE_CAP (%s)",
 				cfg.PaperStartingBalance, cfg.PaperBalanceCap))
 		}
+	}
+
+	// Paper futures. Validated even with the flag off, like paper trading. The flag cannot be
+	// on without paper trading in either binary: the API would mount transfers into a spot
+	// account it does not serve, and the worker would liquidate positions nobody can see.
+	cfg.PaperFuturesEnabled = strings.EqualFold(os.Getenv("PAPER_FUTURES_ENABLED"), "true")
+	if cfg.PaperFuturesEnabled && !cfg.PaperTradingEnabled {
+		problems = append(problems, "PAPER_FUTURES_ENABLED=true requires PAPER_TRADING_ENABLED=true")
+	}
+	cfg.PaperFuturesMakerFee, err = decimalInRange(
+		"PAPER_FUTURES_MAKER_FEE", DefaultPaperFuturesMakerFee, decimal.Zero, true, maxFee)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+	cfg.PaperFuturesTakerFee, err = decimalInRange(
+		"PAPER_FUTURES_TAKER_FEE", DefaultPaperFuturesTakerFee, decimal.Zero, true, maxFee)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+	cfg.PaperFuturesDefaultLeverage, err = intInRange(
+		"PAPER_FUTURES_DEFAULT_LEVERAGE", DefaultPaperFuturesLeverage, 1, MaxPaperFuturesLeverage)
+	if err != nil {
+		problems = append(problems, err.Error())
 	}
 
 	// Live market stream. Off by default; the caps are validated even with the flag off so a

@@ -761,3 +761,94 @@ func TestMarketStreamSettingsAreLogged(t *testing.T) {
 		}
 	}
 }
+
+func TestPaperFuturesDefaults(t *testing.T) {
+	setValid(t)
+
+	cfg, err := config.Load("api")
+	if err != nil {
+		t.Fatalf("Load() = %v, want no error", err)
+	}
+	if cfg.PaperFuturesEnabled {
+		t.Error("PaperFuturesEnabled = true, want off by default")
+	}
+	if got := cfg.PaperFuturesMakerFee.String(); got != "0.0002" {
+		t.Errorf("PaperFuturesMakerFee = %s, want 0.0002", got)
+	}
+	if got := cfg.PaperFuturesTakerFee.String(); got != "0.0005" {
+		t.Errorf("PaperFuturesTakerFee = %s, want 0.0005", got)
+	}
+	if cfg.PaperFuturesDefaultLeverage != 20 {
+		t.Errorf("PaperFuturesDefaultLeverage = %d, want 20", cfg.PaperFuturesDefaultLeverage)
+	}
+}
+
+func TestPaperFuturesSettings(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     map[string]string
+		wantErr string
+	}{
+		{name: "futures on with paper trading", env: map[string]string{
+			"PAPER_TRADING_ENABLED": "true", "PAPER_FUTURES_ENABLED": "true"}},
+		// The futures wallet is funded from the spot paper account and shares its epoch.
+		{name: "futures on without paper trading is refused", env: map[string]string{
+			"PAPER_FUTURES_ENABLED": "true"}, wantErr: "PAPER_FUTURES_ENABLED"},
+		{name: "zero maker fee is allowed", env: map[string]string{"PAPER_FUTURES_MAKER_FEE": "0"}},
+		{name: "a percent written as a percent is refused", env: map[string]string{
+			"PAPER_FUTURES_TAKER_FEE": "0.05000001"}, wantErr: "PAPER_FUTURES_TAKER_FEE"},
+		{name: "a negative fee is refused", env: map[string]string{
+			"PAPER_FUTURES_MAKER_FEE": "-0.0002"}, wantErr: "PAPER_FUTURES_MAKER_FEE"},
+		{name: "1x default leverage", env: map[string]string{"PAPER_FUTURES_DEFAULT_LEVERAGE": "1"}},
+		{name: "zero leverage is refused", env: map[string]string{
+			"PAPER_FUTURES_DEFAULT_LEVERAGE": "0"}, wantErr: "PAPER_FUTURES_DEFAULT_LEVERAGE"},
+		{name: "leverage past the ceiling is refused", env: map[string]string{
+			"PAPER_FUTURES_DEFAULT_LEVERAGE": "201"}, wantErr: "PAPER_FUTURES_DEFAULT_LEVERAGE"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setValid(t)
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+
+			cfg, err := config.Load("worker")
+			if tt.wantErr != "" {
+				if err == nil {
+					t.Fatalf("Load() = nil error for %v, want a refusal", tt.env)
+				}
+				if !strings.Contains(err.Error(), tt.wantErr) {
+					t.Errorf("error does not name %s: %v", tt.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() = %v, want no error", err)
+			}
+			if tt.env["PAPER_FUTURES_ENABLED"] == "true" && !cfg.PaperFuturesEnabled {
+				t.Error("PaperFuturesEnabled = false after PAPER_FUTURES_ENABLED=true")
+			}
+		})
+	}
+}
+
+func TestPaperFuturesSettingsAreLogged(t *testing.T) {
+	setValid(t)
+	t.Setenv("PAPER_TRADING_ENABLED", "true")
+	t.Setenv("PAPER_FUTURES_ENABLED", "true")
+
+	cfg, err := config.Load("api")
+	if err != nil {
+		t.Fatalf("Load() = %v", err)
+	}
+	rendered := cfg.LogValue().String()
+	for _, want := range []string{
+		"paper_futures_enabled=true", "paper_futures_maker_fee=0.0002",
+		"paper_futures_taker_fee=0.0005", "paper_futures_default_leverage=20",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("LogValue lacks %q: %s", want, rendered)
+		}
+	}
+}
