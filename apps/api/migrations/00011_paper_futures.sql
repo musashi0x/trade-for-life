@@ -29,7 +29,7 @@ CREATE TABLE futures_symbols (
     market_min_qty      NUMERIC(38,18) NULL,
     market_max_qty      NUMERIC(38,18) NULL,
     min_notional        NUMERIC(38,18) NULL,
-    -- Leverage brackets from the daily refresh, as written by binance.EncodeBrackets: an array
+    -- Leverage brackets from the daily refresh, as written by paperfutures.EncodeTiers: an array
     -- of tiers whose numbers are decimal strings, never JSON floats. NULL until the first
     -- successful refresh, when readers fall back to the committed snapshot.
     brackets            JSONB          NULL,

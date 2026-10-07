@@ -287,6 +287,42 @@ func run() error {
 		)
 	}
 
+	// Paper futures market data: the futures mark and last-price feed, the futures universe and
+	// the daily leverage-bracket refresh. A separate client and budget, because Binance counts
+	// futures weight separately from spot. Off means no futures connection at all.
+	var futures *futuresPipeline
+	if cfg.PaperFuturesEnabled {
+		futuresClient := binance.NewFuturesClient(binance.ClientOptions{
+			Budget: binance.NewBudget(redis.Client, binance.BudgetOptions{
+				KeyPrefix: binance.FuturesBudgetKeyPrefix,
+				Ceiling:   binance.FuturesWeightSafetyCeiling,
+				Logger:    logger,
+			}),
+			Logger: logger,
+		})
+		bracketsHTTP := &http.Client{Timeout: futuresRefreshTimeout}
+		futures = newFuturesPipeline(futuresPipelineOptions{
+			Exchange: futuresClient,
+			Symbols:  store.NewFuturesSymbolStore(db),
+			Prices:   prices.NewFuturesStore(redis.Client, time.Now),
+			FetchBrackets: func(ctx context.Context) ([]binance.SymbolBrackets, int, error) {
+				return binance.FetchBrackets(ctx, bracketsHTTP, binance.BracketsURL)
+			},
+			Logger:     logger,
+			StaleAfter: cfg.PaperPriceStaleAfter,
+		})
+		futures.Seed(ctx)
+		logger.Info("paper futures market data enabled",
+			slog.String("stream", binance.FuturesWSBaseURL+binance.FuturesStreamPath),
+			slog.String("mark_hash", prices.FuturesMarkHashKey),
+			slog.Int("eligible_symbols", futures.eligible.Len()),
+		)
+	} else {
+		logger.Info("paper futures disabled",
+			slog.String("enable_with", "PAPER_FUTURES_ENABLED=true"),
+		)
+	}
+
 	// The live market stream: book, trades, and forming candles for the symbols viewers
 	// have open, published through Redis for the API's SSE endpoint. Off means no focus
 	// connection at all. It reads the eligible set the price pipeline above maintains.
@@ -369,6 +405,15 @@ func run() error {
 		}
 	}()
 
+	// Paper futures market data, likewise closed at once when its flag is off.
+	futuresDone := make(chan struct{})
+	go func() {
+		defer close(futuresDone)
+		if futures != nil {
+			futures.Run(ctx)
+		}
+	}()
+
 	// The market stream, likewise closed at once when its flag is off.
 	marketDone := make(chan struct{})
 	go func() {
@@ -444,9 +489,9 @@ func run() error {
 		logger.Info("shutdown signal received")
 	}
 
-	// All seven unwind with the context; this bounds how long that may take before the
+	// All eight unwind with the context; this bounds how long that may take before the
 	// process exits anyway. One deadline covers them all, because a shutdown that waited the
-	// full timeout for each could take seven times as long as the platform allows.
+	// full timeout for each could take eight times as long as the platform allows.
 	//
 	// A context rather than time.After: its Done channel stays closed once the deadline
 	// passes, so every wait below sees it. A time.After channel delivers once, and the wait
@@ -494,6 +539,12 @@ func run() error {
 	case <-marketDone:
 	case <-deadline:
 		logger.Warn("the market stream did not stop within the shutdown timeout",
+			slog.Int64("timeout_ms", shutdownTimeout.Milliseconds()))
+	}
+	select {
+	case <-futuresDone:
+	case <-deadline:
+		logger.Warn("the paper futures feed did not stop within the shutdown timeout",
 			slog.Int64("timeout_ms", shutdownTimeout.Milliseconds()))
 	}
 
