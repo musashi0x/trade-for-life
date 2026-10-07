@@ -280,14 +280,17 @@ func TestPaperFutures_FundingUsesSizeAtTAndIsIdempotent(t *testing.T) {
 	fund(t, s, user, "10000")
 	ctx := t.Context()
 
-	if _, err := s.PlaceOrder(ctx, user, marketOrder(paperfutures.SideBuy, "1", "1000", 1_000)); err != nil {
+	// Funding times sit on whole hours (here a whole minute, the normalization unit), so T is
+	// 60_000 and the position opens 30s before it.
+	if _, err := s.PlaceOrder(ctx, user, marketOrder(paperfutures.SideBuy, "1", "1000", 30_000)); err != nil {
 		t.Fatal(err)
 	}
 	// One second after T the position doubles; funding for T must see size 1.
-	if _, err := s.PlaceOrder(ctx, user, marketOrder(paperfutures.SideBuy, "1", "1000", 3_000)); err != nil {
+	if _, err := s.PlaceOrder(ctx, user, marketOrder(paperfutures.SideBuy, "1", "1000", 61_000)); err != nil {
 		t.Fatal(err)
 	}
-	stats, err := s.SettleFunding(ctx, futuresTestSymbol, 2_000, dec("0.001"), dec("1000"))
+	// The history entry is stamped a millisecond after T; it must settle the same key.
+	stats, err := s.SettleFunding(ctx, futuresTestSymbol, 60_001, dec("0.001"), dec("1000"))
 	if err != nil || stats.Settled != 1 {
 		t.Fatalf("settle = %+v, %v", stats, err)
 	}
@@ -297,7 +300,7 @@ func TestPaperFutures_FundingUsesSizeAtTAndIsIdempotent(t *testing.T) {
 		t.Fatalf("margin after funding = %+v, want 199", state.Positions)
 	}
 
-	again, err := s.SettleFunding(ctx, futuresTestSymbol, 2_000, dec("0.001"), dec("1000"))
+	again, err := s.SettleFunding(ctx, futuresTestSymbol, 60_000, dec("0.001"), dec("1000"))
 	if err != nil || again.Settled != 0 || again.Already != 1 {
 		t.Fatalf("replay = %+v, %v; want already settled", again, err)
 	}
