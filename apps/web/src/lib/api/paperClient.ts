@@ -205,12 +205,12 @@ export class PaperClient {
   }
 }
 
-function suffix(query: URLSearchParams): string {
+export function suffix(query: URLSearchParams): string {
   const s = query.toString();
   return s ? `?${s}` : '';
 }
 
-async function decode<T>(response: Response): Promise<T> {
+export async function decode<T>(response: Response): Promise<T> {
   return response.status === 204 ? (undefined as T) : ((await response.json()) as T);
 }
 
@@ -220,7 +220,7 @@ async function decode<T>(response: Response): Promise<T> {
  * A body that is not the envelope (a proxy's HTML page, an empty 502) still produces an
  * ApiError carrying the status, so callers can branch on `status` alone.
  */
-async function toApiError(response: Response): Promise<ApiError> {
+export async function toApiError(response: Response): Promise<ApiError> {
   let code = 'http_error';
   let message = response.statusText || `request failed: ${response.status}`;
   let details: Record<string, unknown> | undefined;

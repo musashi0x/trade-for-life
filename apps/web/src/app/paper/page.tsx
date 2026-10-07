@@ -26,6 +26,7 @@ import { RecentTrades } from '@/components/trade/RecentTrades';
 import { SymbolPicker } from '@/components/trade/SymbolPicker';
 import { TopUpDialog } from '@/components/trade/TopUpDialog';
 import { TradeLayout } from '@/components/trade/TradeLayout';
+import { useFuturesAvailable } from '@/hooks/useFuturesAvailable';
 import { useMarketDataClient } from '@/hooks/useMarketDataClient';
 import { useMarketStream } from '@/hooks/useMarketStream';
 import { usePaperActivity } from '@/hooks/usePaperActivity';
@@ -86,6 +87,7 @@ function PaperWorkspace() {
   const [chartInterval, setChartInterval] = useState<Timeframe>(DEFAULT_INTERVAL);
 
   const client = usePaperClient();
+  const futuresAvailable = useFuturesAvailable();
   const marketClient = useMarketDataClient();
   const universe = useUniverse(marketClient);
   const { rules, status: rulesStatus } = useSymbolRules(client, symbol);
@@ -340,6 +342,14 @@ function PaperWorkspace() {
           >
             {SIMULATED_LABEL}
           </span>
+          {futuresAvailable && (
+            <Link
+              href={`/paper/futures?symbol=${encodeURIComponent(symbol)}`}
+              className="rounded bg-[var(--color-desk-field)] px-3 py-1.5 text-[12px] font-semibold text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+            >
+              Futures
+            </Link>
+          )}
           <TopUpDialog account={account} client={client} onDeposited={handleDeposited} />
         </PairHeader>
       }

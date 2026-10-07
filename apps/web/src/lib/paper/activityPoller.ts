@@ -1,4 +1,14 @@
-import type { PaperActivityEntry, PaperActivityResponse } from '@trade-for-life/contracts';
+import type { PaperActivityEntry } from '@trade-for-life/contracts';
+
+/**
+ * A page of a feed the poller can follow: entries ascending by `seq`, and the cursor to pass
+ * back. Spot (`PaperActivityResponse`) and futures (`PaperFuturesActivityResponse`) share the
+ * per-account seq and this shape.
+ */
+export interface ActivityPage<E extends { seq: number }> {
+  entries: E[];
+  nextCursor: number;
+}
 
 /** Poll cadence while the tab is visible. */
 export const ACTIVITY_VISIBLE_MS = 3_000;
@@ -15,10 +25,10 @@ export interface CursorStore {
   set(seq: number): void;
 }
 
-export interface ActivityPollerOptions {
-  fetchActivity: (after: number) => Promise<PaperActivityResponse>;
+export interface ActivityPollerOptions<E extends { seq: number } = PaperActivityEntry> {
+  fetchActivity: (after: number) => Promise<ActivityPage<E>>;
   /** Called with a non-empty batch of new entries, oldest first. */
-  onEntries: (entries: PaperActivityEntry[]) => void;
+  onEntries: (entries: E[]) => void;
   isVisible: () => boolean;
   /** Registers `listener` for visibility changes; returns the unsubscribe function. */
   subscribeVisibility: (listener: () => void) => () => void;
@@ -76,7 +86,9 @@ export function clearSessionCursors(): void {
  * the next request. Becoming visible polls immediately instead of waiting out the slow
  * hidden interval.
  */
-export function createActivityPoller(options: ActivityPollerOptions): ActivityPoller {
+export function createActivityPoller<E extends { seq: number } = PaperActivityEntry>(
+  options: ActivityPollerOptions<E>,
+): ActivityPoller {
   const visibleMs = options.visibleMs ?? ACTIVITY_VISIBLE_MS;
   const hiddenMs = options.hiddenMs ?? ACTIVITY_HIDDEN_MS;
   const pageLimit = options.pageLimit ?? ACTIVITY_PAGE_LIMIT;
