@@ -29,6 +29,20 @@
     "test": {
       "dependsOn": ["^build"],
       "outputs": ["coverage/**"]
+    },
+    "dev:worker": {
+      "cache": false,
+      "persistent": true,
+      "passThroughEnv": [
+        "APP_ENV",
+        "PORT",
+        "LOG_LEVEL",
+        "DATABASE_URL",
+        "REDIS_URL",
+        "WEB_ORIGINS",
+        "CLERK_SECRET_KEY",
+        "CLERK_AUTHORIZED_PARTIES"
+      ]
     }
   }
 }

@@ -4,6 +4,7 @@
   "private": true,
   "description": "Workspace shim so `pnpm dev` can start the Go API alongside the web app. The Go module remains the source of truth; there is no Node build here.",
   "scripts": {
-    "dev": "set -a; [ -f .env ] && . ./.env; set +a; go run ./cmd/api"
+    "dev": "set -a; [ -f .env ] && . ./.env; set +a; go run ./cmd/api",
+    "dev:worker": "set -a; [ -f .env ] && . ./.env; set +a; go run ./cmd/migrate && go run ./cmd/worker"
   }
 }
