@@ -37,7 +37,7 @@ import { describePaperError } from '@/lib/paper/errors';
 import { baseOf } from '@/lib/trade/display';
 
 /** The label the product promises on this page; kept verbatim. */
-const SIMULATED_LABEL = 'Simulated — fills use 1-second price samples';
+const SIMULATED_LABEL = 'Simulated';
 
 const DEFAULT_SYMBOL = 'BTCUSDT';
 const DEFAULT_INTERVAL: Timeframe = '15m';
