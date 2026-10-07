@@ -330,10 +330,6 @@ export class ScanEngine {
       const timeframes = [...settings.enabledTimeframes].sort(byDurationDesc);
 
       this.setProgress({ total: universe.length });
-      await this.prefetch(
-        universe.map((s) => s.symbol),
-        timeframes,
-      );
 
       let processed = 0;
       let errored = 0;
@@ -371,20 +367,35 @@ export class ScanEngine {
         this.setProgress({ processed, errored, excludedNotForming, excludedInsufficientHistory });
       };
 
-      // Symbols are scanned by a pool of workers rather than one at a time. Awaiting each
-      // symbol in turn would make a cold-start sweep round-trip-bound — thousands of
-      // sequential requests — even though the weight budget has room. The request queue
-      // is what actually enforces the concurrency and weight limits.
-      const workers = Array.from(
-        { length: Math.min(MAX_CONCURRENT_REQUESTS, universe.length) },
-        async () => {
-          while (cursor < universe.length && !this.paused) {
-            const info = universe[cursor++];
-            if (info) await scanOne(info);
-          }
-        },
-      );
-      await Promise.all(workers);
+      // The universe is fetched and classified one batch-sized chunk at a time rather than
+      // all fetched first. The request count is the same either way; what changes is that
+      // a cold start shows its first rows after one chunk's batches instead of after every
+      // series in the market, which under the rate limit is tens of seconds.
+      let batchSupported = true;
+      for (let start = 0; start < universe.length && !this.paused; start += KLINES_BATCH_SIZE) {
+        const chunk = universe.slice(start, start + KLINES_BATCH_SIZE);
+        if (batchSupported) {
+          batchSupported = await this.prefetch(
+            chunk.map((s) => s.symbol),
+            timeframes,
+          );
+        }
+
+        // Symbols are scanned by a pool of workers rather than one at a time, so the
+        // single-read fallback is not round-trip-bound. The request queue is what actually
+        // enforces the concurrency and weight limits.
+        cursor = 0;
+        const workers = Array.from(
+          { length: Math.min(MAX_CONCURRENT_REQUESTS, chunk.length) },
+          async () => {
+            while (cursor < chunk.length && !this.paused) {
+              const info = chunk[cursor++];
+              if (info) await scanOne(info);
+            }
+          },
+        );
+        await Promise.all(workers);
+      }
 
       this.setProgress({ phase: 'idle', lastCompletedAt: this.now() });
       this.callbacks.onCycleComplete(this.getResults());
@@ -408,13 +419,15 @@ export class ScanEngine {
    * several times the per-address rate limit's allowance. A series a batch could not serve
    * is left uncached, so `analyzeSymbol` falls through to the single read for exactly that
    * series and a bad symbol is handled the way it always was.
+   *
+   * Resolves to false when the backend has no batch route, so the sweep stops asking.
    */
   private async prefetch(
     symbols: readonly string[],
     timeframes: readonly Timeframe[],
-  ): Promise<void> {
+  ): Promise<boolean> {
     const fetchBatch = this.client.fetchKlinesBatch?.bind(this.client);
-    if (!fetchBatch) return;
+    if (!fetchBatch) return false;
 
     const jobs: Array<{ timeframe: Timeframe; symbols: string[] }> = [];
     for (const timeframe of timeframes) {
@@ -450,6 +463,7 @@ export class ScanEngine {
       },
     );
     await Promise.all(workers);
+    return !unsupported;
   }
 
   private async analyzeSymbol(
