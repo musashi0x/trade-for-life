@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -282,7 +283,7 @@ func TestReadinessReportsAStaleMarketStreamWithoutFailing(t *testing.T) {
 
 	checker := health.New("api", "test",
 		health.Check{Name: "redis", Probe: func(context.Context) error { return nil }},
-	).WithDegradations(marketStreamDegradation(client))
+	).WithDegradations(marketStreamDegradation(client, marketstream.SpotKeys))
 	e := echo.New()
 	checker.Register(e)
 
@@ -341,5 +342,51 @@ func TestMarketStreamRouteFollowsItsFlag(t *testing.T) {
 	e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/market/stream", nil))
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("flag on: status = %d, want the handler's 400 for a missing symbol", rec.Code)
+	}
+}
+
+// Each market's heartbeat decides only its own degradation: a busy spot stream must not hide
+// a dead futures one, and the reverse.
+func TestReadinessReportsEachMarketStreamOnItsOwnHeartbeat(t *testing.T) {
+	tests := []struct {
+		name         string
+		freshKeys    []marketstream.Keys
+		wantDegraded []string
+	}{
+		{"both silent", nil, []string{"futures_market_stream", "market_stream"}},
+		{"spot fresh", []marketstream.Keys{marketstream.SpotKeys}, []string{"futures_market_stream"}},
+		{"futures fresh", []marketstream.Keys{marketstream.FuturesKeys}, []string{"market_stream"}},
+		{"both fresh", []marketstream.Keys{marketstream.SpotKeys, marketstream.FuturesKeys}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mr := miniredis.RunT(t)
+			client := redisclient.NewClient(&redisclient.Options{Addr: mr.Addr()})
+			t.Cleanup(func() { _ = client.Close() })
+			for _, keys := range tt.freshKeys {
+				_ = mr.Set(keys.LastKey, strconv.FormatInt(time.Now().UnixMilli(), 10))
+			}
+
+			checker := health.New("api", "test",
+				health.Check{Name: "redis", Probe: func(context.Context) error { return nil }},
+			).WithDegradations(
+				marketStreamDegradation(client, marketstream.SpotKeys),
+				marketStreamDegradation(client, marketstream.FuturesKeys),
+			)
+			e := echo.New()
+			checker.Register(e)
+			recorder := httptest.NewRecorder()
+			e.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+			var body struct {
+				Degraded []string `json:"degraded"`
+			}
+			_ = json.Unmarshal(recorder.Body.Bytes(), &body)
+			if recorder.Code != http.StatusOK {
+				t.Errorf("status = %d, want 200: a stale stream is a degradation", recorder.Code)
+			}
+			if strings.Join(body.Degraded, ",") != strings.Join(tt.wantDegraded, ",") {
+				t.Errorf("degraded = %v, want %v", body.Degraded, tt.wantDegraded)
+			}
+		})
 	}
 }

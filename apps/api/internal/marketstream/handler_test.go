@@ -28,6 +28,7 @@ func (f fakeEligibility) IsEligible(_ context.Context, symbol string) (bool, err
 }
 
 type streamEnv struct {
+	path    string
 	server  *httptest.Server
 	handler *marketstream.Handler
 	hub     *marketstream.Hub
@@ -60,7 +61,11 @@ func newStreamEnv(t *testing.T, hubOpts marketstream.HubOptions, opts marketstre
 	server.Start()
 	t.Cleanup(server.Close)
 
-	return &streamEnv{server: server, handler: handler, hub: hub, client: client, mr: mr}
+	path := "/v1/market/stream"
+	if opts.Path != "" {
+		path = "/v1" + opts.Path
+	}
+	return &streamEnv{path: path, server: server, handler: handler, hub: hub, client: client, mr: mr}
 }
 
 type sseEvent struct {
@@ -79,7 +84,7 @@ type sseReader struct {
 func (env *streamEnv) open(t *testing.T, query string) *sseReader {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, env.server.URL+"/v1/market/stream?"+query, nil)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, env.server.URL+env.path+"?"+query, nil)
 	resp, err := env.server.Client().Do(req)
 	if err != nil {
 		cancel()
@@ -394,5 +399,70 @@ func TestStreamReportsStaleAfterSilence(t *testing.T) {
 	status := r.nextNamed(t, "status")
 	if !strings.Contains(status.data, `"state":"stale"`) {
 		t.Errorf("status = %s, want stale after silence", status.data)
+	}
+}
+
+// The futures stream serves the same events from its own namespace: snapshot keys, ticker
+// hash, channel and interest all under tfl:fmd / tfl.fmd / tfl:ft24, and nothing from spot
+// even for a symbol listed on both markets.
+func TestFuturesStreamReadsOnlyTheFuturesNamespace(t *testing.T) {
+	keys := marketstream.FuturesKeys
+	env := newStreamEnv(t, marketstream.HubOptions{StaleAfter: time.Hour, Keys: keys},
+		marketstream.HandlerOptions{Path: "/futures/market/stream"})
+
+	// Spot state for the same symbol, which must never show.
+	_ = env.mr.Set(marketstream.DepthKey("BTCUSDT"), `{"symbol":"BTCUSDT","lastUpdateId":1}`)
+	env.mr.HSet("tfl:t24", "BTCUSDT", "1|1|1|1|1|1|1")
+	// Futures state.
+	_ = env.mr.Set(keys.DepthKey("BTCUSDT"), `{"symbol":"BTCUSDT","lastUpdateId":8812837560}`)
+	_, _ = env.mr.Lpush(keys.TradesKey("BTCUSDT"), `{"id":2873310444}`)
+	_ = env.mr.Set(keys.KlineKey("BTCUSDT", "1h"), `{"symbol":"BTCUSDT","interval":"1h","close":"84049.6"}`)
+	env.mr.HSet("tfl:ft24", "BTCUSDT", "80000|86000|79000|84000|10|840000|1791341633281")
+
+	r := env.open(t, "symbol=BTCUSDT&interval=1h")
+	if r.resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", r.resp.StatusCode)
+	}
+	for _, want := range []struct{ name, contains string }{
+		{"ticker", `"changePercent":"5.00"`},
+		{"depth", `"lastUpdateId":8812837560`},
+		{"trades", `"trades":[{"id":2873310444}]`},
+		{"kline", `"close":"84049.6"`},
+	} {
+		event := r.next(t)
+		if event.name != want.name || !strings.Contains(event.data, want.contains) {
+			t.Fatalf("snapshot event = %s %s, want %s containing %s", event.name, event.data, want.name, want.contains)
+		}
+	}
+
+	if _, err := env.mr.ZScore(keys.InterestKey, "BTCUSDT"); err != nil {
+		t.Errorf("no futures interest announced: %v", err)
+	}
+	if env.mr.Exists(marketstream.InterestKey) {
+		t.Error("the futures hub announced spot interest")
+	}
+	eventually(t, "the futures channel subscription", func() bool {
+		return env.mr.PubSubNumSub(keys.Channel("BTCUSDT"))[keys.Channel("BTCUSDT")] == 1
+	})
+
+	// A spot publish for the same symbol is not this stream's; the futures one is.
+	publish(t, env.client, "BTCUSDT", marketstream.KindKline, "1h", marketstream.Kline{Symbol: "BTCUSDT", Interval: "1h", Close: "1"})
+	envelope, _ := json.Marshal(marketstream.Envelope{Kind: marketstream.KindKline, Interval: "1h",
+		Data: json.RawMessage(`{"symbol":"BTCUSDT","interval":"1h","close":"84100"}`)})
+	if err := env.client.Publish(context.Background(), keys.Channel("BTCUSDT"), envelope).Err(); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	if kline := r.nextNamed(t, "kline"); !strings.Contains(kline.data, `"close":"84100"`) {
+		t.Errorf("kline = %s, want the futures candle only", kline.data)
+	}
+
+	// The spot path is not mounted by a futures handler.
+	resp, err := env.server.Client().Get(env.server.URL + "/v1/market/stream?symbol=BTCUSDT&interval=1h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("spot path on a futures handler = %d, want 404", resp.StatusCode)
 	}
 }

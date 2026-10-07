@@ -238,9 +238,27 @@ func run() error {
 		}).Register(public)
 	}
 
-	// The futures premium index (mark, index, funding) is public for the screener's reason.
+	// The futures premium index (mark, index, funding) and the perpetuals' candle series are
+	// public for the screener's reason. The klines route is /v1/klines over the futures
+	// universe: its own REST client and weight budget (Binance counts futures weight apart
+	// from spot) and its own cache namespace, since BTCUSDT names a series on both markets.
 	if futuresHandlers != nil {
 		futuresHandlers.RegisterPublic(public)
+		marketdata.NewFuturesKlines(marketdata.FuturesKlinesOptions{
+			Store: store.NewFuturesSymbolStore(db),
+			Cache: binance.NewKlineCacheWithOptions(binance.KlineCacheOptions{
+				Redis: redis.Client, Logger: logger, KeyPrefix: binance.FuturesKlineCacheKeyPrefix,
+			}),
+			Client: binance.NewFuturesClient(binance.ClientOptions{
+				Budget: binance.NewBudget(redis.Client, binance.BudgetOptions{
+					KeyPrefix: binance.FuturesBudgetKeyPrefix,
+					Ceiling:   binance.FuturesWeightSafetyCeiling,
+					Logger:    logger,
+				}),
+				Logger: logger,
+			}),
+			Logger: logger,
+		}).Register(public)
 	}
 
 	// The busiest pairs' 24h windows, for the header strip. Public for the screener's
@@ -256,7 +274,7 @@ func run() error {
 	marketStream := mountMarketStream(public, cfg.MarketStreamEnabled, func() *marketstream.Handler {
 		hub := marketstream.NewHub(marketstream.HubOptions{Redis: redis.Client, Logger: logger})
 		go hub.Run(ctx)
-		checker.WithDegradations(marketStreamDegradation(redis.Client))
+		checker.WithDegradations(marketStreamDegradation(redis.Client, marketstream.SpotKeys))
 		return marketstream.NewHandler(marketstream.HandlerOptions{
 			Hub:          hub,
 			Eligibility:  store.NewMarketStore(db),
@@ -265,6 +283,26 @@ func run() error {
 			Logger:       logger,
 		})
 	})
+
+	// The futures twin at /v1/futures/market/stream: the same events from the worker's
+	// futures namespace (tfl:fmd:*, tfl:ft24), eligible over the futures universe. It needs
+	// both flags; its stream caps are the spot values with separate counters.
+	futuresMarketStream := mountMarketStream(public, cfg.MarketStreamEnabled && cfg.PaperFuturesEnabled,
+		func() *marketstream.Handler {
+			hub := marketstream.NewHub(marketstream.HubOptions{
+				Redis: redis.Client, Logger: logger, Keys: marketstream.FuturesKeys,
+			})
+			go hub.Run(ctx)
+			checker.WithDegradations(marketStreamDegradation(redis.Client, marketstream.FuturesKeys))
+			return marketstream.NewHandler(marketstream.HandlerOptions{
+				Hub:          hub,
+				Eligibility:  store.NewFuturesSymbolStore(db),
+				MaxPerCaller: cfg.MarketStreamMaxPerCaller,
+				MaxStreams:   cfg.MarketStreamMaxStreams,
+				Logger:       logger,
+				Path:         "/futures/market/stream",
+			})
+		})
 
 	// Browser error reports. Reachable without a session even when RequireAuth is set, for a
 	// reason the other endpoints do not share: a signed-out visitor is precisely the case
@@ -432,9 +470,11 @@ func run() error {
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-	if marketStream != nil {
-		// Shutdown waits for active requests, and a stream never ends on its own.
-		server.RegisterOnShutdown(marketStream.Shutdown)
+	// Shutdown waits for active requests, and a stream never ends on its own.
+	for _, stream := range []*marketstream.Handler{marketStream, futuresMarketStream} {
+		if stream != nil {
+			server.RegisterOnShutdown(stream.Shutdown)
+		}
 	}
 
 	errs := make(chan error, 1)
@@ -586,15 +626,15 @@ func mountMarketStream(g *echo.Group, enabled bool, build func() *marketstream.H
 	return handler
 }
 
-// marketStreamDegradation reports the worker's focus stream on this replica's readiness
+// marketStreamDegradation reports one market's worker focus stream on this replica's readiness
 // probe, read from the heartbeat the worker writes with every publish (or every idle poll,
 // when nobody is viewing anything). Like the price feed it is a degradation, not a failure:
 // trading and every other endpoint still work while the live book is stale.
-func marketStreamDegradation(client *redisclient.Client) health.Degradation {
+func marketStreamDegradation(client *redisclient.Client, keys marketstream.Keys) health.Degradation {
 	return health.Degradation{
-		Name: marketstream.DegradationName,
+		Name: keys.DegradationName,
 		DegradedContext: func(ctx context.Context) bool {
-			return marketstream.FocusDegraded(ctx, client, time.Now(), marketstream.StaleAfter)
+			return keys.FocusDegraded(ctx, client, time.Now(), marketstream.StaleAfter)
 		},
 	}
 }

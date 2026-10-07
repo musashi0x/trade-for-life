@@ -81,11 +81,8 @@ func ParseFuturesFrame(payload []byte) (FuturesFrame, error) {
 		if err != nil {
 			return FuturesFrame{}, err
 		}
-		// The futures mini-ticker's 24h window is not used by paper futures; dropping it keeps
-		// a futures sample from ever being mistaken for spot ticker data.
-		for i := range prices {
-			prices[i].Stats = nil
-		}
+		// The 24h window is kept for the futures market stream's ticker (tfl:ft24). Futures
+		// samples only ever reach the futures price store, which writes it to its own hash.
 		return FuturesFrame{Prices: prices, Skipped: skipped}, nil
 	default:
 		return FuturesFrame{}, fmt.Errorf("%w: %q", ErrUnknownFuturesStream, stream)

@@ -23,15 +23,30 @@ const (
 	DepthLevels = 20
 )
 
-// StreamsPerFocusedSymbol is how many streams one focused symbol costs on the connection.
+// StreamsPerFocusedSymbol is how many streams one focused symbol costs on a connection that
+// carries all of them (spot).
 var StreamsPerFocusedSymbol = 2 + len(indicators.TimeframeOrder)
 
 // FocusStreamNames lists the combined-stream names one focused symbol subscribes to: the
 // book, the trades, and the candle of every supported timeframe.
 func FocusStreamNames(symbol string) []string {
-	lower := strings.ToLower(symbol)
 	names := make([]string, 0, StreamsPerFocusedSymbol)
-	names = append(names, lower+depthStreamSuffix, lower+aggTradeStreamSuffix)
+	names = append(names, FocusDepthStreamNames(symbol)...)
+	return append(names, FocusMarketStreamNames(symbol)...)
+}
+
+// FocusDepthStreamNames is the book stream alone. USDⓈ-M futures serves depth only on its
+// public path (wss://fstream.binance.com/public), so the futures book has a socket of its own.
+func FocusDepthStreamNames(symbol string) []string {
+	return []string{strings.ToLower(symbol) + depthStreamSuffix}
+}
+
+// FocusMarketStreamNames is the trades and every candle: what USDⓈ-M futures serves on its
+// market path (wss://fstream.binance.com/market), len(TimeframeOrder)+1 streams a symbol.
+func FocusMarketStreamNames(symbol string) []string {
+	lower := strings.ToLower(symbol)
+	names := make([]string, 0, 1+len(indicators.TimeframeOrder))
+	names = append(names, lower+aggTradeStreamSuffix)
 	for _, timeframe := range indicators.TimeframeOrder {
 		// Meta cannot fail for an entry of TimeframeOrder.
 		meta, _ := indicators.Meta(string(timeframe))
@@ -208,24 +223,34 @@ func ParseKlineFrameMessage(payload []byte) (KlineFrame, bool) {
 	return frame.kline, true
 }
 
-// parseDepthData decodes a partial book payload: `{"lastUpdateId":N,"bids":[[p,q]…],"asks":[…]}`.
+// parseDepthData decodes a partial book payload. Spot sends
+// `{"lastUpdateId":N,"bids":[[p,q]…],"asks":[…]}`; USDⓈ-M futures sends a depthUpdate event,
+// `{"e":"depthUpdate","E":…,"T":…,"s":…,"U":…,"u":N,"pu":…,"b":[[p,q]…],"a":[…]}`, whose
+// final update id `u` plays lastUpdateId's part. Keys are matched exactly: `b`/`B` and
+// `a`/`A` must never be confused, and the futures form is recognised only when it carries
+// none of the spot keys.
 func parseDepthData(symbol string, data json.RawMessage) (DepthEvent, error) {
 	fields, err := exactFields(data)
 	if err != nil {
 		return DepthEvent{}, fmt.Errorf("depth %s: %w", symbol, err)
 	}
-	if !fields.has("lastUpdateId") || !fields.has("bids") || !fields.has("asks") {
+	idKey, bidsKey, asksKey := "lastUpdateId", "bids", "asks"
+	if !fields.has(idKey) && !fields.has(bidsKey) && !fields.has(asksKey) &&
+		fields.has("u") && fields.has("b") && fields.has("a") {
+		idKey, bidsKey, asksKey = "u", "b", "a"
+	}
+	if !fields.has(idKey) || !fields.has(bidsKey) || !fields.has(asksKey) {
 		return DepthEvent{}, fmt.Errorf("depth %s: missing lastUpdateId, bids, or asks", symbol)
 	}
 
 	event := DepthEvent{Symbol: symbol}
-	if err := fields.get("lastUpdateId", &event.LastUpdateID); err != nil {
+	if err := fields.get(idKey, &event.LastUpdateID); err != nil {
 		return DepthEvent{}, fmt.Errorf("depth %s last update id: %w", symbol, err)
 	}
-	if event.Bids, err = parseBookSide(fields, "bids"); err != nil {
+	if event.Bids, err = parseBookSide(fields, bidsKey); err != nil {
 		return DepthEvent{}, fmt.Errorf("depth %s: %w", symbol, err)
 	}
-	if event.Asks, err = parseBookSide(fields, "asks"); err != nil {
+	if event.Asks, err = parseBookSide(fields, asksKey); err != nil {
 		return DepthEvent{}, fmt.Errorf("depth %s: %w", symbol, err)
 	}
 	return event, nil

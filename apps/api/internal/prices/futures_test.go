@@ -126,3 +126,53 @@ func TestFuturesFeedDegraded(t *testing.T) {
 		t.Error("an 11s-old mark must be degraded at a 10s limit")
 	}
 }
+
+// The futures mini-ticker's 24h window lands in tfl:ft24 in the spot tfl:t24 encoding, while
+// tfl:flast keeps its own "<last>|<eventMs>" form and the spot hash is never touched.
+func TestFuturesTickersUseTheSpotEncodingInTheirOwnHash(t *testing.T) {
+	ctx := context.Background()
+	store, mr := newFuturesStore(t, nil)
+
+	frame, err := binance.ParseFuturesFrame([]byte(`{"stream":"!miniTicker@arr","data":[
+		{"e":"24hrMiniTicker","E":1791341633281,"s":"BTCUSDT","ps":"BTCUSDT","c":"83794.20","o":"85525.20","h":"86664.90","l":"83500.00","v":"139605.861","q":"11922719918.25","st":1},
+		{"e":"24hrMiniTicker","E":1791341633290,"s":"XAUUSDT","ps":"XAUUSDT","c":"4000","o":"3990","h":"4010","l":"3980","v":"10","q":"40000","st":1}]}`))
+	if err != nil {
+		t.Fatalf("ParseFuturesFrame: %v", err)
+	}
+	if err := store.WritePrices(ctx, frame.Prices, only("BTCUSDT")); err != nil {
+		t.Fatalf("WritePrices: %v", err)
+	}
+	if err := store.WriteTickers(ctx, frame.Prices, only("BTCUSDT")); err != nil {
+		t.Fatalf("WriteTickers: %v", err)
+	}
+
+	tests := []struct {
+		name, key, field, want string
+	}{
+		{"futures ticker", prices.FuturesTickerHashKey, "BTCUSDT", "85525.2|86664.9|83500|83794.2|139605.861|11922719918.25|1791341633281"},
+		{"futures last price unchanged", prices.FuturesLastHashKey, "BTCUSDT", "83794.2|1791341633281"},
+		{"ineligible symbol skipped", prices.FuturesTickerHashKey, "XAUUSDT", ""},
+		{"spot ticker untouched", prices.TickerHashKey, "BTCUSDT", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := mr.HGet(tt.key, tt.field); got != tt.want {
+				t.Errorf("HGET %s %s = %q, want %q", tt.key, tt.field, got, tt.want)
+			}
+		})
+	}
+
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	read, err := prices.ReadTickers(ctx, client, prices.FuturesTickerHashKey, []string{"BTCUSDT"})
+	if err != nil || read["BTCUSDT"].Close.String() != "83794.2" {
+		t.Errorf("ReadTickers = %+v, %v", read, err)
+	}
+
+	if err := store.Remove(ctx, []string{"BTCUSDT"}); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if mr.HGet(prices.FuturesTickerHashKey, "BTCUSDT") != "" {
+		t.Error("Remove left a retired symbol's 24h window")
+	}
+}

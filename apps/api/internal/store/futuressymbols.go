@@ -112,3 +112,17 @@ func (s *FuturesSymbolStore) Symbol(ctx context.Context, symbol string) (dbgen.F
 	}
 	return row, nil
 }
+
+// IsEligible reports whether a symbol is a currently listed perpetual. It is what the futures
+// klines and market stream endpoints check before a request may cost upstream weight or a
+// Binance subscription; a symbol never listed, or since retired, is not eligible.
+func (s *FuturesSymbolStore) IsEligible(ctx context.Context, symbol string) (bool, error) {
+	row, err := s.Symbol(ctx, symbol)
+	if errors.Is(err, ErrFuturesSymbolNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return row.Eligible, nil
+}

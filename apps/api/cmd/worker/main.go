@@ -369,12 +369,40 @@ func run() error {
 			Logger:     logger,
 		})
 		logger.Info("market stream enabled",
+			slog.String("market", marketstream.SpotKeys.Market),
 			slog.Int("max_symbols", cfg.MarketStreamMaxSymbols),
-			slog.String("interest_key", marketstream.InterestKey),
+			slog.String("interest_key", marketstream.SpotKeys.InterestKey),
 		)
 	} else {
 		logger.Info("market stream disabled",
 			slog.String("enable_with", "MARKET_STREAM_ENABLED=true"),
+		)
+	}
+
+	// The futures market stream: the same path in its own namespace (tfl:fmd:*), over two
+	// fstream sockets because the book is served only on the public path and trades and
+	// candles only on the market path. It shares MARKET_STREAM_MAX_SYMBOLS and reads the
+	// eligible set the futures pipeline maintains.
+	var futuresMarket *marketStreamPipeline
+	if cfg.MarketStreamEnabled && futures != nil {
+		futuresMarket = newMarketStreamPipeline(marketStreamPipelineOptions{
+			Redis:      redis.Client,
+			Keys:       marketstream.FuturesKeys,
+			Eligible:   futures.eligible,
+			MaxSymbols: cfg.MarketStreamMaxSymbols,
+			Logger:     logger,
+			Focuses:    futuresFocusOptions(),
+		})
+		logger.Info("market stream enabled",
+			slog.String("market", marketstream.FuturesKeys.Market),
+			slog.Int("max_symbols", cfg.MarketStreamMaxSymbols),
+			slog.String("interest_key", marketstream.FuturesKeys.InterestKey),
+			slog.String("depth_stream", binance.FuturesPublicWSBaseURL+"/stream"),
+			slog.String("trade_kline_stream", binance.FuturesWSBaseURL+"/stream"),
+		)
+	} else if cfg.MarketStreamEnabled {
+		logger.Info("futures market stream disabled",
+			slog.String("enable_with", "PAPER_FUTURES_ENABLED=true"),
 		)
 	}
 
@@ -450,6 +478,9 @@ func run() error {
 		wg.Go(func() { futures.Run(ctx) })
 		wg.Go(func() { futuresMatcher.Run(ctx) })
 		wg.Go(func() { futuresJobs.Run(ctx) })
+		if futuresMarket != nil {
+			wg.Go(func() { futuresMarket.Run(ctx) })
+		}
 		wg.Wait()
 	}()
 

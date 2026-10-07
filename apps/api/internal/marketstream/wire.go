@@ -17,23 +17,100 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/musashi0x/trade-for-life/apps/api/internal/prices"
 )
 
-// Redis keys and channels.
-const (
+// Keys names everything one market's stream shares between the worker and the API: the
+// interest ZSET, the heartbeat, the pub/sub channels, the snapshot keys, the 24h ticker hash
+// and the readiness name. Spot and futures each have one, so the two streams never read or
+// write each other's data even where a symbol (BTCUSDT) exists on both markets.
+type Keys struct {
+	// Market labels the stream in logs ("spot" or "futures").
+	Market string
 	// InterestKey is a ZSET of SYMBOL → expiry (epoch ms). API replicas raise a symbol's
 	// expiry while serving it; the worker focuses the unexpired, eligible, newest members.
 	// A ZSET rather than pub/sub because a lost message would leave a viewed symbol dark,
 	// while a score simply expires and heals.
-	InterestKey = "tfl:md:interest"
+	InterestKey string
 	// LastKey holds the epoch-ms time of the worker's last publish, or of its last idle
 	// heartbeat when nothing is focused. Readiness reads it.
-	LastKey = "tfl:md:last"
+	LastKey string
 
-	channelPrefix   = "tfl.md."
-	depthKeyPrefix  = "tfl:md:depth:"
-	tradesKeyPrefix = "tfl:md:trades:"
-	klineKeyPrefix  = "tfl:md:kline:"
+	ChannelPrefix   string
+	DepthKeyPrefix  string
+	TradesKeyPrefix string
+	KlineKeyPrefix  string
+
+	// TickerHashKey is the 24h window hash the hub reads, in prices' ticker encoding.
+	TickerHashKey string
+	// DegradationName names the focus stream on the readiness response.
+	DegradationName string
+}
+
+// SpotKeys is the spot stream's namespace, unchanged since the stream shipped.
+var SpotKeys = Keys{
+	Market:          "spot",
+	InterestKey:     "tfl:md:interest",
+	LastKey:         "tfl:md:last",
+	ChannelPrefix:   "tfl.md.",
+	DepthKeyPrefix:  "tfl:md:depth:",
+	TradesKeyPrefix: "tfl:md:trades:",
+	KlineKeyPrefix:  "tfl:md:kline:",
+	TickerHashKey:   prices.TickerHashKey,
+	DegradationName: "market_stream",
+}
+
+// FuturesKeys is the USDⓈ-M perpetuals stream's namespace.
+var FuturesKeys = Keys{
+	Market:          "futures",
+	InterestKey:     "tfl:fmd:interest",
+	LastKey:         "tfl:fmd:last",
+	ChannelPrefix:   "tfl.fmd.",
+	DepthKeyPrefix:  "tfl:fmd:depth:",
+	TradesKeyPrefix: "tfl:fmd:trades:",
+	KlineKeyPrefix:  "tfl:fmd:kline:",
+	TickerHashKey:   prices.FuturesTickerHashKey,
+	DegradationName: "futures_market_stream",
+}
+
+// orSpot returns k, or SpotKeys when k is the zero value.
+func (k Keys) orSpot() Keys {
+	if k.InterestKey == "" {
+		return SpotKeys
+	}
+	return k
+}
+
+// Channel is the pub/sub channel carrying one symbol's live events.
+func (k Keys) Channel(symbol string) string { return k.ChannelPrefix + symbol }
+
+// SymbolFromChannel recovers the symbol from a Channel name.
+func (k Keys) SymbolFromChannel(channel string) (string, bool) {
+	prefix := k.ChannelPrefix
+	if len(channel) <= len(prefix) || channel[:len(prefix)] != prefix {
+		return "", false
+	}
+	return channel[len(prefix):], true
+}
+
+// DepthKey holds the newest book snapshot (a Depth) for one symbol.
+func (k Keys) DepthKey(symbol string) string { return k.DepthKeyPrefix + symbol }
+
+// TradesKey is a list of the newest trades (each a Trade), newest at the head.
+func (k Keys) TradesKey(symbol string) string { return k.TradesKeyPrefix + symbol }
+
+// KlineKey holds the newest frame (a Kline) of one symbol's interval.
+func (k Keys) KlineKey(symbol, interval string) string {
+	return k.KlineKeyPrefix + symbol + ":" + interval
+}
+
+// Spot names, kept as package-level helpers for the spot stream's callers.
+const (
+	// InterestKey is SpotKeys.InterestKey.
+	InterestKey = "tfl:md:interest"
+	// LastKey is SpotKeys.LastKey.
+	LastKey = "tfl:md:last"
 )
 
 // Snapshot retention and interest timing.
@@ -60,28 +137,23 @@ const (
 	StaleAfter = 10 * time.Second
 )
 
-// DegradationName names the focus stream on the readiness response.
+// DegradationName is SpotKeys.DegradationName.
 const DegradationName = "market_stream"
 
-// Channel is the pub/sub channel carrying one symbol's live events.
-func Channel(symbol string) string { return channelPrefix + symbol }
+// Channel is SpotKeys.Channel.
+func Channel(symbol string) string { return SpotKeys.Channel(symbol) }
 
-// SymbolFromChannel recovers the symbol from a Channel name.
-func SymbolFromChannel(channel string) (string, bool) {
-	if len(channel) <= len(channelPrefix) || channel[:len(channelPrefix)] != channelPrefix {
-		return "", false
-	}
-	return channel[len(channelPrefix):], true
-}
+// SymbolFromChannel is SpotKeys.SymbolFromChannel.
+func SymbolFromChannel(channel string) (string, bool) { return SpotKeys.SymbolFromChannel(channel) }
 
-// DepthKey holds the newest book snapshot (a Depth) for one symbol.
-func DepthKey(symbol string) string { return depthKeyPrefix + symbol }
+// DepthKey is SpotKeys.DepthKey.
+func DepthKey(symbol string) string { return SpotKeys.DepthKey(symbol) }
 
-// TradesKey is a list of the newest trades (each a Trade), newest at the head.
-func TradesKey(symbol string) string { return tradesKeyPrefix + symbol }
+// TradesKey is SpotKeys.TradesKey.
+func TradesKey(symbol string) string { return SpotKeys.TradesKey(symbol) }
 
-// KlineKey holds the newest frame (a Kline) of one symbol's interval.
-func KlineKey(symbol, interval string) string { return klineKeyPrefix + symbol + ":" + interval }
+// KlineKey is SpotKeys.KlineKey.
+func KlineKey(symbol, interval string) string { return SpotKeys.KlineKey(symbol, interval) }
 
 // Event kinds. They are the envelope's kind on Redis and the SSE event name on the wire.
 const (
@@ -180,11 +252,21 @@ type Status struct {
 	LastUpdate *int64 `json:"lastUpdate"`
 }
 
+// FocusDegraded is SpotKeys.FocusDegraded.
+func FocusDegraded(ctx context.Context, client *redis.Client, now time.Time, staleAfter time.Duration) bool {
+	return SpotKeys.FocusDegraded(ctx, client, now, staleAfter)
+}
+
+// LastPublish is SpotKeys.LastPublish.
+func LastPublish(ctx context.Context, client *redis.Client) (time.Time, error) {
+	return SpotKeys.LastPublish(ctx, client)
+}
+
 // FocusDegraded reports whether the worker's focus stream has not published or heartbeated
 // within staleAfter. Any read failure counts as degraded: freshness that cannot be confirmed
 // is not fresh. It compares the worker's clock to this one, so skew shifts the threshold.
-func FocusDegraded(ctx context.Context, client *redis.Client, now time.Time, staleAfter time.Duration) bool {
-	last, err := LastPublish(ctx, client)
+func (k Keys) FocusDegraded(ctx context.Context, client *redis.Client, now time.Time, staleAfter time.Duration) bool {
+	last, err := k.LastPublish(ctx, client)
 	if err != nil || last.IsZero() {
 		return true
 	}
@@ -192,17 +274,17 @@ func FocusDegraded(ctx context.Context, client *redis.Client, now time.Time, sta
 }
 
 // LastPublish reads LastKey. The zero time means nothing has been recorded.
-func LastPublish(ctx context.Context, client *redis.Client) (time.Time, error) {
-	raw, err := client.Get(ctx, LastKey).Result()
+func (k Keys) LastPublish(ctx context.Context, client *redis.Client) (time.Time, error) {
+	raw, err := client.Get(ctx, k.LastKey).Result()
 	if errors.Is(err, redis.Nil) {
 		return time.Time{}, nil
 	}
 	if err != nil {
-		return time.Time{}, fmt.Errorf("read focus stream heartbeat: %w", err)
+		return time.Time{}, fmt.Errorf("read %s focus stream heartbeat: %w", k.Market, err)
 	}
 	ms, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("parse focus stream heartbeat: %w", err)
+		return time.Time{}, fmt.Errorf("parse %s focus stream heartbeat: %w", k.Market, err)
 	}
 	return time.UnixMilli(ms), nil
 }

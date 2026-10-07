@@ -132,6 +132,39 @@ func TestFocusStreamSubscribesEverySymbolInOneFrameAndDeliversEvents(t *testing.
 	})
 }
 
+// A futures connection subscribes only the streams its path serves: the public socket the
+// book alone, so one symbol costs one stream there and six on the market socket.
+func TestFocusStreamSubscribesOnlyItsStreamNames(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newFocusHarness(t, binance.FocusStreamOptions{StreamNames: binance.FocusDepthStreamNames, Label: "futures_public"})
+		h.stream.SetSymbols([]string{"BTCUSDT", "ETHUSDT"})
+		h.start()
+		defer h.stop()
+
+		conn := h.recorder.at(0)
+		if conn == nil {
+			t.Fatal("no connection was dialled")
+		}
+		frames := conn.controlFrames()
+		if len(frames) != 1 {
+			t.Fatalf("control frames = %d, want 1", len(frames))
+		}
+		assertFrame(t, frames[0], "SUBSCRIBE", []string{"btcusdt@depth20@100ms", "ethusdt@depth20@100ms"})
+		if got := h.stream.LiveStreams(); got != 2 {
+			t.Errorf("LiveStreams = %d, want 2", got)
+		}
+
+		conn.frames <- []byte(fmt.Sprintf(`{"result":null,"id":%d}`, frames[0].ID))
+		conn.frames <- []byte(futuresDepthFixture)
+		synctest.Wait()
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if len(h.depth) != 1 || h.depth[0].LastUpdateID != 8812837560 {
+			t.Errorf("depth = %+v", h.depth)
+		}
+	})
+}
+
 // The 5 msgs/s limit: however many times the set changes within a tick, the tick sends at
 // most one UNSUBSCRIBE and one SUBSCRIBE, and nothing at all between ticks.
 func TestFocusStreamCoalescesChangesIntoOneFramePerMethodPerTick(t *testing.T) {

@@ -223,3 +223,107 @@ func TestParseKlineFrameMessageRejectsJunk(t *testing.T) {
 		})
 	}
 }
+
+// USDⓈ-M futures frames, captured live from fstream on 2026-10-07: depth from the public
+// path, aggTrade and kline from the market path.
+const (
+	futuresDepthFixture = `{"stream":"btcusdt@depth20@100ms","data":{"e":"depthUpdate","E":1791341633281,"T":1791341633275,"s":"BTCUSDT","ps":"BTCUSDT","U":8812837421,"u":8812837560,"pu":8812837400,"b":[["84054.00","9.562"],["84053.90","0.004"]],"a":[["84054.10","2.118"]]}}`
+
+	futuresAggTradeFixture = `{"stream":"btcusdt@aggTrade","data":{"e":"aggTrade","E":1791341633290,"a":2873310444,"s":"BTCUSDT","p":"84049.60","q":"0.010","nq":"0.010","f":6802111111,"l":6802111112,"T":1791341633288,"m":true,"st":1}}`
+
+	futuresKlineFixture = `{"stream":"btcusdt@kline_5m","data":{"e":"kline","E":1791341633300,"s":"BTCUSDT","k":{"t":1791341400000,"T":1791341699999,"s":"BTCUSDT","i":"5m","f":6802100000,"L":6802111112,"o":"84100.00","c":"84049.60","h":"84120.50","l":"84010.00","v":"512.338","n":8123,"x":false,"q":"43080123.45","V":"250.100","Q":"21030000.00","B":"0"}}}`
+)
+
+func TestFocusStreamNamesSplitForFutures(t *testing.T) {
+	tests := []struct {
+		name string
+		got  []string
+		want []string
+	}{
+		{"public path: book only", binance.FocusDepthStreamNames("BTCUSDT"), []string{"btcusdt@depth20@100ms"}},
+		{"market path: trades and candles", binance.FocusMarketStreamNames("BTCUSDT"), []string{
+			"btcusdt@aggTrade", "btcusdt@kline_5m", "btcusdt@kline_15m", "btcusdt@kline_1h",
+			"btcusdt@kline_4h", "btcusdt@kline_1d",
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if !reflect.DeepEqual(tt.got, tt.want) {
+				t.Errorf("names = %v, want %v", tt.got, tt.want)
+			}
+		})
+	}
+	union := append(binance.FocusDepthStreamNames("BTCUSDT"), binance.FocusMarketStreamNames("BTCUSDT")...)
+	if !reflect.DeepEqual(union, binance.FocusStreamNames("BTCUSDT")) {
+		t.Error("the two futures sets together must be exactly the spot set")
+	}
+}
+
+func TestParseFuturesFocusFrames(t *testing.T) {
+	t.Run("depthUpdate", func(t *testing.T) {
+		event, ok := binance.ParseDepthMessage([]byte(futuresDepthFixture))
+		if !ok {
+			t.Fatal("futures depthUpdate frame was rejected")
+		}
+		want := binance.DepthEvent{
+			Symbol:       "BTCUSDT",
+			LastUpdateID: 8812837560, // u, not U or pu
+			Bids:         []binance.BookLevel{{Price: "84054.00", Quantity: "9.562"}, {Price: "84053.90", Quantity: "0.004"}},
+			Asks:         []binance.BookLevel{{Price: "84054.10", Quantity: "2.118"}},
+		}
+		if !reflect.DeepEqual(event, want) {
+			t.Errorf("event = %+v, want %+v", event, want)
+		}
+	})
+
+	t.Run("aggTrade without M", func(t *testing.T) {
+		event, ok := binance.ParseAggTradeMessage([]byte(futuresAggTradeFixture))
+		if !ok {
+			t.Fatal("futures aggTrade frame was rejected")
+		}
+		want := binance.AggTradeEvent{
+			Symbol: "BTCUSDT", ID: 2873310444, Price: "84049.60", Quantity: "0.010",
+			TradeTime: 1791341633288, EventTime: 1791341633290, BuyerMaker: true,
+		}
+		if event != want {
+			t.Errorf("event = %+v, want %+v", event, want)
+		}
+	})
+
+	t.Run("kline", func(t *testing.T) {
+		frame, ok := binance.ParseKlineFrameMessage([]byte(futuresKlineFixture))
+		if !ok {
+			t.Fatal("futures kline frame was rejected")
+		}
+		want := binance.KlineFrame{
+			Symbol: "BTCUSDT", Timeframe: indicators.Timeframe("5m"),
+			OpenTime: 1791341400000, CloseTime: 1791341699999,
+			Open: "84100.00", High: "84120.50", Low: "84010.00", Close: "84049.60",
+			Volume: "512.338", QuoteVolume: "43080123.45", Closed: false, EventTime: 1791341633300,
+		}
+		if frame != want {
+			t.Errorf("frame = %+v, want %+v", frame, want)
+		}
+	})
+}
+
+func TestParseFuturesDepthRejectsMixedOrBrokenForms(t *testing.T) {
+	tests := []struct {
+		name string
+		data string
+	}{
+		{"spot and futures keys mixed", `{"lastUpdateId":1,"b":[["1","1"]],"a":[["2","1"]]}`},
+		{"futures form without u", `{"e":"depthUpdate","U":1,"b":[["1","1"]],"a":[["2","1"]]}`},
+		{"futures form without a", `{"e":"depthUpdate","u":1,"b":[["1","1"]]}`},
+		{"futures level not a pair", `{"e":"depthUpdate","u":1,"b":[["1"]],"a":[]}`},
+		{"capital B in place of b", `{"e":"depthUpdate","u":1,"B":[["1","1"]],"a":[]}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			payload := `{"stream":"btcusdt@depth20@100ms","data":` + tt.data + `}`
+			if _, ok := binance.ParseDepthMessage([]byte(payload)); ok {
+				t.Errorf("accepted %s", tt.data)
+			}
+		})
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/binance"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
 )
 
 // readFixture loads a trimmed live capture from testdata/futures (2026-10-07).
@@ -129,8 +131,20 @@ func TestParseFuturesFrameMiniTicker(t *testing.T) {
 	if got := frame.Prices[0].Price.String(); got != "83794.2" {
 		t.Errorf("BTCUSDT last = %s, want 83794.2", got)
 	}
-	if frame.Prices[0].Stats != nil {
-		t.Error("futures samples must not carry spot 24h stats")
+	stats := frame.Prices[0].Stats
+	if stats == nil {
+		t.Fatal("futures samples must keep the 24h window for tfl:ft24")
+	}
+	for name, tt := range map[string]struct{ got, want string }{
+		"open":        {stats.Open.String(), "85525.2"},
+		"high":        {stats.High.String(), "86664.9"},
+		"low":         {stats.Low.String(), "83500"},
+		"volume":      {stats.Volume.String(), "139605.861"},
+		"quoteVolume": {stats.QuoteVolume.String(), "11922719918.25"},
+	} {
+		if tt.got != tt.want {
+			t.Errorf("BTCUSDT %s = %s, want %s", name, tt.got, tt.want)
+		}
 	}
 }
 
@@ -331,5 +345,52 @@ func TestFuturesFeedDeliversMarksAndPrices(t *testing.T) {
 	}
 	if feed.LastMarkAt().IsZero() {
 		t.Error("LastMarkAt is zero after a mark frame")
+	}
+}
+
+func TestFuturesKlineWeightFollowsTheLimitBrackets(t *testing.T) {
+	tests := []struct {
+		limit, want int
+	}{
+		{1, 1}, {99, 1}, {100, 2}, {499, 2}, {500, 5}, {1000, 5}, {1001, 10}, {1500, 10},
+	}
+	for _, tt := range tests {
+		if got := binance.FuturesKlineWeight(tt.limit); got != tt.want {
+			t.Errorf("FuturesKlineWeight(%d) = %d, want %d", tt.limit, got, tt.want)
+		}
+	}
+}
+
+// The futures client asks /fapi/v1/klines for the spot client's candle count and returns the
+// same closed-candle series, dropping the forming last candle.
+func TestFuturesFetchKlinesUsesTheFapiPath(t *testing.T) {
+	const hour = int64(60 * 60 * 1000)
+	now := time.UnixMilli(1_700_000_000_000)
+	var gotPath, gotQuery string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotQuery = r.URL.Path, r.URL.RawQuery
+		closed := now.UnixMilli() - hour
+		_, _ = fmt.Fprintf(w, `[[%d,"84100.00","84120.50","84010.00","84049.60","512.338",%d,"0",1,"0","0","0"],`+
+			`[%d,"84049.60","84060.00","84000.00","84010.00","12.5",%d,"0",1,"0","0","0"]]`,
+			closed-hour+1, closed, closed+1, closed+hour)
+	}))
+	t.Cleanup(server.Close)
+
+	client := binance.NewFuturesClient(binance.ClientOptions{
+		BaseURL: server.URL,
+		Now:     func() time.Time { return now },
+	})
+	candles, err := client.FetchKlines(context.Background(), "BTCUSDT", indicators.TF1h)
+	if err != nil {
+		t.Fatalf("FetchKlines: %v", err)
+	}
+	if gotPath != "/fapi/v1/klines" {
+		t.Errorf("path = %q, want /fapi/v1/klines", gotPath)
+	}
+	if gotQuery != "interval=1h&limit=500&symbol=BTCUSDT" {
+		t.Errorf("query = %q", gotQuery)
+	}
+	if len(candles) != 1 || candles[0].Close != 84049.6 {
+		t.Errorf("candles = %+v, want the one closed candle", candles)
 	}
 }

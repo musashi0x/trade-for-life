@@ -123,10 +123,12 @@ const (
 
 // Live market stream defaults.
 //
-// The symbol cap bounds what the worker's single focus connection carries: seven streams a
-// symbol (book, trades, five candle intervals), so 25 symbols is 175 streams on one socket.
+// The symbol cap bounds what the worker's focus connections carry: seven streams a symbol
+// (book, trades, five candle intervals), so 25 symbols is 175 streams on the spot socket.
 // MaxMarketStreamSymbols keeps 7×N under Binance's 1024-stream connection limit with room
-// to spare. The per-caller cap is a workspace in a few tabs; the per-replica ceiling bounds
+// to spare. The futures stream (paper futures on) applies the same cap to its own symbols,
+// split over two sockets: 1×N on fstream's public path (the book) and 6×N on its market
+// path (trades and candles). The per-caller cap is a workspace in a few tabs; the per-replica ceiling bounds
 // the goroutines and buffers one API process will hold for open streams.
 const (
 	DefaultMarketStreamMaxSymbols   = 25

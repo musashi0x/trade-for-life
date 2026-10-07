@@ -17,7 +17,7 @@ import (
 
 // klineCacheVersion is the on-the-wire format version of a cached series.
 //
-// The first byte of every value at binance:klines:* is this version. Bumping it lets a
+// The first byte of every cached value (binance:klines:*, binance:fapi:klines:*) is this version. Bumping it lets a
 // future deploy silently treat old entries as cache misses and re-fetch, with no parse
 // error and no migration script.
 //
@@ -53,6 +53,7 @@ const DefaultKlineCacheMaxEntries = 4096
 // for the same symbol and timeframe inside one candle produce at most one Binance request.
 type KlineCache struct {
 	redis      *redis.Client
+	keyPrefix  string
 	logger     *slog.Logger
 	now        func() time.Time
 	maxEntries int
@@ -83,7 +84,18 @@ type KlineCacheOptions struct {
 	Logger     *slog.Logger
 	Now        func() time.Time
 	MaxEntries int
+	// KeyPrefix namespaces the entries and their order list. Empty means
+	// DefaultKlineCacheKeyPrefix (spot); futures uses FuturesKlineCacheKeyPrefix, so a
+	// symbol listed on both markets never reads the other's candles and neither market's
+	// cap evicts the other's entries.
+	KeyPrefix string
 }
+
+// Kline cache key prefixes.
+const (
+	DefaultKlineCacheKeyPrefix = "binance:klines"
+	FuturesKlineCacheKeyPrefix = "binance:fapi:klines"
+)
 
 // NewKlineCache builds a cache over the given Redis client. A nil client disables caching
 // entirely, which is a valid configuration for a test.
@@ -111,16 +123,21 @@ func NewKlineCacheWithOptions(opts KlineCacheOptions) *KlineCache {
 	if maxEntries <= 0 {
 		maxEntries = DefaultKlineCacheMaxEntries
 	}
+	keyPrefix := opts.KeyPrefix
+	if keyPrefix == "" {
+		keyPrefix = DefaultKlineCacheKeyPrefix
+	}
 	return &KlineCache{
 		redis:      opts.Redis,
+		keyPrefix:  keyPrefix,
 		logger:     logger,
 		now:        now,
 		maxEntries: maxEntries,
 	}
 }
 
-func klineKey(symbol string, timeframe indicators.Timeframe) string {
-	return fmt.Sprintf("binance:klines:%s:%s", symbol, timeframe)
+func (c *KlineCache) klineKey(symbol string, timeframe indicators.Timeframe) string {
+	return fmt.Sprintf("%s:%s:%s", c.keyPrefix, symbol, timeframe)
 }
 
 // klineOrderKey is the insertion-ordered companion list of every kline entry currently in
@@ -128,7 +145,7 @@ func klineKey(symbol string, timeframe indicators.Timeframe) string {
 //
 // Eviction pops from the tail (oldest). Invalidation removes the key from the middle, which
 // the LREM step handles.
-const klineOrderKey = "binance:klines:order"
+func (c *KlineCache) klineOrderKey() string { return c.keyPrefix + ":order" }
 
 // Get returns the cached series when it is still fresh.
 //
@@ -140,7 +157,7 @@ func (c *KlineCache) Get(ctx context.Context, symbol string, timeframe indicator
 		return nil, false
 	}
 
-	raw, err := c.redis.Get(ctx, klineKey(symbol, timeframe)).Bytes()
+	raw, err := c.redis.Get(ctx, c.klineKey(symbol, timeframe)).Bytes()
 	if err != nil {
 		if !errors.Is(err, redis.Nil) {
 			c.markDegraded(err)
@@ -171,7 +188,7 @@ func (c *KlineCache) GetMany(
 
 	keys := make([]string, len(symbols))
 	for i, symbol := range symbols {
-		keys[i] = klineKey(symbol, timeframe)
+		keys[i] = c.klineKey(symbol, timeframe)
 	}
 
 	values, err := c.redis.MGet(ctx, keys...).Result()
@@ -212,7 +229,7 @@ func (c *KlineCache) GetStored(ctx context.Context, symbol string, timeframe ind
 		return nil, false
 	}
 
-	raw, err := c.redis.Get(ctx, klineKey(symbol, timeframe)).Bytes()
+	raw, err := c.redis.Get(ctx, c.klineKey(symbol, timeframe)).Bytes()
 	if err != nil {
 		if !errors.Is(err, redis.Nil) {
 			c.markDegraded(err)
@@ -300,7 +317,7 @@ func (c *KlineCache) discardUnknownVersion(ctx context.Context, symbol string, t
 		slog.Int("payload_bytes", len(raw)),
 		slog.String("payload_preview", string(preview)),
 	)
-	if err := c.redis.Del(ctx, klineKey(symbol, timeframe)).Err(); err != nil {
+	if err := c.redis.Del(ctx, c.klineKey(symbol, timeframe)).Err(); err != nil {
 		c.markDegraded(err)
 	}
 }
@@ -344,7 +361,7 @@ func (c *KlineCache) Put(ctx context.Context, symbol string, timeframe indicator
 		return
 	}
 
-	key := klineKey(symbol, timeframe)
+	key := c.klineKey(symbol, timeframe)
 	if err := c.redis.Set(ctx, key, payload, ttl).Err(); err != nil {
 		c.markDegraded(err)
 		return
@@ -384,7 +401,7 @@ func (c *KlineCache) recordInsertion(ctx context.Context, key string) (evicted s
 	// Drop any earlier listing of this key first. Without it every refresh of a series
 	// appended a duplicate name, so the list filled with repeats and evicted live entries
 	// while far fewer than MaxEntries distinct series were cached.
-	removed, err := c.redis.LRem(ctx, klineOrderKey, 0, key).Result()
+	removed, err := c.redis.LRem(ctx, c.klineOrderKey(), 0, key).Result()
 	if err != nil {
 		return "", false, err
 	}
@@ -395,8 +412,8 @@ func (c *KlineCache) recordInsertion(ctx context.Context, key string) (evicted s
 	// makes the eviction decision correct: a single LTRIM-then-LINDEX race would either
 	// report the wrong head or the wrong key.
 	pipe := c.redis.Pipeline()
-	headCmd := pipe.LIndex(ctx, klineOrderKey, 0)
-	lenCmd := pipe.LLen(ctx, klineOrderKey)
+	headCmd := pipe.LIndex(ctx, c.klineOrderKey(), 0)
+	lenCmd := pipe.LLen(ctx, c.klineOrderKey())
 	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
 		return "", rewrite, err
 	}
@@ -407,7 +424,7 @@ func (c *KlineCache) recordInsertion(ctx context.Context, key string) (evicted s
 	}
 
 	if length < int64(c.maxEntries) {
-		if err := c.redis.RPush(ctx, klineOrderKey, key).Err(); err != nil {
+		if err := c.redis.RPush(ctx, c.klineOrderKey(), key).Err(); err != nil {
 			return "", rewrite, err
 		}
 		return "", rewrite, nil
@@ -417,7 +434,7 @@ func (c *KlineCache) recordInsertion(ctx context.Context, key string) (evicted s
 	// be redis.Nil if length==0, which we treat as "no eviction"). Then push and trim.
 	head, err := headCmd.Result()
 	if errors.Is(err, redis.Nil) {
-		if err := c.redis.RPush(ctx, klineOrderKey, key).Err(); err != nil {
+		if err := c.redis.RPush(ctx, c.klineOrderKey(), key).Err(); err != nil {
 			return "", rewrite, err
 		}
 		return "", rewrite, nil
@@ -427,8 +444,8 @@ func (c *KlineCache) recordInsertion(ctx context.Context, key string) (evicted s
 	}
 
 	tx := c.redis.TxPipeline()
-	tx.RPush(ctx, klineOrderKey, key)
-	tx.LTrim(ctx, klineOrderKey, -int64(c.maxEntries), -1)
+	tx.RPush(ctx, c.klineOrderKey(), key)
+	tx.LTrim(ctx, c.klineOrderKey(), -int64(c.maxEntries), -1)
 	if _, err := tx.Exec(ctx); err != nil {
 		return "", rewrite, err
 	}
@@ -468,13 +485,13 @@ func (c *KlineCache) Invalidate(ctx context.Context, symbol string, timeframe in
 	if c.redis == nil {
 		return
 	}
-	key := klineKey(symbol, timeframe)
+	key := c.klineKey(symbol, timeframe)
 
 	pipe := c.redis.TxPipeline()
 	pipe.Del(ctx, key)
 	// Remove from the companion list as well, so a future eviction does not try to delete
 	// a key that was already gone.
-	pipe.LRem(ctx, klineOrderKey, 0, key)
+	pipe.LRem(ctx, c.klineOrderKey(), 0, key)
 	if _, err := pipe.Exec(ctx); err != nil {
 		c.markDegraded(err)
 		return

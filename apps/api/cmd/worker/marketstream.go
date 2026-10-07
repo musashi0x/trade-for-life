@@ -78,6 +78,7 @@ type focusStatus interface {
 // goroutine owns the batching state and does all the I/O, one pipeline per flush.
 type marketPublisher struct {
 	redis         *redis.Client
+	keys          marketstream.Keys
 	logger        *slog.Logger
 	now           func() time.Time
 	queue         chan marketEvent
@@ -109,7 +110,9 @@ type publishStats struct {
 }
 
 type marketPublisherOptions struct {
-	Redis  *redis.Client
+	Redis *redis.Client
+	// Keys is the market's namespace; the zero value means marketstream.SpotKeys.
+	Keys   marketstream.Keys
 	Logger *slog.Logger
 	Now    func() time.Time
 	// Overrides, for tests.
@@ -131,8 +134,10 @@ func newMarketPublisher(opts marketPublisherOptions) *marketPublisher {
 	if opts.TradeInterval <= 0 {
 		opts.TradeInterval = tradeFlushInterval
 	}
+	opts.Keys = keysOrSpot(opts.Keys)
 	return &marketPublisher{
 		redis:         opts.Redis,
+		keys:          opts.Keys,
 		logger:        opts.Logger,
 		now:           opts.Now,
 		queue:         make(chan marketEvent, opts.QueueSize),
@@ -276,8 +281,8 @@ func (p *marketPublisher) flush(ctx context.Context, depth, trades bool) {
 			if err != nil {
 				continue
 			}
-			pipe.Publish(ctx, marketstream.Channel(symbol), envelope)
-			pipe.Set(ctx, marketstream.DepthKey(symbol), data, marketstream.DepthTTL)
+			pipe.Publish(ctx, p.keys.Channel(symbol), envelope)
+			pipe.Set(ctx, p.keys.DepthKey(symbol), data, marketstream.DepthTTL)
 			stats.depthPublished++
 			commands += 2
 		}
@@ -295,7 +300,7 @@ func (p *marketPublisher) flush(ctx context.Context, depth, trades bool) {
 			if err != nil {
 				continue
 			}
-			pipe.Publish(ctx, marketstream.Channel(symbol), envelope)
+			pipe.Publish(ctx, p.keys.Channel(symbol), envelope)
 
 			// LPUSH pushes its values left one at a time, so oldest-first in leaves the
 			// newest at the head — the order the snapshot is served in.
@@ -307,7 +312,7 @@ func (p *marketPublisher) flush(ctx context.Context, depth, trades bool) {
 				}
 				values = append(values, encoded)
 			}
-			key := marketstream.TradesKey(symbol)
+			key := p.keys.TradesKey(symbol)
 			pipe.LPush(ctx, key, values...)
 			pipe.LTrim(ctx, key, 0, marketstream.MaxTrades-1)
 			pipe.Expire(ctx, key, marketstream.TradesTTL)
@@ -323,8 +328,8 @@ func (p *marketPublisher) flush(ctx context.Context, depth, trades bool) {
 		if err != nil {
 			continue
 		}
-		pipe.Publish(ctx, marketstream.Channel(kline.Symbol), envelope)
-		pipe.Set(ctx, marketstream.KlineKey(kline.Symbol, kline.Interval), data, marketstream.KlineTTL)
+		pipe.Publish(ctx, p.keys.Channel(kline.Symbol), envelope)
+		pipe.Set(ctx, p.keys.KlineKey(kline.Symbol, kline.Interval), data, marketstream.KlineTTL)
 		stats.klines++
 		commands += 2
 	}
@@ -333,7 +338,7 @@ func (p *marketPublisher) flush(ctx context.Context, depth, trades bool) {
 	if commands == 0 {
 		return
 	}
-	pipe.Set(ctx, marketstream.LastKey, p.now().UnixMilli(), 0)
+	pipe.Set(ctx, p.keys.LastKey, p.now().UnixMilli(), 0)
 
 	p.stats.flushes++
 	if _, err := pipe.Exec(ctx); err != nil {
@@ -421,6 +426,7 @@ type focusTarget interface {
 // universe when a stream opens, and this catches a symbol retired since.
 type interestPoller struct {
 	redis    *redis.Client
+	keys     marketstream.Keys
 	eligible *prices.EligibleSet
 	focus    focusTarget
 	max      int
@@ -431,7 +437,9 @@ type interestPoller struct {
 }
 
 type interestPollerOptions struct {
-	Redis      *redis.Client
+	Redis *redis.Client
+	// Keys is the market's namespace; the zero value means marketstream.SpotKeys.
+	Keys       marketstream.Keys
 	Eligible   *prices.EligibleSet
 	Focus      focusTarget
 	MaxSymbols int
@@ -447,8 +455,10 @@ func newInterestPoller(opts interestPollerOptions) *interestPoller {
 	if opts.Interval <= 0 {
 		opts.Interval = interestPollInterval
 	}
+	opts.Keys = keysOrSpot(opts.Keys)
 	return &interestPoller{
 		redis:    opts.Redis,
+		keys:     opts.Keys,
 		eligible: opts.Eligible,
 		focus:    opts.Focus,
 		max:      opts.MaxSymbols,
@@ -490,9 +500,9 @@ func (p *interestPoller) poll(ctx context.Context) error {
 	var members *redis.ZSliceCmd
 	_, err := p.redis.Pipelined(ctx, func(pipe redis.Pipeliner) error {
 		// Exclusive bound: a member expiring exactly now is pruned.
-		pipe.ZRemRangeByScore(ctx, marketstream.InterestKey, "-inf", "("+strconv.FormatInt(nowMs, 10))
+		pipe.ZRemRangeByScore(ctx, p.keys.InterestKey, "-inf", "("+strconv.FormatInt(nowMs, 10))
 		// Newest expiry first, so the cap keeps the most recently viewed symbols.
-		members = pipe.ZRevRangeWithScores(ctx, marketstream.InterestKey, 0, -1)
+		members = pipe.ZRevRangeWithScores(ctx, p.keys.InterestKey, 0, -1)
 		return nil
 	})
 	if err != nil {
@@ -527,47 +537,145 @@ func (p *interestPoller) poll(ctx context.Context) error {
 	if len(chosen) == 0 {
 		// Nothing to publish is healthy. Without this heartbeat readiness could not tell an
 		// idle stream from a dead worker.
-		if err := p.redis.Set(ctx, marketstream.LastKey, nowMs, 0).Err(); err != nil {
+		if err := p.redis.Set(ctx, p.keys.LastKey, nowMs, 0).Err(); err != nil {
 			return fmt.Errorf("write idle heartbeat: %w", err)
 		}
 	}
 	return nil
 }
 
-// marketStreamPipeline is the worker's live market path: interest poller → focus stream →
-// publisher.
+// keysOrSpot returns keys, or the spot namespace when keys is the zero value.
+func keysOrSpot(keys marketstream.Keys) marketstream.Keys {
+	if keys.InterestKey == "" {
+		return marketstream.SpotKeys
+	}
+	return keys
+}
+
+// focusGroup is one market's focus connections driven as one: every connection is given the
+// same symbols, and each subscribes only the streams its path serves. Spot has one
+// connection; futures has two, because fstream serves the book only on its public path and
+// trades and candles only on its market path.
+type focusGroup []*binance.FocusStream
+
+// SetSymbols fans the focused set out to every connection.
+func (g focusGroup) SetSymbols(symbols []string) {
+	for _, focus := range g {
+		focus.SetSymbols(symbols)
+	}
+}
+
+// Symbols reports the focused set, which every connection shares.
+func (g focusGroup) Symbols() []string {
+	if len(g) == 0 {
+		return nil
+	}
+	return g[0].Symbols()
+}
+
+// Connected reports whether every connection is open: a missing book or a missing tape is
+// a degraded stream either way.
+func (g focusGroup) Connected() bool {
+	for _, focus := range g {
+		if !focus.Connected() {
+			return false
+		}
+	}
+	return len(g) > 0
+}
+
+// LastMessageAt reports the oldest of the connections' newest frames, so one silent socket
+// shows as stale even while the other is busy. Zero when any connection has had none.
+func (g focusGroup) LastMessageAt() time.Time {
+	var oldest time.Time
+	for _, focus := range g {
+		last := focus.LastMessageAt()
+		if last.IsZero() {
+			return time.Time{}
+		}
+		if oldest.IsZero() || last.Before(oldest) {
+			oldest = last
+		}
+	}
+	return oldest
+}
+
+// BadFrames sums every connection's unparseable frames.
+func (g focusGroup) BadFrames() int64 {
+	var total int64
+	for _, focus := range g {
+		total += focus.BadFrames()
+	}
+	return total
+}
+
+// LiveStreams sums every connection's subscriptions.
+func (g focusGroup) LiveStreams() int {
+	total := 0
+	for _, focus := range g {
+		total += focus.LiveStreams()
+	}
+	return total
+}
+
+// Run drives every connection until the context is cancelled.
+func (g focusGroup) Run(ctx context.Context) {
+	var wg sync.WaitGroup
+	for _, focus := range g {
+		wg.Go(func() { _ = focus.Run(ctx) }) // Returns only the context's error.
+	}
+	wg.Wait()
+}
+
+// marketStreamPipeline is the worker's live market path: interest poller → focus stream(s) →
+// publisher. The worker runs one for spot and, with paper futures on, one for futures, each
+// in its own Redis namespace.
 type marketStreamPipeline struct {
-	focus     *binance.FocusStream
+	focus     focusGroup
 	publisher *marketPublisher
 	poller    *interestPoller
 }
 
 type marketStreamPipelineOptions struct {
-	Redis      *redis.Client
+	Redis *redis.Client
+	// Keys is the market's namespace; the zero value means marketstream.SpotKeys.
+	Keys       marketstream.Keys
 	Eligible   *prices.EligibleSet
 	MaxSymbols int
 	Logger     *slog.Logger
 	// Focus is passed through with its callbacks supplied here. Tests point Dial at a fake.
 	Focus binance.FocusStreamOptions
+	// Focuses, when set, replaces Focus with several connections sharing one symbol set and
+	// one publisher; each entry's StreamNames says which streams that connection carries.
+	Focuses []binance.FocusStreamOptions
 }
 
 func newMarketStreamPipeline(opts marketStreamPipelineOptions) *marketStreamPipeline {
-	publisher := newMarketPublisher(marketPublisherOptions{Redis: opts.Redis, Logger: opts.Logger})
+	keys := keysOrSpot(opts.Keys)
+	logger := opts.Logger.With(slog.String("market", keys.Market))
+	publisher := newMarketPublisher(marketPublisherOptions{Redis: opts.Redis, Keys: keys, Logger: logger})
 
-	focusOpts := opts.Focus
-	focusOpts.Logger = opts.Logger
-	focusOpts.OnDepth = publisher.OfferDepth
-	focusOpts.OnTrade = publisher.OfferTrade
-	focusOpts.OnKline = publisher.OfferKline
-	focus := binance.NewFocusStream(focusOpts)
+	focusOptions := opts.Focuses
+	if len(focusOptions) == 0 {
+		focusOptions = []binance.FocusStreamOptions{opts.Focus}
+	}
+	focus := make(focusGroup, 0, len(focusOptions))
+	for _, focusOpts := range focusOptions {
+		focusOpts.Logger = logger
+		focusOpts.OnDepth = publisher.OfferDepth
+		focusOpts.OnTrade = publisher.OfferTrade
+		focusOpts.OnKline = publisher.OfferKline
+		focus = append(focus, binance.NewFocusStream(focusOpts))
+	}
 	publisher.focus = focus
 
 	poller := newInterestPoller(interestPollerOptions{
 		Redis:      opts.Redis,
+		Keys:       keys,
 		Eligible:   opts.Eligible,
 		Focus:      focus,
 		MaxSymbols: opts.MaxSymbols,
-		Logger:     opts.Logger,
+		Logger:     logger,
 	})
 	return &marketStreamPipeline{focus: focus, publisher: publisher, poller: poller}
 }
@@ -577,6 +685,16 @@ func (m *marketStreamPipeline) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	wg.Go(func() { m.publisher.Run(ctx) })
 	wg.Go(func() { m.poller.Run(ctx) })
-	wg.Go(func() { _ = m.focus.Run(ctx) }) // Returns only the context's error.
+	wg.Go(func() { m.focus.Run(ctx) })
 	wg.Wait()
+}
+
+// futuresFocusOptions is the futures stream's two connections: the book on fstream's public
+// path, trades and candles on its market path. Each socket carries its own share of a
+// symbol's streams (1 and 6) and keeps its own 5-messages-a-second control budget.
+func futuresFocusOptions() []binance.FocusStreamOptions {
+	return []binance.FocusStreamOptions{
+		{BaseURL: binance.FuturesPublicWSBaseURL, StreamNames: binance.FocusDepthStreamNames, Label: "futures_public"},
+		{BaseURL: binance.FuturesWSBaseURL, StreamNames: binance.FocusMarketStreamNames, Label: "futures_market"},
+	}
 }

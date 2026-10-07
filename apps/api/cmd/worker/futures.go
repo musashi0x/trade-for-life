@@ -48,6 +48,7 @@ type futuresUniverseStore interface {
 type futuresPriceStore interface {
 	WriteMarks(ctx context.Context, marks []binance.MarkSample, eligible func(string) bool) error
 	WritePrices(ctx context.Context, samples []binance.PriceSample, eligible func(string) bool) error
+	WriteTickers(ctx context.Context, samples []binance.PriceSample, eligible func(string) bool) error
 	Remove(ctx context.Context, symbols []string) error
 }
 
@@ -331,6 +332,7 @@ type futuresInterval struct {
 	start         time.Time
 	markWrites    int
 	priceWrites   int
+	tickerWrites  int
 	writeErrors   int
 	marksReceived int
 }
@@ -349,6 +351,11 @@ func (p *futuresPipeline) write(ctx context.Context, frame binance.FuturesFrame,
 	if err == nil && len(frame.Prices) > 0 {
 		if err = p.prices.WritePrices(writeCtx, frame.Prices, p.eligible.Contains); err == nil {
 			interval.priceWrites++
+			// The 24h windows feed the futures market stream's ticker. Written after the last
+			// prices so a ticker failure never costs a fill its price.
+			if err = p.prices.WriteTickers(writeCtx, frame.Prices, p.eligible.Contains); err == nil {
+				interval.tickerWrites++
+			}
 		}
 	}
 	if err != nil {
@@ -383,6 +390,7 @@ func (p *futuresPipeline) report(interval futuresInterval, skipped int64) {
 		slog.Int("marks_received", interval.marksReceived),
 		slog.Int("mark_writes", interval.markWrites),
 		slog.Int("price_writes", interval.priceWrites),
+		slog.Int("ticker_writes", interval.tickerWrites),
 		slog.Int("write_errors", interval.writeErrors),
 		slog.Int("eligible_symbols", p.eligible.Len()),
 		slog.Int64("last_mark_age_ms", lastMarkAgeMs),

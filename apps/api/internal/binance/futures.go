@@ -8,6 +8,8 @@ import (
 	"strconv"
 
 	"github.com/shopspring/decimal"
+
+	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
 )
 
 // USDⓈ-M futures hosts and limits. Like spot, only public market data is read; no request
@@ -21,6 +23,12 @@ const (
 	// "/market" accepts a connection and then sends nothing (checked 2026-10-07), so a
 	// silent socket there is this path, not an outage.
 	FuturesWSBaseURL = "wss://fstream.binance.com/market"
+
+	// FuturesPublicWSBaseURL is the public-stream root on fstream. Partial book depth
+	// (`<symbol>@depth20@100ms`) is served only here, while aggTrade and kline are served
+	// only on the market root (both checked 2026-10-07), so the futures focus stream holds
+	// one socket on each.
+	FuturesPublicWSBaseURL = "wss://fstream.binance.com/public"
 
 	// FuturesBudgetKeyPrefix names the futures budget's Redis keys. Binance counts futures
 	// weight separately from spot, so the two budgets never draw on each other.
@@ -71,6 +79,44 @@ type RawFuturesSymbol struct {
 	QuoteAsset   string            `json:"quoteAsset"`
 	MarginAsset  string            `json:"marginAsset"`
 	Filters      []json.RawMessage `json:"filters"`
+}
+
+// FuturesKlineWeight is GET /fapi/v1/klines' weight for a limit: 1 below 100, 2 below 500,
+// 5 up to 1000, 10 above. Unlike spot's flat weight it grows with the limit, and the
+// 500-candle series the API serves lands in the 5 bracket.
+func FuturesKlineWeight(limit int) int {
+	switch {
+	case limit < 100:
+		return 1
+	case limit < 500:
+		return 2
+	case limit <= 1000:
+		return 5
+	default:
+		return 10
+	}
+}
+
+// FetchKlines returns the closed candles of a perpetual, in exactly the shape and count the
+// spot Client.FetchKlines returns, so the futures chart is served by the same response type.
+func (f *FuturesClient) FetchKlines(ctx context.Context, symbol string, timeframe indicators.Timeframe) ([]indicators.Candle, error) {
+	// Validated before any network call, as spot does.
+	meta, err := indicators.Meta(string(timeframe))
+	if err != nil {
+		return nil, err
+	}
+	limit := KlineLimitFor(timeframe, DefaultLongestEMA)
+
+	query := url.Values{}
+	query.Set("symbol", symbol)
+	query.Set("interval", meta.Interval)
+	query.Set("limit", strconv.Itoa(limit))
+
+	var raw []RawKline
+	if err := f.client.request(ctx, "/fapi/v1/klines?"+query.Encode(), FuturesKlineWeight(limit), &raw); err != nil {
+		return nil, err
+	}
+	return ParseKlines(raw, f.client.now().UnixMilli())
 }
 
 // FetchExchangeInfo returns the raw futures listing.

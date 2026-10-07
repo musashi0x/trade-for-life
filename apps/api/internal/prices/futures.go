@@ -113,6 +113,13 @@ func (s *FuturesStore) WritePrices(ctx context.Context, samples []binance.PriceS
 	return nil
 }
 
+// WriteTickers records the eligible futures 24h windows in FuturesTickerHashKey, in the spot
+// ticker encoding, so the futures market stream's hub reads them exactly as the spot one
+// reads TickerHashKey. Samples without a window are skipped.
+func (s *FuturesStore) WriteTickers(ctx context.Context, samples []binance.PriceSample, eligible func(string) bool) error {
+	return writeTickers(ctx, s.redis, FuturesTickerHashKey, samples, eligible)
+}
+
 // GetMark reads one symbol's mark. An unreadable value reads as missing, as for spot prices:
 // a consumer that cannot trust the mark must not liquidate or value on it.
 func (s *FuturesStore) GetMark(ctx context.Context, symbol string) (Mark, bool, error) {
@@ -175,8 +182,8 @@ func (s *FuturesStore) FeedDegraded(ctx context.Context, staleAfter time.Duratio
 	return s.now().Sub(time.UnixMilli(eventTime)) > staleAfter
 }
 
-// Remove deletes retired symbols from both hashes, so a delisted perpetual stops serving a
-// mark that liquidation or valuation could read.
+// Remove deletes retired symbols from the mark, last-price and 24h ticker hashes, so a
+// delisted perpetual stops serving a mark that liquidation or valuation could read.
 func (s *FuturesStore) Remove(ctx context.Context, symbols []string) error {
 	if len(symbols) == 0 {
 		return nil
@@ -184,6 +191,7 @@ func (s *FuturesStore) Remove(ctx context.Context, symbols []string) error {
 	_, err := s.redis.Pipelined(ctx, func(pipe redis.Pipeliner) error {
 		pipe.HDel(ctx, FuturesMarkHashKey, symbols...)
 		pipe.HDel(ctx, FuturesLastHashKey, symbols...)
+		pipe.HDel(ctx, FuturesTickerHashKey, symbols...)
 		return nil
 	})
 	if err != nil {

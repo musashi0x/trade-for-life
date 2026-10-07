@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -408,5 +410,105 @@ func TestMarketStreamPipelineFocusesViewedSymbolsAndPublishes(t *testing.T) {
 	defer subscribeMu.Unlock()
 	if len(subscribed) != binance.StreamsPerFocusedSymbol {
 		t.Errorf("subscribed %v, want BTCUSDT's %d streams", subscribed, binance.StreamsPerFocusedSymbol)
+	}
+}
+
+// fakeFstream is one fstream path: it records what each connection subscribes and answers
+// every SUBSCRIBE with the frames it was given.
+func fakeFstream(t *testing.T, frames ...string) (url string, subscribed func() []string) {
+	t.Helper()
+	var (
+		mu  sync.Mutex
+		got []string
+	)
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/stream" {
+			http.NotFound(w, r)
+			return
+		}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			var frame binance.ControlFrame
+			if err := conn.ReadJSON(&frame); err != nil {
+				return
+			}
+			mu.Lock()
+			got = append(got, frame.Params...)
+			mu.Unlock()
+			_ = conn.WriteJSON(map[string]any{"result": nil, "id": frame.ID})
+			for _, payload := range frames {
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(payload))
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+	return "ws" + strings.TrimPrefix(server.URL, "http"), func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), got...)
+	}
+}
+
+// The futures pipeline: one interest set drives two sockets, the public one carrying only the
+// book and the market one only trades and candles, and everything lands in the futures
+// namespace with the spot keys untouched.
+func TestFuturesMarketStreamPipelineSplitsSocketsAndNamespaces(t *testing.T) {
+	publicURL, publicSubscribed := fakeFstream(t,
+		`{"stream":"btcusdt@depth20@100ms","data":{"e":"depthUpdate","E":1791341633281,"T":1791341633275,"s":"BTCUSDT","ps":"BTCUSDT","U":8812837421,"u":8812837560,"pu":8812837400,"b":[["84054.00","9.562"]],"a":[["84054.10","2.118"]]}}`)
+	marketURL, marketSubscribed := fakeFstream(t,
+		`{"stream":"btcusdt@aggTrade","data":{"e":"aggTrade","E":1791341633290,"a":2873310444,"s":"BTCUSDT","p":"84049.60","q":"0.010","nq":"0.010","f":1,"l":2,"T":1791341633288,"m":true,"st":1}}`,
+		`{"stream":"btcusdt@kline_1h","data":{"e":"kline","E":1791341633300,"s":"BTCUSDT","k":{"t":1791338400000,"T":1791341999999,"s":"BTCUSDT","i":"1h","o":"84100.00","c":"84049.60","h":"84120.50","l":"84010.00","v":"512.338","x":false,"q":"43080123.45"}}}`)
+
+	client, mr := testRedis(t)
+	logger, _ := testLogger()
+	eligible := &prices.EligibleSet{}
+	eligible.Replace([]string{"BTCUSDT"})
+	keys := marketstream.FuturesKeys
+	client.ZAdd(context.Background(), keys.InterestKey,
+		redis.Z{Score: float64(time.Now().Add(time.Minute).UnixMilli()), Member: "BTCUSDT"})
+
+	focuses := futuresFocusOptions()
+	focuses[0].BaseURL, focuses[1].BaseURL = publicURL, marketURL
+	pipeline := newMarketStreamPipeline(marketStreamPipelineOptions{
+		Redis: client, Keys: keys, Eligible: eligible, MaxSymbols: 25, Logger: logger, Focuses: focuses,
+	})
+	runInBackground(t, pipeline.Run)
+
+	eventually(t, "the futures book", func() bool { return mr.Exists(keys.DepthKey("BTCUSDT")) })
+	eventually(t, "the futures trades", func() bool { return mr.Exists(keys.TradesKey("BTCUSDT")) })
+	eventually(t, "the futures candle", func() bool { return mr.Exists(keys.KlineKey("BTCUSDT", "1h")) })
+
+	book, _ := mr.Get(keys.DepthKey("BTCUSDT"))
+	var depth marketstream.Depth
+	if err := json.Unmarshal([]byte(book), &depth); err != nil || depth.LastUpdateID != 8812837560 ||
+		len(depth.Bids) != 1 || depth.Bids[0] != [2]string{"84054.00", "9.562"} {
+		t.Errorf("futures book = %s (%v)", book, err)
+	}
+	if !mr.Exists(keys.LastKey) {
+		t.Error("publishing did not advance the futures heartbeat")
+	}
+	for _, spotKey := range []string{
+		marketstream.SpotKeys.LastKey, marketstream.SpotKeys.DepthKey("BTCUSDT"), marketstream.SpotKeys.TradesKey("BTCUSDT"),
+	} {
+		if mr.Exists(spotKey) {
+			t.Errorf("the futures pipeline wrote spot key %s", spotKey)
+		}
+	}
+
+	if got := publicSubscribed(); !reflect.DeepEqual(got, []string{"btcusdt@depth20@100ms"}) {
+		t.Errorf("public socket subscribed %v, want only the book", got)
+	}
+	wantMarket := binance.FocusMarketStreamNames("BTCUSDT")
+	sort.Strings(wantMarket)
+	if got := marketSubscribed(); !reflect.DeepEqual(got, wantMarket) {
+		t.Errorf("market socket subscribed %v, want %v", got, wantMarket)
+	}
+	if got := pipeline.focus.LiveStreams(); got != binance.StreamsPerFocusedSymbol {
+		t.Errorf("live streams across both sockets = %d, want %d", got, binance.StreamsPerFocusedSymbol)
 	}
 }

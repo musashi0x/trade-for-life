@@ -42,14 +42,18 @@ type HandlerOptions struct {
 	MaxPerCaller int
 	MaxStreams   int
 	Logger       *slog.Logger
+	// Path is the route Register mounts; empty means "/market/stream".
+	Path string
 
 	// Overrides, for tests.
 	PingInterval time.Duration
 	WriteTimeout time.Duration
 }
 
-// Handler serves `GET /v1/market/stream`.
+// Handler serves `GET /v1/market/stream`, or its futures twin `GET /v1/futures/market/stream`
+// when built over a futures hub.
 type Handler struct {
+	path         string
 	hub          *Hub
 	eligibility  Eligibility
 	limits       *streamLimits
@@ -72,7 +76,11 @@ func NewHandler(opts HandlerOptions) *Handler {
 	if opts.WriteTimeout <= 0 {
 		opts.WriteTimeout = DefaultWriteTimeout
 	}
+	if opts.Path == "" {
+		opts.Path = "/market/stream"
+	}
 	return &Handler{
+		path:         opts.Path,
 		hub:          opts.Hub,
 		eligibility:  opts.Eligibility,
 		limits:       newStreamLimits(opts.MaxPerCaller, opts.MaxStreams),
@@ -86,7 +94,7 @@ func NewHandler(opts HandlerOptions) *Handler {
 // Register mounts the endpoint on the given group — the public one, so it inherits that
 // group's session requirement and address limit.
 func (h *Handler) Register(g *echo.Group) {
-	g.GET("/market/stream", h.Stream)
+	g.GET(h.path, h.Stream)
 }
 
 // Shutdown ends every open stream. It is meant for http.Server.RegisterOnShutdown: Shutdown
@@ -177,7 +185,7 @@ func (h *Handler) Stream(c echo.Context) error {
 			return nil
 		case <-client.Lagged():
 			httpx.LoggerFrom(c).Info("market stream client fell behind; closing so it resynchronises",
-				slog.String("symbol", symbol))
+				slog.String("symbol", symbol), slog.String("market", h.hub.Keys().Market))
 			return nil
 		case event := <-client.Depth():
 			err = w.event(event)

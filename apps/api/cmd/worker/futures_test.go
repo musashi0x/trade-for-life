@@ -59,6 +59,7 @@ type fakeFuturesPrices struct {
 	mu      sync.Mutex
 	marks   []binance.MarkSample
 	prices  []binance.PriceSample
+	tickers []binance.PriceSample
 	removed []string
 }
 
@@ -79,6 +80,17 @@ func (f *fakeFuturesPrices) WritePrices(_ context.Context, samples []binance.Pri
 	for _, s := range samples {
 		if eligible(s.Symbol) {
 			f.prices = append(f.prices, s)
+		}
+	}
+	return nil
+}
+
+func (f *fakeFuturesPrices) WriteTickers(_ context.Context, samples []binance.PriceSample, eligible func(string) bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, s := range samples {
+		if eligible(s.Symbol) {
+			f.tickers = append(f.tickers, s)
 		}
 	}
 	return nil
@@ -246,6 +258,9 @@ func TestFuturesWriterRecordsOnlyEligibleSymbols(t *testing.T) {
 		Marks:  []binance.MarkSample{{Symbol: "BTCUSDT"}, {Symbol: "XAUUSDT"}},
 		Prices: []binance.PriceSample{priceSample("BTCUSDT", "1"), priceSample("XAUUSDT", "2")},
 	}, &interval)
+	if len(store.tickers) != 1 || interval.tickerWrites != 1 {
+		t.Errorf("wrote %d tickers (%+v); want the eligible one", len(store.tickers), interval)
+	}
 	if len(store.marks) != 1 || len(store.prices) != 1 || interval.markWrites != 1 || interval.priceWrites != 1 {
 		t.Errorf("wrote %d marks, %d prices (%+v); want one of each", len(store.marks), len(store.prices), interval)
 	}

@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/shopspring/decimal"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/binance"
@@ -18,6 +19,10 @@ import (
 // HashKey on every order, and a format change there would have to land in every reader at
 // once. The worker writes both from the same frames, so they never disagree for long.
 const TickerHashKey = "tfl:t24"
+
+// FuturesTickerHashKey is TickerHashKey's futures twin, in the same encoding, written from the
+// futures mini-ticker. A separate hash so a perpetual's window never shows on a spot page.
+const FuturesTickerHashKey = "tfl:ft24"
 
 // Ticker is one symbol's recorded 24-hour window.
 type Ticker struct {
@@ -38,6 +43,14 @@ type Ticker struct {
 // Samples without a window — the parser drops it when any figure is malformed — are skipped.
 // The eligibility rule and the later-event-wins rule are the same as Write's.
 func (s *Store) WriteTickers(ctx context.Context, samples []binance.PriceSample, eligible func(symbol string) bool) error {
+	return writeTickers(ctx, s.redis, TickerHashKey, samples, eligible)
+}
+
+// writeTickers records samples' windows in the hash at key.
+func writeTickers(
+	ctx context.Context, client *redis.Client, key string,
+	samples []binance.PriceSample, eligible func(symbol string) bool,
+) error {
 	newest := make(map[string]binance.PriceSample, len(samples))
 	for _, sample := range samples {
 		if sample.Stats == nil {
@@ -67,8 +80,8 @@ func (s *Store) WriteTickers(ctx context.Context, samples []binance.PriceSample,
 			EventTime:   sample.EventTime,
 		}))
 	}
-	if err := s.redis.HSet(ctx, TickerHashKey, fields...).Err(); err != nil {
-		return fmt.Errorf("write %d tickers: %w", len(newest), err)
+	if err := client.HSet(ctx, key, fields...).Err(); err != nil {
+		return fmt.Errorf("write %d tickers to %s: %w", len(newest), key, err)
 	}
 	return nil
 }
@@ -76,13 +89,20 @@ func (s *Store) WriteTickers(ctx context.Context, samples []binance.PriceSample,
 // Tickers reads several symbols' windows in one round trip. Symbols with none recorded, or
 // an unreadable one, are absent from the result.
 func (s *Store) Tickers(ctx context.Context, symbols []string) (map[string]Ticker, error) {
+	return ReadTickers(ctx, s.redis, TickerHashKey, symbols)
+}
+
+// ReadTickers reads several symbols' windows from the ticker hash at key (TickerHashKey or
+// FuturesTickerHashKey) in one round trip. Symbols with none recorded, or an unreadable one,
+// are absent from the result.
+func ReadTickers(ctx context.Context, client *redis.Client, key string, symbols []string) (map[string]Ticker, error) {
 	out := make(map[string]Ticker, len(symbols))
 	if len(symbols) == 0 {
 		return out, nil
 	}
-	values, err := s.redis.HMGet(ctx, TickerHashKey, symbols...).Result()
+	values, err := client.HMGet(ctx, key, symbols...).Result()
 	if err != nil {
-		return nil, fmt.Errorf("read %d tickers: %w", len(symbols), err)
+		return nil, fmt.Errorf("read %d tickers from %s: %w", len(symbols), key, err)
 	}
 	for i, value := range values {
 		raw, isString := value.(string)

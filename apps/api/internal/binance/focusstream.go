@@ -44,6 +44,14 @@ type FocusStreamOptions struct {
 	Logger  *slog.Logger
 	Now     func() time.Time
 
+	// StreamNames lists the streams one focused symbol subscribes to on this connection.
+	// Nil takes FocusStreamNames: book, trades and every candle on one socket, as spot
+	// serves them. Futures splits them over two connections (FocusDepthStreamNames on the
+	// public path, FocusMarketStreamNames on the market path).
+	StreamNames func(symbol string) []string
+	// Label names the connection in logs; empty means "focus".
+	Label string
+
 	// OnDepth, OnTrade, and OnKline receive each parsed frame. They run on the read
 	// goroutine and must not block: hand the event to another goroutine and return.
 	OnDepth func(DepthEvent)
@@ -76,6 +84,8 @@ type FocusStreamOptions struct {
 // one UNSUBSCRIBE and one SUBSCRIBE frame.
 type FocusStream struct {
 	url             string
+	label           string
+	streamNames     func(string) []string
 	dial            Dialer
 	logger          *slog.Logger
 	now             func() time.Time
@@ -151,11 +161,19 @@ func NewFocusStream(opts FocusStreamOptions) *FocusStream {
 	if opts.Backoff == nil {
 		opts.Backoff = ReconnectDelay
 	}
+	if opts.StreamNames == nil {
+		opts.StreamNames = FocusStreamNames
+	}
+	if opts.Label == "" {
+		opts.Label = "focus"
+	}
 
 	return &FocusStream{
 		url:             opts.BaseURL + "/stream",
+		label:           opts.Label,
+		streamNames:     opts.StreamNames,
 		dial:            opts.Dial,
-		logger:          opts.Logger,
+		logger:          opts.Logger.With(slog.String("connection", opts.Label)),
 		now:             opts.Now,
 		onDepth:         opts.OnDepth,
 		onTrade:         opts.OnTrade,
@@ -185,7 +203,7 @@ func (f *FocusStream) SetSymbols(symbols []string) {
 	desired := make(map[string]struct{}, len(unique)*StreamsPerFocusedSymbol)
 	for symbol := range unique {
 		sorted = append(sorted, symbol)
-		for _, name := range FocusStreamNames(symbol) {
+		for _, name := range f.streamNames(symbol) {
 			desired[name] = struct{}{}
 		}
 	}

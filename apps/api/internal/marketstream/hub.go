@@ -51,6 +51,8 @@ type HubOptions struct {
 	Redis  *redis.Client
 	Logger *slog.Logger
 	Now    func() time.Time
+	// Keys is the market's Redis namespace. The zero value means SpotKeys.
+	Keys Keys
 
 	// Overrides, for tests.
 	ClientBuffer      int
@@ -69,7 +71,7 @@ type HubOptions struct {
 // and a client that falls behind on everything else is cut off to reconnect.
 type Hub struct {
 	redis  *redis.Client
-	prices *prices.Store
+	keys   Keys
 	logger *slog.Logger
 	now    func() time.Time
 
@@ -118,6 +120,7 @@ func NewHub(opts HubOptions) *Hub {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
+	opts.Keys = opts.Keys.orSpot()
 	if opts.ClientBuffer <= 0 {
 		opts.ClientBuffer = DefaultClientBuffer
 	}
@@ -135,8 +138,8 @@ func NewHub(opts HubOptions) *Hub {
 	}
 	return &Hub{
 		redis:             opts.Redis,
-		prices:            prices.NewStore(opts.Redis, opts.Now),
-		logger:            opts.Logger,
+		keys:              opts.Keys,
+		logger:            opts.Logger.With(slog.String("market", opts.Keys.Market)),
 		now:               opts.Now,
 		clientBuffer:      opts.ClientBuffer,
 		pollInterval:      opts.PollInterval,
@@ -218,7 +221,7 @@ func (h *Hub) Subscribe(ctx context.Context, symbol string) (*Client, error) {
 
 	ctx, cancel := context.WithTimeout(ctx, redisTimeout)
 	defer cancel()
-	if err := h.pubsub.Subscribe(ctx, Channel(symbol)); err != nil {
+	if err := h.pubsub.Subscribe(ctx, h.keys.Channel(symbol)); err != nil {
 		// No other client can have joined: they wait on subMu.
 		h.mu.Lock()
 		delete(h.symbols, symbol)
@@ -261,7 +264,7 @@ func (h *Hub) remove(client *Client) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), redisTimeout)
 	defer cancel()
-	if err := h.pubsub.Unsubscribe(ctx, Channel(client.symbol)); err != nil {
+	if err := h.pubsub.Unsubscribe(ctx, h.keys.Channel(client.symbol)); err != nil {
 		// Messages for the symbol keep arriving and are dropped for want of clients; the
 		// next subscribe of the symbol reuses the channel.
 		h.failures.Warn(h.logger, "unsubscribe", "unsubscribing a market stream channel failed",
@@ -273,7 +276,7 @@ func (h *Hub) remove(client *Client) {
 
 // dispatch fans one Redis message out to the symbol's clients.
 func (h *Hub) dispatch(msg *redis.Message) {
-	symbol, ok := SymbolFromChannel(msg.Channel)
+	symbol, ok := h.keys.SymbolFromChannel(msg.Channel)
 	if !ok {
 		return
 	}
@@ -343,7 +346,7 @@ func (h *Hub) announce(ctx context.Context, symbols []string) error {
 	for i, symbol := range symbols {
 		members[i] = redis.Z{Score: expiry, Member: symbol}
 	}
-	if err := h.redis.ZAddGT(ctx, InterestKey, members...).Err(); err != nil {
+	if err := h.redis.ZAddGT(ctx, h.keys.InterestKey, members...).Err(); err != nil {
 		return fmt.Errorf("announce %d symbols: %w", len(symbols), err)
 	}
 	return nil
@@ -370,7 +373,7 @@ func (h *Hub) poll(ctx context.Context) {
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, redisTimeout)
-	tickers, err := h.prices.Tickers(callCtx, symbols)
+	tickers, err := prices.ReadTickers(callCtx, h.redis, h.keys.TickerHashKey, symbols)
 	cancel()
 	if err != nil && ctx.Err() == nil {
 		// The ticker goes quiet; staleness below is unaffected.
@@ -423,6 +426,9 @@ func (h *Hub) Status(symbol string) (Event, bool) {
 	return statusEvent(symbol, state.state, state.lastData), true
 }
 
+// Keys reports the market namespace the hub serves.
+func (h *Hub) Keys() Keys { return h.keys }
+
 // Counts reports how many symbols and clients this replica serves.
 func (h *Hub) Counts() (symbols, clients int) {
 	h.mu.Lock()
@@ -449,10 +455,10 @@ func (h *Hub) Snapshot(ctx context.Context, symbol, interval string) (Snapshot, 
 	defer cancel()
 
 	pipe := h.redis.Pipeline()
-	depth := pipe.Get(ctx, DepthKey(symbol))
-	trades := pipe.LRange(ctx, TradesKey(symbol), 0, MaxTrades-1)
-	kline := pipe.Get(ctx, KlineKey(symbol, interval))
-	ticker := pipe.HGet(ctx, prices.TickerHashKey, symbol)
+	depth := pipe.Get(ctx, h.keys.DepthKey(symbol))
+	trades := pipe.LRange(ctx, h.keys.TradesKey(symbol), 0, MaxTrades-1)
+	kline := pipe.Get(ctx, h.keys.KlineKey(symbol, interval))
+	ticker := pipe.HGet(ctx, h.keys.TickerHashKey, symbol)
 	_, _ = pipe.Exec(ctx) // Each command's own error is checked below; a miss is redis.Nil.
 
 	var snapshot Snapshot
