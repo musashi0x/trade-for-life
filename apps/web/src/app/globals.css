@@ -205,15 +205,35 @@ body {
 }
 
 /*
- * Route cross-fade (app/template.tsx). The browser's default view-transition animation is a
- * cross-fade of the `page` snapshots; this only sets its timing. Reduced motion skips every
- * view transition, so navigation swaps the page instantly.
+ * Route transition (app/template.tsx). The outgoing `page` snapshot fades and lifts a little;
+ * the incoming one fades in from just below. The exit is shorter than the enter so the new page
+ * is already arriving while the old one clears. Reduced motion skips every view transition, so
+ * navigation swaps the page instantly.
  */
-::view-transition-group(page),
-::view-transition-old(page),
+::view-transition-group(page) {
+  animation-duration: 280ms;
+}
+
+::view-transition-old(page) {
+  animation: tfl-page-out 160ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
 ::view-transition-new(page) {
-  animation-duration: 220ms;
-  animation-timing-function: cubic-bezier(0.2, 0, 0, 1);
+  animation: tfl-page-in 280ms cubic-bezier(0.2, 0, 0, 1) 60ms both;
+}
+
+@keyframes tfl-page-out {
+  to {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+}
+
+@keyframes tfl-page-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
