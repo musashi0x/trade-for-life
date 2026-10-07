@@ -25,6 +25,7 @@ import { PairHeader } from '@/components/trade/PairHeader';
 import { RecentTrades } from '@/components/trade/RecentTrades';
 import { SymbolPicker } from '@/components/trade/SymbolPicker';
 import { TopUpDialog } from '@/components/trade/TopUpDialog';
+import { MarketModeSwitch } from '@/components/trade/MarketModeSwitch';
 import { TradeLayout } from '@/components/trade/TradeLayout';
 import { useFuturesAvailable } from '@/hooks/useFuturesAvailable';
 import { useMarketDataClient } from '@/hooks/useMarketDataClient';
@@ -336,21 +337,12 @@ function PaperWorkspace() {
             </div>
           }
         >
-          <span
-            data-testid="simulated-label"
-            className="inline-flex items-center rounded-full border border-[var(--color-warn-border)] bg-[var(--color-warn-bg)] px-2.5 py-1 text-[12px] font-medium text-[var(--color-warn)]"
-          >
-            {SIMULATED_LABEL}
-          </span>
-          {futuresAvailable && (
-            <Link
-              href={`/paper/futures?symbol=${encodeURIComponent(symbol)}`}
-              className="rounded bg-[var(--color-desk-field)] px-3 py-1.5 text-[12px] font-semibold text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
-            >
-              Futures
-            </Link>
-          )}
-          <TopUpDialog account={account} client={client} onDeposited={handleDeposited} />
+          <MarketModeSwitch
+            mode="spot"
+            symbol={symbol}
+            futuresAvailable={futuresAvailable}
+            action={<TopUpDialog account={account} client={client} onDeposited={handleDeposited} />}
+          />
         </PairHeader>
       }
       notice={

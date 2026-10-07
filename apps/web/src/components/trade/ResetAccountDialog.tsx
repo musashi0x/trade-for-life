@@ -7,6 +7,12 @@ import { formatQuote } from '@/lib/paper/decimal';
 export const DIALOG_OVERLAY = 'fixed inset-0 z-50 bg-[var(--color-overlay)]';
 export const DIALOG_CONTENT =
   'fixed left-1/2 top-[12vh] z-50 w-[min(26rem,calc(100vw-2rem))] -translate-x-1/2 rounded-md border border-[var(--color-desk-border)] bg-[var(--color-desk-panel)] p-5 shadow-[0_16px_48px_var(--color-modal-shadow)] focus:outline-none';
+// Pair-header controls share one height and radius so the badge and buttons line up.
+export const HEADER_BUTTON =
+  'inline-flex h-7 min-w-[5rem] items-center justify-center gap-1.5 rounded-md border border-[var(--color-border-strong)] px-3 text-[12px] font-medium text-[var(--color-text-secondary)] transition-colors hover:border-[var(--color-border-focus)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] disabled:pointer-events-none disabled:opacity-50';
+export const SIMULATED_BADGE =
+  'inline-flex h-7 items-center gap-1.5 rounded-md border border-[var(--color-warn-border)] bg-[var(--color-warn-bg)] px-2.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--color-warn)]';
+export const SIMULATED_DOT = 'size-1.5 rounded-full bg-[var(--color-warn)]';
 export const SECONDARY_BUTTON =
   'rounded border border-[var(--color-border-subtle)] px-3 py-1.5 text-[13px] hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] disabled:opacity-50';
 

@@ -22,6 +22,7 @@ import { FuturesHeader } from '@/components/futures/FuturesHeader';
 import { FuturesOrderForm } from '@/components/futures/FuturesOrderForm';
 import { FuturesTabs } from '@/components/futures/FuturesTabs';
 import { TransferDialog } from '@/components/futures/TransferDialog';
+import { MarketModeSwitch } from '@/components/trade/MarketModeSwitch';
 import { PANEL } from '@/components/trade/Panel';
 import { useNow } from '@/hooks/useNow';
 import { usePaperFuturesActivity } from '@/hooks/usePaperFuturesActivity';
@@ -281,19 +282,13 @@ function FuturesWorkspace() {
         onSymbol={selectSymbol}
         tickSize={rules?.tickSize ?? null}
       >
-        <Link
-          href={`/paper?symbol=${encodeURIComponent(symbol)}`}
-          className="rounded px-2 py-1 text-[12px] text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
-        >
-          Spot
-        </Link>
-        <span
-          data-testid="simulated-label"
-          className="inline-flex items-center rounded-full border border-[var(--color-warn-border)] bg-[var(--color-warn-bg)] px-2.5 py-1 text-[12px] font-medium text-[var(--color-warn)]"
-        >
-          Simulated
-        </span>
-        <TransferDialog account={account} client={client} onTransferred={() => void refresh()} />
+        <MarketModeSwitch
+          mode="futures"
+          symbol={symbol}
+          action={
+            <TransferDialog account={account} client={client} onTransferred={() => void refresh()} />
+          }
+        />
       </FuturesHeader>
 
       {message && (

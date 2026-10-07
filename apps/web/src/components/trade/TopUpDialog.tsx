@@ -8,7 +8,7 @@ import { formatQuote, isDecimalInput } from '@/lib/paper/decimal';
 import { describePaperError } from '@/lib/paper/errors';
 import { ZERO, compareDecimal, isPositive, minDecimal, parseFixed } from '@/lib/trade/fixed';
 import { QUOTE_DECIMALS, clampInputDecimals } from '@/lib/trade/orderMath';
-import { DIALOG_CONTENT, DIALOG_OVERLAY, SECONDARY_BUTTON } from './ResetAccountDialog';
+import { DIALOG_CONTENT, DIALOG_OVERLAY, HEADER_BUTTON, SECONDARY_BUTTON } from './ResetAccountDialog';
 import { TradeField } from './TradeField';
 
 const PRESETS = ['1000', '5000', '10000', '50000'] as const;
@@ -76,7 +76,7 @@ export function TopUpDialog({
         <button
           type="button"
           disabled={!account || !client}
-          className="rounded bg-[var(--color-desk-field)] px-3 py-1.5 text-[12px] font-semibold text-[var(--color-text-primary)] hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] disabled:opacity-50"
+          className={HEADER_BUTTON}
         >
           Top up
         </button>
