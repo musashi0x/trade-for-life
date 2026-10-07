@@ -1,7 +1,7 @@
 'use client';
 
 import type { FuturesPremiumIndex } from '@trade-for-life/contracts';
-import { formatPrice } from '@/lib/paper/decimal';
+import { formatAtTick } from '@/lib/trade/display';
 import { formatCountdown, formatFundingRate } from '@/lib/futures/display';
 
 /** Futures symbols offered in the picker; any listed USDT perpetual can be typed in. */
@@ -29,9 +29,12 @@ export function FuturesHeader({
   stale,
   now,
   onSymbol,
+  tickSize,
   children,
 }: {
   symbol: string;
+  /** The symbol's price tick, so prices print on its grid; null until the rules load. */
+  tickSize: string | null;
   premium: FuturesPremiumIndex | null;
   stale: boolean;
   now: number;
@@ -70,9 +73,9 @@ export function FuturesHeader({
         </datalist>
         <span className="rounded bg-[var(--color-desk-field)] px-1.5 py-0.5 text-[11px] text-[var(--color-text-muted)]">Perp</span>
       </form>
-      <Stat label="Last" value={premium?.lastPrice ? formatPrice(premium.lastPrice) : '—'} />
-      <Stat label="Mark" value={premium ? formatPrice(premium.markPrice) : '—'} />
-      <Stat label="Index" value={premium?.indexPrice ? formatPrice(premium.indexPrice) : '—'} />
+      <Stat label="Last" value={premium?.lastPrice ? formatAtTick(premium.lastPrice, tickSize) : '—'} />
+      <Stat label="Mark" value={premium ? formatAtTick(premium.markPrice, tickSize) : '—'} />
+      <Stat label="Index" value={premium?.indexPrice ? formatAtTick(premium.indexPrice, tickSize) : '—'} />
       <Stat label="Funding" value={formatFundingRate(rate)} tone={rateTone} />
       <Stat
         label="Next funding"

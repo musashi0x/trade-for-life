@@ -11,7 +11,7 @@ import type {
 import type { PaperFuturesClient } from '@/lib/api/paperFuturesClient';
 import { decimalSign, formatPrice, formatQuantity, formatQuote } from '@/lib/paper/decimal';
 import { FUTURES_ORDER_TYPE_LABEL, formatSignedPercent, futuresExpiryText } from '@/lib/futures/display';
-import { formatClock } from '@/lib/trade/display';
+import { formatAtTick, formatClock } from '@/lib/trade/display';
 import type { Paged } from '@/components/trade/BottomTabs';
 import { MarginDialog } from './MarginDialog';
 
@@ -61,6 +61,7 @@ export function FuturesTabs({
   onClose,
   onCancel,
   onChanged,
+  tickFor,
 }: {
   account: PaperFuturesAccount | null;
   client: PaperFuturesClient | null;
@@ -73,6 +74,8 @@ export function FuturesTabs({
   onClose: (position: PaperFuturesPosition) => void;
   onCancel: (id: string) => void;
   onChanged: () => void;
+  /** A symbol's price tick when known, so marks and liquidation prices print on its grid. */
+  tickFor: (symbol: string) => string | null;
 }) {
   const positions = account?.positions ?? [];
   return (
@@ -119,9 +122,11 @@ export function FuturesTabs({
                     {p.side === 'LONG' ? '' : '−'}
                     {formatQuantity(p.quantity)}
                   </td>
-                  <td className={TD}>{formatPrice(p.entryPrice)}</td>
-                  <td className={TD}>{p.markPrice ? formatPrice(p.markPrice) : '—'}</td>
-                  <td className={`${TD} text-[var(--color-warn)]`}>{p.liquidationPrice ? formatPrice(p.liquidationPrice) : '—'}</td>
+                  <td className={TD}>{formatAtTick(p.entryPrice, tickFor(p.symbol))}</td>
+                  <td className={TD}>{p.markPrice ? formatAtTick(p.markPrice, tickFor(p.symbol)) : '—'}</td>
+                  <td className={`${TD} text-[var(--color-warn)]`}>
+                    {p.liquidationPrice ? formatAtTick(p.liquidationPrice, tickFor(p.symbol)) : '—'}
+                  </td>
                   <td className={TD}>{formatQuote(p.isolatedMargin)}</td>
                   <td className={`${TD} ${signedClass(p.unrealizedPnl)}`}>
                     {p.unrealizedPnl ? `${formatQuote(p.unrealizedPnl, true)} (${formatSignedPercent(p.roe)})` : '—'}

@@ -273,7 +273,14 @@ function FuturesWorkspace() {
 
   return (
     <main className="flex h-full min-h-0 flex-col bg-[var(--color-desk-bg,var(--color-bg))]">
-      <FuturesHeader symbol={symbol} premium={premium} stale={stale} now={now} onSymbol={selectSymbol}>
+      <FuturesHeader
+        symbol={symbol}
+        premium={premium}
+        stale={stale}
+        now={now}
+        onSymbol={selectSymbol}
+        tickSize={rules?.tickSize ?? null}
+      >
         <Link
           href={`/paper?symbol=${encodeURIComponent(symbol)}`}
           className="rounded px-2 py-1 text-[12px] text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
@@ -339,6 +346,7 @@ function FuturesWorkspace() {
             onClose={(p) => void handleClose(p)}
             onCancel={(id) => void handleCancel(id)}
             onChanged={() => void refresh()}
+            tickFor={(s) => (s === symbol ? (rules?.tickSize ?? null) : null)}
           />
         </section>
         <aside className={`${PANEL} order-1 lg:order-2`}>
