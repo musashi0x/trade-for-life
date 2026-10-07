@@ -132,7 +132,8 @@ func PlanFill(in FillInput) (FillPlan, error) {
 	need := margin.Add(fee)
 	if plan.Balance.LessThan(need) {
 		return FillPlan{}, reject(ErrInsufficientMargin,
-			"opening %s needs %s USDT (margin %s + fee %s) but %s is available", remaining, need, margin, fee, plan.Balance)
+			"opening %s needs %s USDT (margin %s + fee %s) but %s is available%s",
+			remaining, need, margin, fee, plan.Balance, FundingHint(need, plan.Balance))
 	}
 	plan.Balance = plan.Balance.Sub(need)
 

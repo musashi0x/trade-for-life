@@ -198,6 +198,16 @@ func reject(sentinel *Error, format string, args ...any) *Error {
 	return &Error{Code: sentinel.Code, Message: fmt.Sprintf(format, args...)}
 }
 
+// FundingHint completes an insufficient-margin message with the way out: the futures wallet
+// is funded only by transfers from the spot paper account, so name the transfer that covers
+// the shortfall, rounded up to the cent.
+func FundingHint(need, free decimal.Decimal) string {
+	if !free.IsPositive() {
+		return "; the futures wallet is empty, so transfer USDT from spot first"
+	}
+	return fmt.Sprintf("; transfer at least %s USDT from spot to cover it", need.Sub(free).RoundCeil(2))
+}
+
 // Decimal helpers, exact for any positive unit (see papertrade's floorTo/ceilTo).
 
 func onGrid(x, unit decimal.Decimal) bool {
