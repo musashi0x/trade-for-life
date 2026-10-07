@@ -18,6 +18,7 @@ import { baseOf } from '@/lib/trade/display';
 import { percentOfBalance, snapPrice, snapQuantity } from '@/lib/trade/orderMath';
 import { PercentSlider } from '@/components/trade/PercentSlider';
 import { TradeField } from '@/components/trade/TradeField';
+import { Select, type SelectOption } from '@/components/ui/Select';
 import { LeverageDialog } from './LeverageDialog';
 
 /** Lets the page put a price into the form, as a click on the order book does. */
@@ -36,6 +37,19 @@ const TYPE_TAB_IDLE = 'text-[var(--color-text-dim)] hover:text-[var(--color-text
  * current state lives.
  */
 const NOTICE_MS = 4_000;
+
+type ConditionalType = 'STOP_MARKET' | 'TAKE_PROFIT_MARKET';
+
+const CONDITIONAL_OPTIONS: readonly SelectOption<ConditionalType>[] = [
+  { value: 'STOP_MARKET', label: FUTURES_ORDER_TYPE_LABEL.STOP_MARKET },
+  { value: 'TAKE_PROFIT_MARKET', label: FUTURES_ORDER_TYPE_LABEL.TAKE_PROFIT_MARKET },
+];
+
+/** What a stop triggers on: the contract's last price, or the mark price. */
+const WORKING_TYPE_OPTIONS: readonly SelectOption<PaperWorkingType>[] = [
+  { value: 'CONTRACT_PRICE', label: 'Last' },
+  { value: 'MARK_PRICE', label: 'Mark' },
+];
 
 const CHIP =
   'flex-1 rounded bg-[var(--color-desk-field)] py-1.5 text-center text-[12px] font-semibold text-[var(--color-text-primary)]';
@@ -192,30 +206,17 @@ export function FuturesOrderForm({
             {FUTURES_ORDER_TYPE_LABEL[t]}
           </button>
         ))}
-        {/* Binance folds its conditional types into one tab with a menu; a select does the same. */}
-        <span role="tab" aria-selected={isStop} className={`${TYPE_TAB} ${isStop ? TYPE_TAB_ACTIVE : TYPE_TAB_IDLE} focus-within:ring-2 focus-within:ring-[var(--color-accent)]`}>
-          {FUTURES_ORDER_TYPE_LABEL[isStop ? type : 'STOP_MARKET']}
-          <span aria-hidden className="ml-1 text-[9px]">
-            ▼
-          </span>
-          <label className="sr-only" htmlFor="futures-conditional-type">
-            Conditional order type
-          </label>
-          {/* Invisible over the label, so the tab is as wide as its text and still opens the menu. */}
-          <select
-            id="futures-conditional-type"
-            value={isStop ? type : ''}
-            onChange={(e) => chooseType(e.target.value as PaperFuturesOrderType)}
-            className="absolute inset-0 cursor-pointer opacity-0 outline-none [&>option]:bg-[var(--color-desk-panel)] [&>option]:text-[var(--color-text-primary)]"
-          >
-            {!isStop && (
-              <option value="" disabled hidden>
-                Stop Market
-              </option>
-            )}
-            <option value="STOP_MARKET">Stop Market</option>
-            <option value="TAKE_PROFIT_MARKET">Take Profit Market</option>
-          </select>
+        {/* Binance folds its conditional types into one tab with a menu. */}
+        <span className={`${TYPE_TAB} ${isStop ? TYPE_TAB_ACTIVE : TYPE_TAB_IDLE}`}>
+          <Select<ConditionalType | ''>
+            variant="bare"
+            size="md"
+            value={isStop ? (type as ConditionalType) : ''}
+            options={CONDITIONAL_OPTIONS}
+            onValueChange={(t) => t && chooseType(t)}
+            label="Conditional order type"
+            placeholder={FUTURES_ORDER_TYPE_LABEL.STOP_MARKET}
+          />
         </span>
       </div>
 
@@ -237,18 +238,13 @@ export function FuturesOrderForm({
               onBlur={() => setStopPrice((p) => snapPrice(p, rules?.tickSize))}
             />
           </div>
-          <label className="sr-only" htmlFor="futures-working-type">
-            Trigger on
-          </label>
-          <select
-            id="futures-working-type"
+          <Select<PaperWorkingType>
             value={workingType}
-            onChange={(e) => setWorkingType(e.target.value as PaperWorkingType)}
-            className="h-9 rounded bg-[var(--color-desk-field)] px-2 text-[12px] text-[var(--color-text-primary)] outline-none focus:ring-2 focus:ring-[var(--color-accent)]"
-          >
-            <option value="CONTRACT_PRICE">Last</option>
-            <option value="MARK_PRICE">Mark</option>
-          </select>
+            options={WORKING_TYPE_OPTIONS}
+            onValueChange={setWorkingType}
+            label="Trigger on"
+            className="h-9 w-20"
+          />
         </div>
       )}
       {type === 'LIMIT' && (
