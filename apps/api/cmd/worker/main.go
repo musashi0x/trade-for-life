@@ -35,6 +35,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/prices"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/scanloop"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/scanner"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/signaldetect"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
 )
 
@@ -121,6 +122,19 @@ func run() error {
 
 	deduper := alerts.NewDeduper(alerts.DeduperOptions{Redis: redis.Client, Logger: logger})
 
+	// The signals feed is recorded by up to two independent sinks, both fed the series the
+	// scan loop already loaded: the crossover producer and the detectors named in
+	// SIGNAL_KINDS. CheckWorker has already refused signals with neither, and kinds without
+	// the feed.
+	//
+	// The store exists whenever the feed is on, whichever sinks record into it: the retention
+	// sweep below needs it even when only SIGNAL_KINDS is set.
+	var signalStore *store.SignalStore
+	if cfg.SignalsEnabled {
+		signalStore = store.NewSignalStore(db)
+	}
+	var sinks []scanloop.CrossSink
+
 	// The crossover producer is the source of the Telegram alert stream. It is flagged
 	// separately from TELEGRAM_ENABLED so a rollout can run the detector against the live
 	// market — accumulating state, reporting cycle counts — while the dispatcher is still
@@ -128,22 +142,19 @@ func run() error {
 	// discard, so the cost of the default is zero.
 	//
 	// With signals on, the same producer also records each confirmed cross for the public
-	// feed. CheckWorker has already refused signals without the producer.
-	var crossSink scanloop.CrossSink
-	var signalStore *store.SignalStore
+	// feed.
 	if cfg.CrossoverEnabled {
-		// Assigned only when enabled: a nil *SignalStore stored in the interface would be a
-		// non-nil Recorder, and the publisher would call through it.
+		// Assigned only when the feed is on: a nil *SignalStore stored in the interface would
+		// be a non-nil Recorder, and the publisher would call through it.
 		var recorder crossover.Recorder
-		if cfg.SignalsEnabled {
-			signalStore = store.NewSignalStore(db)
+		if signalStore != nil {
 			recorder = signalStore
 		}
-		crossSink = crossover.NewPublisher(crossover.PublisherOptions{
+		sinks = append(sinks, crossover.NewPublisher(crossover.PublisherOptions{
 			Redis:    redis.Client,
 			Recorder: recorder,
 			Logger:   logger,
-		})
+		}))
 		logger.Info("crossover producer enabled",
 			slog.String("channel", crossover.ChannelName),
 			slog.Any("timeframes", crossover.SupportedTimeframes),
@@ -154,6 +165,21 @@ func run() error {
 			slog.String("enable_with", "CROSSOVER_ENABLED=true"),
 		)
 	}
+
+	// The signal detectors run beside the producer, not through it: they are stateless,
+	// share nothing with its Redis state, and never publish, so nothing they record reaches
+	// tfl.alerts.cross or Telegram. They record into the feed only.
+	if len(cfg.SignalKinds) > 0 {
+		sinks = append(sinks, signaldetect.NewSink(signaldetect.SinkOptions{
+			Kinds:    cfg.SignalKinds,
+			Recorder: signalStore,
+			Logger:   logger,
+		}))
+		logger.Info("signal detectors enabled", slog.Any("kinds", cfg.SignalKinds))
+	}
+
+	// One sink is passed through as it is, so today's single-publisher worker is unchanged.
+	crossSink := scanloop.NewFanOutSink(sinks...)
 
 	scanStore := store.NewScanStore(db)
 	scan := scanloop.New(scanloop.Options{

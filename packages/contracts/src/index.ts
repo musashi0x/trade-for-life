@@ -808,7 +808,11 @@ export type PaperErrorCode =
  * newest first. Prices are decimal strings like every money field in the API.
  */
 
-export type SignalKind = 'CROSSOVER_CONFIRMED';
+export type SignalKind =
+  | 'CROSSOVER_CONFIRMED'
+  | 'RVOL_SPIKE'
+  | 'DONCHIAN_BREAKOUT'
+  | 'SQUEEZE_BREAKOUT';
 export type SignalDirection = 'UP' | 'DOWN';
 /** The timeframes the crossover producer evaluates; the only ones the filter accepts. */
 export type SignalTimeframe = '1h' | '4h' | '1d';
@@ -820,19 +824,57 @@ export interface MarketSignal {
   symbol: string;
   timeframe: SignalTimeframe;
   direction: SignalDirection;
-  /** Close of the confirm candle. */
+  /** Close of the evaluated candle (the confirm candle for a crossover). */
   price: DecimalString;
-  /** EMA7 at the confirm candle. */
-  emaFast: DecimalString;
-  /** EMA25 at the confirm candle. */
-  emaSlow: DecimalString;
-  /** Open time of the confirm candle, RFC 3339. */
+  /** EMA7 at the confirm candle. Null for every kind but a crossover. */
+  emaFast: DecimalString | null;
+  /** EMA25 at the confirm candle. Null for every kind but a crossover. */
+  emaSlow: DecimalString | null;
+  /** Open time of the evaluated candle, RFC 3339. */
   candleOpenTime: string;
-  /** Open time of the cross candle, RFC 3339. */
-  crossOpenTime: string;
+  /** Open time of the cross candle, RFC 3339. Null for every kind but a crossover. */
+  crossOpenTime: string | null;
   detectedAt: string;
+  /**
+   * The kind's own measurements, empty for a crossover. Typed loosely on purpose: a newer API
+   * can serve a kind this build has never seen, and a reader checks the keys it needs. The
+   * shapes per kind are `RvolSpikeDetails`, `DonchianBreakoutDetails` and
+   * `SqueezeBreakoutDetails`.
+   */
+  details: SignalDetails;
   /** True when the worker replayed this confirm after a gap rather than seeing it live. */
   catchUp: boolean;
+}
+
+export type SignalDetails = Record<string, unknown>;
+
+/** `details` of `RVOL_SPIKE`: the candle's volume against the prior 20 candles' mean. */
+export interface RvolSpikeDetails {
+  rvol: number;
+  avgVolume: number;
+  volume: number;
+}
+
+/** `details` of `DONCHIAN_BREAKOUT`: a close beyond the prior 20 candles' high or low. */
+export interface DonchianBreakoutDetails {
+  /** The broken high (direction UP) or low (DOWN). */
+  level: DecimalString;
+  period: number;
+  rvol: number;
+  /** True when `rvol` was at least 1.5. Volume never decides whether the signal is emitted. */
+  volumeConfirmed: boolean;
+}
+
+/** `details` of `SQUEEZE_BREAKOUT`: a close outside the bands after a narrow squeeze. */
+export interface SqueezeBreakoutDetails {
+  /** Band width, `(upper - lower) / middle`, at the candle before the break. */
+  bandwidth: number;
+  /** Fraction (0..1) of the 120 widths up to that candle that are no wider than it. */
+  bandwidthPercentile: number;
+  /** The band that was broken: `upperBand` for UP, `lowerBand` for DOWN. */
+  upperBand?: DecimalString;
+  lowerBand?: DecimalString;
+  rvol: number;
 }
 
 export interface SignalsResponse {

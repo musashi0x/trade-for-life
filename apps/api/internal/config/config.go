@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -63,6 +64,11 @@ const DefaultAlertRetentionDays = 30
 // for the reason alerts use the same window: a crossover from two months ago describes a
 // market that has since moved, and the feed is for reading what happened recently.
 const DefaultSignalRetention = 30 * 24 * time.Hour
+
+// KnownSignalKinds are the names SIGNAL_KINDS accepts: the signal kinds the worker can detect
+// beyond the crossover, which has its own flag. They are spelled out here because this package
+// stays free of the detectors' dependencies; signaldetect's tests fail if the two lists drift.
+var KnownSignalKinds = []string{"RVOL_SPIKE", "DONCHIAN_BREAKOUT", "SQUEEZE_BREAKOUT"}
 
 // MinSignalRetention is the shortest SIGNALS_RETENTION accepted. Anything shorter would
 // delete a 1d crossover before the next 1d candle closes, which is a misread unit rather
@@ -218,6 +224,10 @@ type Config struct {
 	// come from the crossover producer, so the worker refuses to start with this on and
 	// CrossoverEnabled off (see CheckWorker); the API does not read CrossoverEnabled.
 	SignalsEnabled bool
+	// SignalKinds are the detector kinds the worker runs and records, from SIGNAL_KINDS.
+	// Empty means none, which is the unchanged behaviour. The API does not read it: it serves
+	// whatever kinds are stored.
+	SignalKinds []string
 	// SignalRetention is how long a recorded signal stays before the worker's sweep deletes
 	// it.
 	SignalRetention time.Duration
@@ -277,10 +287,15 @@ func (c *Config) IsProduction() bool { return c.Env == Production }
 // never reads CROSSOVER_ENABLED, so a deployment should not have to set it there for the API
 // to start.
 func (c *Config) CheckWorker() error {
-	if c.SignalsEnabled && !c.CrossoverEnabled {
-		// The feed is recorded from the crossover producer. With the producer off the
-		// worker would start cleanly and the feed would stay empty forever.
-		return errors.New("SIGNALS_ENABLED=true requires CROSSOVER_ENABLED=true in the worker")
+	if len(c.SignalKinds) > 0 && !c.SignalsEnabled {
+		// Kinds are recorded into the feed. With the feed off the worker would start
+		// cleanly and run detectors whose output goes nowhere.
+		return errors.New("SIGNAL_KINDS names a kind but SIGNALS_ENABLED=false in the worker")
+	}
+	if c.SignalsEnabled && !c.CrossoverEnabled && len(c.SignalKinds) == 0 {
+		// The feed is recorded from the crossover producer or from a named kind. With
+		// neither the worker would start cleanly and the feed would stay empty forever.
+		return errors.New("SIGNALS_ENABLED=true requires CROSSOVER_ENABLED=true or SIGNAL_KINDS in the worker")
 	}
 	return nil
 }
@@ -327,6 +342,7 @@ func (c *Config) LogValue() slog.Value {
 		slog.Int("telegram_dispatch_rate_per_sec", c.TelegramDispatchRatePerSecond),
 		slog.Bool("crossover_enabled", c.CrossoverEnabled),
 		slog.Bool("signals_enabled", c.SignalsEnabled),
+		slog.Any("signal_kinds", c.SignalKinds),
 		slog.Int64("signal_retention_hours", int64(c.SignalRetention/time.Hour)),
 		slog.Bool("news_enabled", c.NewsEnabled),
 		slog.Any("news_sources", c.NewsSources),
@@ -492,6 +508,14 @@ func Load(service string) (*Config, error) {
 	case cfg.SignalRetention < MinSignalRetention:
 		problems = append(problems, fmt.Sprintf(
 			"SIGNALS_RETENTION must be at least %s, got %s", MinSignalRetention, cfg.SignalRetention))
+	}
+
+	// Signal kinds default to none. The names are validated even with the feed off, so a typo
+	// surfaces at deploy time; naming a kind with the feed off is CheckWorker's refusal, since
+	// only the worker reads it.
+	cfg.SignalKinds, err = signalKinds()
+	if err != nil {
+		problems = append(problems, err.Error())
 	}
 
 	// News feed. Like signals, the settings are validated with the flag off so a typo in
@@ -763,6 +787,31 @@ func durationAtLeast(key string, fallback, minimum time.Duration) (time.Duration
 
 // newsSources reads NEWS_SOURCES: a comma list of known source ids, defaulting to all of
 // them. An empty list is refused while news is enabled, since the feed would never fill.
+// signalKinds parses SIGNAL_KINDS: trimmed, case-insensitive, de-duplicated, in the order
+// named. Unset or empty is no kinds. An unknown name is an error naming the variable and the
+// name, so a typo cannot silently leave a detector off.
+func signalKinds() ([]string, error) {
+	var kinds, unknown []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(os.Getenv("SIGNAL_KINDS"), ",") {
+		kind := strings.ToUpper(strings.TrimSpace(part))
+		if kind == "" || seen[kind] {
+			continue
+		}
+		seen[kind] = true
+		if !slices.Contains(KnownSignalKinds, kind) {
+			unknown = append(unknown, kind)
+			continue
+		}
+		kinds = append(kinds, kind)
+	}
+	if len(unknown) > 0 {
+		return nil, fmt.Errorf("SIGNAL_KINDS has unknown kind(s) %s; known: %s",
+			strings.Join(unknown, ", "), strings.Join(KnownSignalKinds, ", "))
+	}
+	return kinds, nil
+}
+
 func newsSources(enabled bool) ([]string, error) {
 	raw, set := os.LookupEnv("NEWS_SOURCES")
 	if !set {

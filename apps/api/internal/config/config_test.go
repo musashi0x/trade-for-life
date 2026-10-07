@@ -2,6 +2,8 @@ package config_test
 
 import (
 	"log/slog"
+	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -419,22 +421,38 @@ func TestSignalsSettings(t *testing.T) {
 }
 
 func TestCheckWorker(t *testing.T) {
+	kinds := []string{"RVOL_SPIKE"}
 	tests := []struct {
 		name      string
 		signals   bool
 		crossover bool
-		wantErr   bool
+		kinds     []string
+		wantNames []string // an error must name each of these; nil means no error
 	}{
-		{name: "both off"},
+		{name: "everything off"},
 		{name: "crossover only", crossover: true},
-		{name: "both on", signals: true, crossover: true},
-		{name: "signals without the producer", signals: true, wantErr: true},
+		{name: "signals and crossover", signals: true, crossover: true},
+		{name: "signals with a kind", signals: true, kinds: kinds},
+		{name: "kinds without the crossover producer", signals: true, crossover: false, kinds: []string{"DONCHIAN_BREAKOUT"}},
+		{name: "kinds with the crossover producer", signals: true, crossover: true, kinds: kinds},
+		{
+			name: "signals without any producer", signals: true,
+			wantNames: []string{"SIGNALS_ENABLED", "CROSSOVER_ENABLED", "SIGNAL_KINDS"},
+		},
+		{
+			name: "kinds without the feed", kinds: kinds,
+			wantNames: []string{"SIGNAL_KINDS", "SIGNALS_ENABLED"},
+		},
+		{
+			name: "kinds without the feed, crossover on", crossover: true, kinds: kinds,
+			wantNames: []string{"SIGNAL_KINDS", "SIGNALS_ENABLED"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := &config.Config{SignalsEnabled: tt.signals, CrossoverEnabled: tt.crossover}
+			cfg := &config.Config{SignalsEnabled: tt.signals, CrossoverEnabled: tt.crossover, SignalKinds: tt.kinds}
 			err := cfg.CheckWorker()
-			if !tt.wantErr {
+			if tt.wantNames == nil {
 				if err != nil {
 					t.Fatalf("CheckWorker() = %v, want nil", err)
 				}
@@ -443,10 +461,70 @@ func TestCheckWorker(t *testing.T) {
 			if err == nil {
 				t.Fatal("CheckWorker() = nil, want an error")
 			}
-			for _, want := range []string{"SIGNALS_ENABLED", "CROSSOVER_ENABLED"} {
+			for _, want := range tt.wantNames {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("error does not name %s: %v", want, err)
 				}
+			}
+		})
+	}
+}
+
+func TestSignalKindsSetting(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		set     bool
+		want    []string
+		wantErr []string
+	}{
+		{name: "unset", want: nil},
+		{name: "empty", set: true, raw: "", want: nil},
+		{name: "blank entries", set: true, raw: " , ,", want: nil},
+		{name: "one kind", set: true, raw: "RVOL_SPIKE", want: []string{"RVOL_SPIKE"}},
+		{
+			name: "all kinds", set: true, raw: "RVOL_SPIKE,DONCHIAN_BREAKOUT,SQUEEZE_BREAKOUT",
+			want: []string{"RVOL_SPIKE", "DONCHIAN_BREAKOUT", "SQUEEZE_BREAKOUT"},
+		},
+		{
+			name: "mixed case and spacing", set: true, raw: " rvol_spike , Squeeze_Breakout ",
+			want: []string{"RVOL_SPIKE", "SQUEEZE_BREAKOUT"},
+		},
+		{name: "duplicate", set: true, raw: "RVOL_SPIKE,rvol_spike", want: []string{"RVOL_SPIKE"}},
+		{name: "unknown name", set: true, raw: "RVOL_SPIKE,MOON_SHOT", wantErr: []string{"SIGNAL_KINDS", "MOON_SHOT"}},
+		{
+			name: "the crossover is not a SIGNAL_KINDS name", set: true, raw: "CROSSOVER_CONFIRMED",
+			wantErr: []string{"SIGNAL_KINDS", "CROSSOVER_CONFIRMED"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setValid(t)
+			if tt.set {
+				t.Setenv("SIGNAL_KINDS", tt.raw)
+			} else {
+				// Setenv first so the test's cleanup restores whatever the host had.
+				t.Setenv("SIGNAL_KINDS", "")
+				os.Unsetenv("SIGNAL_KINDS")
+			}
+
+			cfg, err := config.Load("worker")
+			if tt.wantErr != nil {
+				if err == nil {
+					t.Fatal("Load() = nil, want an error")
+				}
+				for _, want := range tt.wantErr {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error does not name %s: %v", want, err)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() = %v, want no error", err)
+			}
+			if !slices.Equal(cfg.SignalKinds, tt.want) {
+				t.Errorf("SignalKinds = %v, want %v", cfg.SignalKinds, tt.want)
 			}
 		})
 	}

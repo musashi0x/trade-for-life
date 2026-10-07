@@ -7,7 +7,12 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
-import type { MarketSignal, SignalDirection, SignalTimeframe } from '@trade-for-life/contracts';
+import type {
+  MarketSignal,
+  SignalDirection,
+  SignalKind,
+  SignalTimeframe,
+} from '@trade-for-life/contracts';
 import { ChartLinks } from '@/components/ChartLinks';
 import { Notice } from '@/components/signals/Notice';
 import { Select, type SelectOption } from '@/components/ui/Select';
@@ -19,16 +24,26 @@ import { formatPrice } from '@/lib/paper/decimal';
 import {
   SIGNALS_PAGE_SIZE,
   SIGNALS_POLL_MS,
+  SIGNAL_KIND_LABELS,
   appendOlder,
-  emaSpreadPercent,
-  formatSpread,
+  buildSignalsQuery,
   mergeNewest,
+  signalKindLabel,
   splitUsdtSymbol,
+  summarizeSignal,
   timeAgo,
 } from '@/lib/signals/feed';
 import { accountStore } from '@/lib/storage/accountStore';
 
 type Status = 'loading' | 'ready' | 'disabled' | 'failed' | 'empty-watchlist';
+
+const kindOptions: readonly SelectOption<'' | SignalKind>[] = [
+  { value: '', label: 'All kinds' },
+  ...(Object.keys(SIGNAL_KIND_LABELS) as SignalKind[]).map((kind) => ({
+    value: kind,
+    label: SIGNAL_KIND_LABELS[kind],
+  })),
+];
 
 const timeframeOptions: readonly SelectOption<'' | SignalTimeframe>[] = [
   { value: '', label: 'All timeframes' },
@@ -39,15 +54,16 @@ const timeframeOptions: readonly SelectOption<'' | SignalTimeframe>[] = [
 
 const directionOptions: readonly SelectOption<'' | SignalDirection>[] = [
   { value: '', label: 'Up and down' },
-  { value: 'UP', label: 'Up crosses' },
-  { value: 'DOWN', label: 'Down crosses' },
+  { value: 'UP', label: 'Up' },
+  { value: 'DOWN', label: 'Down' },
 ];
 
 const BUTTON =
   'rounded border border-[var(--color-border-subtle)] px-3 py-1.5 text-sm hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] disabled:opacity-50';
 
 /**
- * The Signals tab: confirmed EMA7×EMA25 crossovers across the whole USDT market.
+ * The Signals tab: market signals of every kind (crossovers, volume spikes, range breakouts
+ * and squeeze breakouts) across the whole USDT market.
  *
  * The first page loads whenever a filter changes. While the page is visible the newest page
  * is polled and folded in by event id, and rows that arrive after the first load are
@@ -67,6 +83,7 @@ export function SignalsTab() {
   const getToken = useSessionToken();
   const client = useMemo(() => new SignalsClient({ getToken }), [getToken]);
 
+  const [kind, setKind] = useState<'' | SignalKind>('');
   const [timeframe, setTimeframe] = useState<'' | SignalTimeframe>('');
   const [direction, setDirection] = useState<'' | SignalDirection>('');
   const [watchlistOnly, setWatchlistOnly] = useState(false);
@@ -92,13 +109,15 @@ export function SignalsTab() {
   const waitingForWatchlist = watchlistOnly && account.loading;
 
   const query = useMemo(
-    () => ({
-      timeframe: timeframe || undefined,
-      direction: direction || undefined,
-      symbols: symbolsKey ? symbolsKey.split(',') : undefined,
-      limit: SIGNALS_PAGE_SIZE,
-    }),
-    [timeframe, direction, symbolsKey],
+    () =>
+      buildSignalsQuery({
+        kind,
+        timeframe,
+        direction,
+        symbols: symbolsKey ? symbolsKey.split(',') : [],
+        limit: SIGNALS_PAGE_SIZE,
+      }),
+    [kind, timeframe, direction, symbolsKey],
   );
 
   // Every load and poll takes a ticket; only the newest ticket may write state, so a slow
@@ -207,6 +226,13 @@ export function SignalsTab() {
     <section aria-label="Signals">
       <div className="flex flex-wrap items-center gap-3">
         <Select
+          value={kind}
+          options={kindOptions}
+          onValueChange={setKind}
+          label="Kind"
+          className="w-44"
+        />
+        <Select
           value={timeframe}
           options={timeframeOptions}
           onValueChange={setTimeframe}
@@ -230,7 +256,7 @@ export function SignalsTab() {
           Watchlist only
         </label>
         <span className="ml-auto text-xs text-[var(--color-text-dim)]">
-          Confirmed EMA7 × EMA25 crosses · updates every 30s
+          Market signals · updates every 30s
         </span>
       </div>
 
@@ -257,7 +283,7 @@ export function SignalsTab() {
         )}
         {status === 'ready' && rows.length === 0 && (
           <Notice title="No signals yet">
-            Crossovers appear here as 1h, 4h and 1d candles close.
+            Signals appear here as 1h, 4h and 1d candles close.
           </Notice>
         )}
         {status === 'ready' && rows.length > 0 && (
@@ -298,15 +324,16 @@ function SignalsTable({
 }) {
   return (
     <div className="overflow-x-auto rounded-md border border-[var(--color-border-subtle)]">
-      <table className="w-full min-w-[40rem] text-sm">
+      <table className="w-full min-w-[48rem] text-sm">
         <thead className="text-left text-xs uppercase tracking-wide text-[var(--color-text-dim)]">
           <tr className="border-b border-[var(--color-border-subtle)]">
             <th className="px-3 py-2 font-medium">Time</th>
             <th className="px-3 py-2 font-medium">Symbol</th>
+            <th className="px-3 py-2 font-medium">Kind</th>
             <th className="px-3 py-2 font-medium">TF</th>
             <th className="px-3 py-2 font-medium">Direction</th>
             <th className="px-3 py-2 text-right font-medium">Price</th>
-            <th className="px-3 py-2 text-right font-medium">EMA spread</th>
+            <th className="px-3 py-2 font-medium">Summary</th>
           </tr>
         </thead>
         <tbody>
@@ -346,6 +373,7 @@ function SignalsTable({
                     News
                   </Link>
                 </td>
+                <td className="whitespace-nowrap px-3 py-2">{signalKindLabel(s.kind)}</td>
                 <td className="px-3 py-2 tabular-nums">{s.timeframe}</td>
                 <td className="px-3 py-2">
                   <DirectionBadge direction={s.direction} />
@@ -359,8 +387,8 @@ function SignalsTable({
                   )}
                 </td>
                 <td className="px-3 py-2 text-right tabular-nums">{formatPrice(s.price)}</td>
-                <td className="px-3 py-2 text-right tabular-nums">
-                  {formatSpread(emaSpreadPercent(s.emaFast, s.emaSlow))}
+                <td className="px-3 py-2 text-[var(--color-text-secondary)]">
+                  {summarizeSignal(s) ?? '—'}
                 </td>
               </tr>
             );

@@ -178,7 +178,9 @@ type Querier interface {
 	// own would reorder a user's feed and hide rows behind the retention cutoff early.
 	InsertAlert(ctx context.Context, arg InsertAlertParams) (Alert, error)
 	// Records one signal. A repeat of an event_id already stored is a no-op: the producer may
-	// hand the same confirm over again after a restart, and that is not an error.
+	// hand the same confirm over again after a restart, and that is not an error. The EMA pair
+	// and cross candle are NULL for every kind but a crossover; the table's CHECK enforces that
+	// a crossover has them.
 	InsertMarketSignal(ctx context.Context, arg InsertMarketSignalParams) (int64, error)
 	// Records one headline. A repeat of an item already stored for the same source is a no-op:
 	// every poll re-offers the feed's recent items.

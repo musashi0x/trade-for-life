@@ -4,11 +4,13 @@
 // market-data query: a "watchlist only" view is the client sending its watchlist symbols, so
 // the endpoint never needs to know who is asking.
 //
-//	GET /signals   newest first (?timeframe=&direction=&symbol=&before=&limit=)
+//	GET /signals   newest first (?kind=&timeframe=&direction=&symbol=&before=&limit=)
 package signalapi
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/labstack/echo/v4"
+	"github.com/shopspring/decimal"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/account"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
@@ -31,6 +34,16 @@ const (
 // maxSymbolLength bounds one symbol in the filter. The longest Binance spot symbol is well
 // under this; the bound only stops a caller from sending a kilobyte as one "symbol".
 const maxSymbolLength = 20
+
+// supportedKinds are the kinds the table can hold. A filter for any other one can never
+// match, so it is refused rather than answered with a silent empty page.
+var supportedKinds = map[string]bool{}
+
+func init() {
+	for _, kind := range store.SignalKinds {
+		supportedKinds[kind] = true
+	}
+}
 
 // supportedTimeframes are the timeframes the crossover producer evaluates. A filter for any
 // other one can never match, so it is refused rather than answered with a silent empty page.
@@ -71,18 +84,23 @@ func (h *Handlers) Register(g *echo.Group) {
 // Signal is one signal as served. Prices are decimal strings, as every money field in the
 // API is, so a client never sees a float rounding artefact.
 type Signal struct {
-	EventID        string    `json:"eventId"`
-	Kind           string    `json:"kind"`
-	Symbol         string    `json:"symbol"`
-	Timeframe      string    `json:"timeframe"`
-	Direction      string    `json:"direction"`
-	Price          string    `json:"price"`
-	EmaFast        string    `json:"emaFast"`
-	EmaSlow        string    `json:"emaSlow"`
-	CandleOpenTime time.Time `json:"candleOpenTime"`
-	CrossOpenTime  time.Time `json:"crossOpenTime"`
-	DetectedAt     time.Time `json:"detectedAt"`
-	CatchUp        bool      `json:"catchUp"`
+	EventID   string `json:"eventId"`
+	Kind      string `json:"kind"`
+	Symbol    string `json:"symbol"`
+	Timeframe string `json:"timeframe"`
+	Direction string `json:"direction"`
+	Price     string `json:"price"`
+	// EmaFast, EmaSlow and CrossOpenTime describe a crossover and are null for every other
+	// kind.
+	EmaFast        *string    `json:"emaFast"`
+	EmaSlow        *string    `json:"emaSlow"`
+	CandleOpenTime time.Time  `json:"candleOpenTime"`
+	CrossOpenTime  *time.Time `json:"crossOpenTime"`
+	DetectedAt     time.Time  `json:"detectedAt"`
+	CatchUp        bool       `json:"catchUp"`
+	// Details is the kind's own measurements, passed through as stored: price-valued entries
+	// are already decimal strings. Always an object, empty for a crossover.
+	Details json.RawMessage `json:"details"`
 }
 
 // ListResponse is the shape of GET /v1/signals.
@@ -114,12 +132,13 @@ func (h *Handlers) List(c echo.Context) error {
 			Timeframe:      s.Timeframe,
 			Direction:      s.Direction,
 			Price:          s.Price.String(),
-			EmaFast:        s.EmaFast.String(),
-			EmaSlow:        s.EmaSlow.String(),
+			EmaFast:        nullableDecimal(s.EmaFast),
+			EmaSlow:        nullableDecimal(s.EmaSlow),
 			CandleOpenTime: s.CandleOpenTime.UTC(),
-			CrossOpenTime:  s.CrossOpenTime.UTC(),
+			CrossOpenTime:  utc(s.CrossOpenTime),
 			DetectedAt:     s.DetectedAt.UTC(),
 			CatchUp:        s.CatchUp,
+			Details:        detailsObject(s.Details),
 		}
 	}
 
@@ -131,10 +150,44 @@ func (h *Handlers) List(c echo.Context) error {
 	return c.JSON(http.StatusOK, resp)
 }
 
+func nullableDecimal(d decimal.NullDecimal) *string {
+	if !d.Valid {
+		return nil
+	}
+	v := d.Decimal.String()
+	return &v
+}
+
+func utc(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	v := t.UTC()
+	return &v
+}
+
+// detailsObject makes sure a signal always serves an object, never null or nothing, so a
+// client can read a key without first checking its type.
+func detailsObject(raw json.RawMessage) json.RawMessage {
+	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return json.RawMessage("{}")
+	}
+	return raw
+}
+
 // parseFilter validates the query string. Each refusal names the offending field, so a
 // client can point at the control that produced it.
 func parseFilter(c echo.Context) (store.SignalFilter, error) {
 	filter := store.SignalFilter{Limit: DefaultLimit}
+
+	if raw := c.QueryParam("kind"); raw != "" {
+		kind := strings.ToUpper(raw)
+		if !supportedKinds[kind] {
+			return filter, httpx.BadRequest("kind must be one of "+strings.Join(store.SignalKinds, ", ")).
+				WithDetail("field", "kind")
+		}
+		filter.Kind = kind
+	}
 
 	if raw := c.QueryParam("timeframe"); raw != "" {
 		if !supportedTimeframes[raw] {

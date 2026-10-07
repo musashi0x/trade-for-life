@@ -37,13 +37,14 @@ type MarketSignal struct {
 	Timeframe      string
 	Direction      string
 	Price          decimal.Decimal
-	EmaFast        decimal.Decimal
-	EmaSlow        decimal.Decimal
+	EmaFast        decimal.NullDecimal
+	EmaSlow        decimal.NullDecimal
 	CandleOpenTime pgtype.Timestamptz
 	CrossOpenTime  pgtype.Timestamptz
 	DetectedAt     pgtype.Timestamptz
 	CatchUp        bool
 	CreatedAt      pgtype.Timestamptz
+	Details        []byte
 }
 
 type NewsItem struct {

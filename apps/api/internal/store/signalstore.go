@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -14,9 +15,27 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store/dbgen"
 )
 
-// SignalKindCrossoverConfirmed is the kind recorded for a confirmed EMA7×EMA25 crossover. It
-// is the only kind today; the column's CHECK constraint is widened when another lands.
-const SignalKindCrossoverConfirmed = "CROSSOVER_CONFIRMED"
+// The signal kinds the table's CHECK constraint admits. Widening the set is a migration
+// (see 00010_signal_kinds.sql) plus a constant here.
+const (
+	// SignalKindCrossoverConfirmed is a confirmed EMA7×EMA25 crossover, the only kind that
+	// carries the EMA pair and the cross candle.
+	SignalKindCrossoverConfirmed = "CROSSOVER_CONFIRMED"
+	// SignalKindRVOLSpike is a candle whose volume is a multiple of its recent average.
+	SignalKindRVOLSpike = "RVOL_SPIKE"
+	// SignalKindDonchianBreakout is a close beyond the prior 20 candles' high or low.
+	SignalKindDonchianBreakout = "DONCHIAN_BREAKOUT"
+	// SignalKindSqueezeBreakout is a close outside the Bollinger Bands after a narrow squeeze.
+	SignalKindSqueezeBreakout = "SQUEEZE_BREAKOUT"
+)
+
+// SignalKinds lists every kind a stored signal can have, in the order the API documents them.
+var SignalKinds = []string{
+	SignalKindCrossoverConfirmed,
+	SignalKindRVOLSpike,
+	SignalKindDonchianBreakout,
+	SignalKindSqueezeBreakout,
+}
 
 // SignalRetentionBatchSize bounds one sweep DELETE.
 //
@@ -49,38 +68,80 @@ func NewSignalStore(db *DB) *SignalStore {
 
 // MarketSignal is one stored signal as the API reads it.
 type MarketSignal struct {
-	Seq            int64
+	Seq       int64
+	EventID   string
+	Kind      string
+	Symbol    string
+	Timeframe string
+	Direction string
+	Price     decimal.Decimal
+	// EmaFast, EmaSlow and CrossOpenTime are set for a crossover and absent for every other
+	// kind.
+	EmaFast        decimal.NullDecimal
+	EmaSlow        decimal.NullDecimal
+	CandleOpenTime time.Time
+	CrossOpenTime  *time.Time
+	DetectedAt     time.Time
+	CatchUp        bool
+	CreatedAt      time.Time
+	// Details is the kind's own measurements as a JSON object, `{}` for a crossover. Never
+	// empty or null, so a caller can embed it as is.
+	Details json.RawMessage
+}
+
+// SignalRecord is one signal to store, whatever its kind. Detectors work in float64 and the
+// table holds exact decimals, so the conversion happens once, in RecordSignal.
+type SignalRecord struct {
 	EventID        string
 	Kind           string
 	Symbol         string
 	Timeframe      string
 	Direction      string
-	Price          decimal.Decimal
-	EmaFast        decimal.Decimal
-	EmaSlow        decimal.Decimal
+	Price          float64
 	CandleOpenTime time.Time
-	CrossOpenTime  time.Time
 	DetectedAt     time.Time
 	CatchUp        bool
-	CreatedAt      time.Time
+
+	// EmaFast, EmaSlow and CrossOpenTime are required for a crossover and left nil for every
+	// other kind. The table refuses a crossover that lacks any of them.
+	EmaFast       *float64
+	EmaSlow       *float64
+	CrossOpenTime *time.Time
+
+	// Details holds the kind's measurements. Nil stores `{}`. Price-valued entries are the
+	// caller's to format as decimal strings: the store writes the object as given.
+	Details map[string]any
 }
 
 // SignalFilter selects one page of the feed. Zero values match everything: Before 0 is the
-// newest page, an empty Timeframe or Direction is any, and an empty Symbols is every symbol.
+// newest page, an empty Kind, Timeframe or Direction is any, and an empty Symbols is every symbol.
 type SignalFilter struct {
 	Before    int64
+	Kind      string
 	Timeframe string
 	Direction string
 	Symbols   []string
 	Limit     int
 }
 
-// Record stores one confirmed crossover. It satisfies crossover.Recorder.
+// Record stores one confirmed crossover. It satisfies crossover.Recorder, which is why it
+// takes the producer's event rather than a SignalRecord.
 //
 // A repeat of an event already stored is success, not an error: the detector can hand the
 // same confirm over again after a restart, and the row it would write is already there.
 func (s *SignalStore) Record(ctx context.Context, event *crossover.Event) error {
-	params, err := insertParamsFromEvent(event)
+	record, err := recordFromEvent(event)
+	if err != nil {
+		return err
+	}
+	return s.RecordSignal(ctx, record)
+}
+
+// RecordSignal stores one signal of any kind. A repeat of an event id already stored is
+// success, not an error: detectors evaluate the same closed candle more than once, and the
+// unique event id turns the repeat into a no-op.
+func (s *SignalStore) RecordSignal(ctx context.Context, record SignalRecord) error {
+	params, err := insertParams(record)
 	if err != nil {
 		return err
 	}
@@ -90,49 +151,101 @@ func (s *SignalStore) Record(ctx context.Context, event *crossover.Event) error 
 	return nil
 }
 
-// insertParamsFromEvent converts the producer's payload at the store boundary. The detector
-// works in float64 and formats times as RFC 3339; the table holds exact decimals and
-// timestamps, so the conversion happens once here rather than in every reader.
-func insertParamsFromEvent(event *crossover.Event) (dbgen.InsertMarketSignalParams, error) {
+// recordFromEvent adapts the crossover producer's payload. The detector formats times as
+// RFC 3339, so they are parsed here, once, at the store boundary.
+func recordFromEvent(event *crossover.Event) (SignalRecord, error) {
 	if event == nil {
-		return dbgen.InsertMarketSignalParams{}, errors.New("record market signal: nil event")
+		return SignalRecord{}, errors.New("record market signal: nil event")
 	}
-
-	// decimal.NewFromFloat panics on NaN and the infinities. The detector should never
-	// produce one, but a panic here would take down the scan loop over a single bad row.
-	for _, v := range []float64{event.ConfirmClose, event.Ema7AtConfirm, event.Ema25AtConfirm} {
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return dbgen.InsertMarketSignalParams{}, errors.New("record market signal: non-finite price or ema")
-		}
-	}
-
 	confirmOpen, err := time.Parse(time.RFC3339Nano, event.ConfirmCandleOpenTime)
 	if err != nil {
-		return dbgen.InsertMarketSignalParams{}, fmt.Errorf("parse confirm candle open time: %w", err)
+		return SignalRecord{}, fmt.Errorf("parse confirm candle open time: %w", err)
 	}
 	crossOpen, err := time.Parse(time.RFC3339Nano, event.CrossCandleOpenTime)
 	if err != nil {
-		return dbgen.InsertMarketSignalParams{}, fmt.Errorf("parse cross candle open time: %w", err)
+		return SignalRecord{}, fmt.Errorf("parse cross candle open time: %w", err)
 	}
 	detectedAt, err := time.Parse(time.RFC3339Nano, event.DetectedAt)
 	if err != nil {
-		return dbgen.InsertMarketSignalParams{}, fmt.Errorf("parse detected at: %w", err)
+		return SignalRecord{}, fmt.Errorf("parse detected at: %w", err)
 	}
-
-	return dbgen.InsertMarketSignalParams{
+	return SignalRecord{
 		EventID:        event.EventID,
 		Kind:           SignalKindCrossoverConfirmed,
 		Symbol:         event.Symbol,
 		Timeframe:      event.Timeframe,
 		Direction:      event.Direction,
-		Price:          decimal.NewFromFloat(event.ConfirmClose),
-		EmaFast:        decimal.NewFromFloat(event.Ema7AtConfirm),
-		EmaSlow:        decimal.NewFromFloat(event.Ema25AtConfirm),
-		CandleOpenTime: pgtype.Timestamptz{Time: confirmOpen, Valid: true},
-		CrossOpenTime:  pgtype.Timestamptz{Time: crossOpen, Valid: true},
-		DetectedAt:     pgtype.Timestamptz{Time: detectedAt, Valid: true},
+		Price:          event.ConfirmClose,
+		CandleOpenTime: confirmOpen,
+		DetectedAt:     detectedAt,
 		CatchUp:        event.CatchUp,
+		EmaFast:        &event.Ema7AtConfirm,
+		EmaSlow:        &event.Ema25AtConfirm,
+		CrossOpenTime:  &crossOpen,
 	}, nil
+}
+
+// finiteDecimal converts a float64 to an exact decimal. decimal.NewFromFloat panics on NaN
+// and the infinities; a detector should never produce one, but a panic here would take down
+// the scan loop over a single bad row, so it is an error instead.
+func finiteDecimal(name string, v float64) (decimal.Decimal, error) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return decimal.Decimal{}, fmt.Errorf("record market signal: non-finite %s", name)
+	}
+	return decimal.NewFromFloat(v), nil
+}
+
+func nullDecimal(name string, v *float64) (decimal.NullDecimal, error) {
+	if v == nil {
+		return decimal.NullDecimal{}, nil
+	}
+	d, err := finiteDecimal(name, *v)
+	if err != nil {
+		return decimal.NullDecimal{}, err
+	}
+	return decimal.NullDecimal{Decimal: d, Valid: true}, nil
+}
+
+func insertParams(record SignalRecord) (dbgen.InsertMarketSignalParams, error) {
+	price, err := finiteDecimal("price", record.Price)
+	if err != nil {
+		return dbgen.InsertMarketSignalParams{}, err
+	}
+	emaFast, err := nullDecimal("ema", record.EmaFast)
+	if err != nil {
+		return dbgen.InsertMarketSignalParams{}, err
+	}
+	emaSlow, err := nullDecimal("ema", record.EmaSlow)
+	if err != nil {
+		return dbgen.InsertMarketSignalParams{}, err
+	}
+
+	details := []byte("{}")
+	if len(record.Details) > 0 {
+		// A NaN or infinity in a measurement makes json.Marshal fail, which is the guard.
+		if details, err = json.Marshal(record.Details); err != nil {
+			return dbgen.InsertMarketSignalParams{}, fmt.Errorf("record market signal: marshal details: %w", err)
+		}
+	}
+
+	params := dbgen.InsertMarketSignalParams{
+		EventID:        record.EventID,
+		Kind:           record.Kind,
+		Symbol:         record.Symbol,
+		Timeframe:      record.Timeframe,
+		Direction:      record.Direction,
+		Price:          price,
+		EmaFast:        emaFast,
+		EmaSlow:        emaSlow,
+		CandleOpenTime: pgtype.Timestamptz{Time: record.CandleOpenTime, Valid: true},
+		DetectedAt:     pgtype.Timestamptz{Time: record.DetectedAt, Valid: true},
+		CatchUp:        record.CatchUp,
+		Details:        details,
+	}
+	if record.CrossOpenTime != nil {
+		params.CrossOpenTime = pgtype.Timestamptz{Time: *record.CrossOpenTime, Valid: true}
+	}
+	return params, nil
 }
 
 // ListSignals returns one page of the feed, newest first, and the cursor for the next older
@@ -155,6 +268,9 @@ func (s *SignalStore) ListSignals(
 	}
 	if filter.Before > 0 {
 		params.BeforeSeq = &filter.Before
+	}
+	if filter.Kind != "" {
+		params.Kind = &filter.Kind
 	}
 	if filter.Timeframe != "" {
 		params.Timeframe = &filter.Timeframe
@@ -181,6 +297,14 @@ func (s *SignalStore) ListSignals(
 }
 
 func marketSignalFromRow(row dbgen.MarketSignal) MarketSignal {
+	var crossOpen *time.Time
+	if row.CrossOpenTime.Valid {
+		crossOpen = &row.CrossOpenTime.Time
+	}
+	details := json.RawMessage(row.Details)
+	if len(details) == 0 {
+		details = json.RawMessage("{}")
+	}
 	return MarketSignal{
 		Seq:            row.Seq,
 		EventID:        row.EventID,
@@ -192,10 +316,11 @@ func marketSignalFromRow(row dbgen.MarketSignal) MarketSignal {
 		EmaFast:        row.EmaFast,
 		EmaSlow:        row.EmaSlow,
 		CandleOpenTime: row.CandleOpenTime.Time,
-		CrossOpenTime:  row.CrossOpenTime.Time,
+		CrossOpenTime:  crossOpen,
 		DetectedAt:     row.DetectedAt.Time,
 		CatchUp:        row.CatchUp,
 		CreatedAt:      row.CreatedAt.Time,
+		Details:        details,
 	}
 }
 

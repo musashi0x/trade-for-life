@@ -2,10 +2,13 @@ import { describe, it, expect } from 'vitest';
 import type { MarketSignal } from '@trade-for-life/contracts';
 import {
   appendOlder,
+  buildSignalsQuery,
   emaSpreadPercent,
   formatSpread,
   mergeNewest,
+  signalKindLabel,
   splitUsdtSymbol,
+  summarizeSignal,
   timeAgo,
 } from './feed';
 
@@ -23,6 +26,7 @@ function signal(eventId: string, symbol = 'BTCUSDT'): MarketSignal {
     crossOpenTime: '2026-08-20T04:00:00Z',
     detectedAt: '2026-08-20T12:00:01Z',
     catchUp: false,
+    details: {},
   };
 }
 
@@ -94,5 +98,133 @@ describe('timeAgo', () => {
 describe('splitUsdtSymbol', () => {
   it('splits a USDT pair', () => {
     expect(splitUsdtSymbol('SOLUSDT')).toEqual({ baseAsset: 'SOL', quoteAsset: 'USDT' });
+  });
+});
+
+function ofKind(
+  kind: string,
+  details: Record<string, unknown>,
+  overrides: Partial<MarketSignal> = {},
+): MarketSignal {
+  return {
+    ...signal(`ev-${kind}`),
+    kind: kind as MarketSignal['kind'],
+    emaFast: null,
+    emaSlow: null,
+    crossOpenTime: null,
+    details,
+    ...overrides,
+  };
+}
+
+describe('summarizeSignal', () => {
+  it('shows the EMA spread for a crossover', () => {
+    expect(summarizeSignal(signal('a'))).toBe('EMA spread +1.00%');
+  });
+
+  it('shows the volume multiple for a volume spike', () => {
+    const spike = ofKind('RVOL_SPIKE', { rvol: 4.2, avgVolume: 1000, volume: 4200 });
+    expect(summarizeSignal(spike)).toBe('4.2× average volume');
+  });
+
+  it('shows the broken level and that volume confirmed a Donchian breakout', () => {
+    const breakout = ofKind('DONCHIAN_BREAKOUT', {
+      level: '100',
+      period: 20,
+      rvol: 2,
+      volumeConfirmed: true,
+    });
+    const summary = summarizeSignal(breakout);
+    expect(summary).toContain('Broke 20-bar high');
+    expect(summary).toContain('100');
+    expect(summary).toContain('volume confirmed');
+    expect(summary).not.toContain('no volume');
+  });
+
+  it('shows the broken low and that volume did not confirm', () => {
+    const breakout = ofKind(
+      'DONCHIAN_BREAKOUT',
+      { level: '90', period: 20, rvol: 0.8, volumeConfirmed: false },
+      { direction: 'DOWN' },
+    );
+    const summary = summarizeSignal(breakout);
+    expect(summary).toContain('Broke 20-bar low');
+    expect(summary).toContain('90');
+    expect(summary).toContain('no volume confirmation');
+  });
+
+  it('shows the band-width percentile for a squeeze breakout', () => {
+    const squeeze = ofKind('SQUEEZE_BREAKOUT', {
+      bandwidth: 0.02,
+      bandwidthPercentile: 0.08,
+      upperBand: '101.8',
+      rvol: 2,
+    });
+    expect(summarizeSignal(squeeze)).toBe('Band width in lowest 8% of 120 bars');
+  });
+
+  it('never reports a squeeze as the lowest 0%', () => {
+    const squeeze = ofKind('SQUEEZE_BREAKOUT', { bandwidthPercentile: 1 / 120 });
+    expect(summarizeSignal(squeeze)).toBe('Band width in lowest 1% of 120 bars');
+  });
+
+  it('has no summary for a kind the page does not know, and does not throw', () => {
+    expect(summarizeSignal(ofKind('MOON_SHOT', { rvol: 9 }))).toBeNull();
+  });
+
+  it('has no summary when a known kind arrives without its details', () => {
+    expect(summarizeSignal(ofKind('RVOL_SPIKE', {}))).toBeNull();
+    expect(summarizeSignal(ofKind('DONCHIAN_BREAKOUT', { level: 5 }))).toBeNull();
+    expect(summarizeSignal(ofKind('SQUEEZE_BREAKOUT', { bandwidthPercentile: 'low' }))).toBeNull();
+    expect(summarizeSignal(ofKind('CROSSOVER_CONFIRMED', {}))).toBeNull();
+    const noDetails = {
+      ...ofKind('RVOL_SPIKE', {}),
+      details: undefined,
+    } as unknown as MarketSignal;
+    expect(summarizeSignal(noDetails)).toBeNull();
+  });
+});
+
+describe('signalKindLabel', () => {
+  it('names each known kind', () => {
+    expect(signalKindLabel('CROSSOVER_CONFIRMED')).toBe('EMA crossover');
+    expect(signalKindLabel('RVOL_SPIKE')).toBe('Volume spike');
+    expect(signalKindLabel('DONCHIAN_BREAKOUT')).toBe('Range breakout');
+    expect(signalKindLabel('SQUEEZE_BREAKOUT')).toBe('Squeeze breakout');
+  });
+
+  it('lists an unknown kind by its own name', () => {
+    expect(signalKindLabel('MOON_SHOT')).toBe('MOON_SHOT');
+  });
+});
+
+describe('buildSignalsQuery', () => {
+  const any = { kind: '', timeframe: '', direction: '', symbols: [] } as const;
+
+  it('leaves every "any" unset', () => {
+    expect(buildSignalsQuery(any)).toEqual({
+      kind: undefined,
+      timeframe: undefined,
+      direction: undefined,
+      symbols: undefined,
+      limit: undefined,
+    });
+  });
+
+  it('requests the picked kind alongside the other filters', () => {
+    const query = buildSignalsQuery({
+      kind: 'RVOL_SPIKE',
+      timeframe: '1h',
+      direction: 'UP',
+      symbols: ['BTCUSDT'],
+      limit: 50,
+    });
+    expect(query).toEqual({
+      kind: 'RVOL_SPIKE',
+      timeframe: '1h',
+      direction: 'UP',
+      symbols: ['BTCUSDT'],
+      limit: 50,
+    });
   });
 });

@@ -1,8 +1,14 @@
-import type { SignalDirection, SignalsResponse, SignalTimeframe } from '@trade-for-life/contracts';
+import type {
+  SignalDirection,
+  SignalKind,
+  SignalsResponse,
+  SignalTimeframe,
+} from '@trade-for-life/contracts';
 import { ApiError, API_BASE_URL, NetworkError, type TokenSource } from './marketData';
 
 /** One page request against the feed. Every field is optional; omitted means "any". */
 export interface SignalsQuery {
+  kind?: SignalKind;
   timeframe?: SignalTimeframe;
   direction?: SignalDirection;
   /** Restricts the feed to these symbols, at most 50 (the watchlist cap). */
@@ -26,6 +32,7 @@ export class SignalsDisabledError extends Error {
 /** Builds the query string, omitting every unset filter. */
 export function signalsQueryString(query: SignalsQuery): string {
   const params = new URLSearchParams();
+  if (query.kind) params.set('kind', query.kind);
   if (query.timeframe) params.set('timeframe', query.timeframe);
   if (query.direction) params.set('direction', query.direction);
   if (query.symbols && query.symbols.length > 0) params.set('symbol', query.symbols.join(','));

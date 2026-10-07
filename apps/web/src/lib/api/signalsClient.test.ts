@@ -17,6 +17,7 @@ describe('signalsQueryString', () => {
 
   it('encodes every filter', () => {
     const qs = signalsQueryString({
+      kind: 'DONCHIAN_BREAKOUT',
       timeframe: '4h',
       direction: 'DOWN',
       symbols: ['BTCUSDT', 'ETHUSDT'],
@@ -24,6 +25,7 @@ describe('signalsQueryString', () => {
       limit: 25,
     });
     const params = new URLSearchParams(qs.slice(1));
+    expect(params.get('kind')).toBe('DONCHIAN_BREAKOUT');
     expect(params.get('timeframe')).toBe('4h');
     expect(params.get('direction')).toBe('DOWN');
     expect(params.get('symbol')).toBe('BTCUSDT,ETHUSDT');
@@ -32,7 +34,45 @@ describe('signalsQueryString', () => {
   });
 });
 
+describe('signalsQueryString kind', () => {
+  it('sends only the kind when it is the only filter', () => {
+    expect(signalsQueryString({ kind: 'RVOL_SPIKE' })).toBe('?kind=RVOL_SPIKE');
+  });
+});
+
 describe('SignalsClient', () => {
+  it('parses a signal of a new kind, with null EMAs and its details', async () => {
+    const spike = {
+      eventId: 'ev1',
+      kind: 'RVOL_SPIKE',
+      symbol: 'SOLUSDT',
+      timeframe: '1h',
+      direction: 'UP',
+      price: '103',
+      emaFast: null,
+      emaSlow: null,
+      candleOpenTime: '2026-08-21T10:00:00Z',
+      crossOpenTime: null,
+      detectedAt: '2026-08-21T11:00:01Z',
+      catchUp: false,
+      details: { rvol: 4.2, avgVolume: 1000, volume: 4200 },
+    };
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(jsonResponse(200, { signals: [spike], nextBefore: null }));
+    const client = new SignalsClient({ baseUrl: 'http://api.test', fetchImpl });
+
+    const page = await client.list({ kind: 'RVOL_SPIKE' });
+
+    expect(fetchImpl).toHaveBeenCalledWith(
+      'http://api.test/v1/signals?kind=RVOL_SPIKE',
+      expect.anything(),
+    );
+    expect(page.signals[0]).toEqual(spike);
+    expect(page.signals[0]?.emaFast).toBeNull();
+    expect(page.signals[0]?.details).toEqual({ rvol: 4.2, avgVolume: 1000, volume: 4200 });
+  });
+
   it('GET /v1/signals returns the page and sends the token when there is one', async () => {
     const fetchImpl = vi
       .fn()

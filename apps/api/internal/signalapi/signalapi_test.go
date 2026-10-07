@@ -70,6 +70,15 @@ func TestList_FilterParsing(t *testing.T) {
 				Before: 120, Limit: 10,
 			},
 		},
+		{name: "kind, normalised", query: "?kind=rvol_spike", want: store.SignalFilter{Kind: "RVOL_SPIKE", Limit: 50}},
+		{
+			name:  "kind combines with the other filters",
+			query: "?kind=DONCHIAN_BREAKOUT&timeframe=4h&direction=DOWN&symbol=BTCUSDT,ETHUSDT",
+			want: store.SignalFilter{
+				Kind: "DONCHIAN_BREAKOUT", Timeframe: "4h", Direction: "DOWN",
+				Symbols: []string{"BTCUSDT", "ETHUSDT"}, Limit: 50,
+			},
+		},
 		{name: "empty entries in the symbol list are skipped", query: "?symbol=SOLUSDT,,",
 			want: store.SignalFilter{Symbols: []string{"SOLUSDT"}, Limit: 50}},
 	}
@@ -100,6 +109,7 @@ func TestList_RejectsBadInput(t *testing.T) {
 		query     string
 		wantField string
 	}{
+		{name: "unknown kind", query: "?kind=MOON_SHOT", wantField: "kind"},
 		{name: "unsupported timeframe", query: "?timeframe=15m", wantField: "timeframe"},
 		{name: "unknown direction", query: "?direction=SIDEWAYS", wantField: "direction"},
 		{name: "non-USDT symbol", query: "?symbol=BTCEUR", wantField: "symbol"},
@@ -134,13 +144,15 @@ func TestList_RejectsBadInput(t *testing.T) {
 
 func TestList_ResponseShape(t *testing.T) {
 	at := time.Date(2026, 8, 20, 9, 0, 0, 0, time.UTC)
+	crossOpen := at.Add(-4 * time.Hour)
 	fake := &fakeStore{
 		signals: []store.MarketSignal{{
 			Seq: 7, EventID: "ev1", Kind: store.SignalKindCrossoverConfirmed, Symbol: "BTCUSDT",
 			Timeframe: "4h", Direction: "UP",
-			Price:   decimal.RequireFromString("67432.100000000000000000"),
-			EmaFast: decimal.RequireFromString("67280"), EmaSlow: decimal.RequireFromString("67200"),
-			CandleOpenTime: at, CrossOpenTime: at.Add(-4 * time.Hour), DetectedAt: at.Add(time.Second),
+			Price:          decimal.RequireFromString("67432.100000000000000000"),
+			EmaFast:        decimal.NullDecimal{Decimal: decimal.RequireFromString("67280"), Valid: true},
+			EmaSlow:        decimal.NullDecimal{Decimal: decimal.RequireFromString("67200"), Valid: true},
+			CandleOpenTime: at, CrossOpenTime: &crossOpen, DetectedAt: at.Add(time.Second),
 		}},
 		nextBefore: 7,
 	}
@@ -165,6 +177,73 @@ func TestList_ResponseShape(t *testing.T) {
 	}
 	if _, ok := signal["seq"]; ok {
 		t.Error("seq leaked into the response; the cursor is nextBefore")
+	}
+
+	// The crossover keeps its shape: decimal-string EMAs and an empty details object.
+	if signal["emaFast"] != "67280" || signal["emaSlow"] != "67200" {
+		t.Errorf("ema = %v/%v, want the decimal strings 67280/67200", signal["emaFast"], signal["emaSlow"])
+	}
+	if signal["crossOpenTime"] != "2026-08-20T05:00:00Z" {
+		t.Errorf("crossOpenTime = %v", signal["crossOpenTime"])
+	}
+	if d, ok := signal["details"].(map[string]any); !ok || len(d) != 0 {
+		t.Errorf("details = %#v, want an empty object for a crossover", signal["details"])
+	}
+	if signal["kind"] != "CROSSOVER_CONFIRMED" {
+		t.Errorf("kind = %v", signal["kind"])
+	}
+}
+
+func TestList_NewKindShape(t *testing.T) {
+	at := time.Date(2026, 8, 21, 10, 0, 0, 0, time.UTC)
+	fake := &fakeStore{
+		signals: []store.MarketSignal{{
+			Seq: 9, EventID: "ev2", Kind: store.SignalKindDonchianBreakout, Symbol: "SOLUSDT",
+			Timeframe: "1h", Direction: "UP", Price: decimal.RequireFromString("101"),
+			CandleOpenTime: at, DetectedAt: at.Add(time.Second),
+			Details: json.RawMessage(`{"level": "100", "period": 20, "rvol": 2.5, "volumeConfirmed": true}`),
+		}},
+	}
+	rec := get(newServer(t, fake), "/v1/signals")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body %s", rec.Code, rec.Body.String())
+	}
+
+	var body struct {
+		Signals []map[string]any `json:"signals"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	signal := body.Signals[0]
+	for _, key := range []string{"emaFast", "emaSlow", "crossOpenTime"} {
+		value, present := signal[key]
+		if !present || value != nil {
+			t.Errorf("%s = %#v (present %v), want an explicit null for a non-crossover", key, value, present)
+		}
+	}
+	details, ok := signal["details"].(map[string]any)
+	if !ok {
+		t.Fatalf("details = %#v, want an object", signal["details"])
+	}
+	if details["level"] != "100" || details["rvol"] != 2.5 || details["volumeConfirmed"] != true {
+		t.Errorf("details = %#v, passed through unchanged", details)
+	}
+}
+
+func TestList_MissingDetailsServeAsEmptyObject(t *testing.T) {
+	at := time.Date(2026, 8, 21, 10, 0, 0, 0, time.UTC)
+	for name, details := range map[string]json.RawMessage{"nil": nil, "json null": json.RawMessage("null")} {
+		t.Run(name, func(t *testing.T) {
+			fake := &fakeStore{signals: []store.MarketSignal{{
+				Kind: store.SignalKindRVOLSpike, Symbol: "SOLUSDT", Timeframe: "1h", Direction: "UP",
+				CandleOpenTime: at, DetectedAt: at, Details: details,
+			}}}
+			rec := get(newServer(t, fake), "/v1/signals")
+			if !strings.Contains(rec.Body.String(), `"details":{}`) {
+				t.Errorf("body = %s, want details as an empty object", rec.Body.String())
+			}
+		})
 	}
 }
 

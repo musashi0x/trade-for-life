@@ -39,8 +39,8 @@ func (q *Queries) DeleteMarketSignalsOlderThan(ctx context.Context, arg DeleteMa
 const insertMarketSignal = `-- name: InsertMarketSignal :execrows
 INSERT INTO market_signals (
     event_id, kind, symbol, timeframe, direction, price, ema_fast, ema_slow,
-    candle_open_time, cross_open_time, detected_at, catch_up
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+    candle_open_time, cross_open_time, detected_at, catch_up, details
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 ON CONFLICT (event_id) DO NOTHING
 `
 
@@ -51,16 +51,19 @@ type InsertMarketSignalParams struct {
 	Timeframe      string
 	Direction      string
 	Price          decimal.Decimal
-	EmaFast        decimal.Decimal
-	EmaSlow        decimal.Decimal
+	EmaFast        decimal.NullDecimal
+	EmaSlow        decimal.NullDecimal
 	CandleOpenTime pgtype.Timestamptz
 	CrossOpenTime  pgtype.Timestamptz
 	DetectedAt     pgtype.Timestamptz
 	CatchUp        bool
+	Details        []byte
 }
 
 // Records one signal. A repeat of an event_id already stored is a no-op: the producer may
-// hand the same confirm over again after a restart, and that is not an error.
+// hand the same confirm over again after a restart, and that is not an error. The EMA pair
+// and cross candle are NULL for every kind but a crossover; the table's CHECK enforces that
+// a crossover has them.
 func (q *Queries) InsertMarketSignal(ctx context.Context, arg InsertMarketSignalParams) (int64, error) {
 	result, err := q.db.Exec(ctx, insertMarketSignal,
 		arg.EventID,
@@ -75,6 +78,7 @@ func (q *Queries) InsertMarketSignal(ctx context.Context, arg InsertMarketSignal
 		arg.CrossOpenTime,
 		arg.DetectedAt,
 		arg.CatchUp,
+		arg.Details,
 	)
 	if err != nil {
 		return 0, err
@@ -83,17 +87,19 @@ func (q *Queries) InsertMarketSignal(ctx context.Context, arg InsertMarketSignal
 }
 
 const listMarketSignals = `-- name: ListMarketSignals :many
-SELECT seq, event_id, kind, symbol, timeframe, direction, price, ema_fast, ema_slow, candle_open_time, cross_open_time, detected_at, catch_up, created_at FROM market_signals
+SELECT seq, event_id, kind, symbol, timeframe, direction, price, ema_fast, ema_slow, candle_open_time, cross_open_time, detected_at, catch_up, created_at, details FROM market_signals
 WHERE ($1::BIGINT IS NULL OR seq < $1::BIGINT)
-  AND ($2::TEXT IS NULL OR timeframe = $2::TEXT)
-  AND ($3::TEXT IS NULL OR direction = $3::TEXT)
-  AND (cardinality($4::TEXT[]) = 0 OR symbol = ANY($4::TEXT[]))
+  AND ($2::TEXT IS NULL OR kind = $2::TEXT)
+  AND ($3::TEXT IS NULL OR timeframe = $3::TEXT)
+  AND ($4::TEXT IS NULL OR direction = $4::TEXT)
+  AND (cardinality($5::TEXT[]) = 0 OR symbol = ANY($5::TEXT[]))
 ORDER BY seq DESC
-LIMIT $5
+LIMIT $6
 `
 
 type ListMarketSignalsParams struct {
 	BeforeSeq *int64
+	Kind      *string
 	Timeframe *string
 	Direction *string
 	Symbols   []string
@@ -106,6 +112,7 @@ type ListMarketSignalsParams struct {
 func (q *Queries) ListMarketSignals(ctx context.Context, arg ListMarketSignalsParams) ([]MarketSignal, error) {
 	rows, err := q.db.Query(ctx, listMarketSignals,
 		arg.BeforeSeq,
+		arg.Kind,
 		arg.Timeframe,
 		arg.Direction,
 		arg.Symbols,
@@ -133,6 +140,7 @@ func (q *Queries) ListMarketSignals(ctx context.Context, arg ListMarketSignalsPa
 			&i.DetectedAt,
 			&i.CatchUp,
 			&i.CreatedAt,
+			&i.Details,
 		); err != nil {
 			return nil, err
 		}
