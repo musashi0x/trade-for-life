@@ -16,7 +16,7 @@ const bumpPaperAccountEpoch = `-- name: BumpPaperAccountEpoch :one
 UPDATE paper_accounts
 SET epoch = epoch + 1, starting_balance = $2, net_deposits = 0, updated_at = NOW()
 WHERE id = $1
-RETURNING id, clerk_user_id, epoch, starting_balance, created_at, updated_at, net_deposits
+RETURNING id, clerk_user_id, epoch, starting_balance, created_at, updated_at, net_deposits, net_transfers
 `
 
 type BumpPaperAccountEpochParams struct {
@@ -37,6 +37,7 @@ func (q *Queries) BumpPaperAccountEpoch(ctx context.Context, arg BumpPaperAccoun
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.NetDeposits,
+		&i.NetTransfers,
 	)
 	return i, err
 }
@@ -166,7 +167,7 @@ func (q *Queries) DeleteStalePaperOrders(ctx context.Context, updatedAt pgtype.T
 }
 
 const getPaperAccountByUser = `-- name: GetPaperAccountByUser :one
-SELECT id, clerk_user_id, epoch, starting_balance, created_at, updated_at, net_deposits FROM paper_accounts WHERE clerk_user_id = $1
+SELECT id, clerk_user_id, epoch, starting_balance, created_at, updated_at, net_deposits, net_transfers FROM paper_accounts WHERE clerk_user_id = $1
 `
 
 func (q *Queries) GetPaperAccountByUser(ctx context.Context, clerkUserID string) (PaperAccount, error) {
@@ -180,6 +181,7 @@ func (q *Queries) GetPaperAccountByUser(ctx context.Context, clerkUserID string)
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.NetDeposits,
+		&i.NetTransfers,
 	)
 	return i, err
 }
@@ -361,7 +363,7 @@ const insertPaperAccount = `-- name: InsertPaperAccount :one
 INSERT INTO paper_accounts (clerk_user_id, starting_balance)
 VALUES ($1, $2)
 ON CONFLICT (clerk_user_id) DO NOTHING
-RETURNING id, clerk_user_id, epoch, starting_balance, created_at, updated_at, net_deposits
+RETURNING id, clerk_user_id, epoch, starting_balance, created_at, updated_at, net_deposits, net_transfers
 `
 
 type InsertPaperAccountParams struct {
@@ -397,6 +399,7 @@ func (q *Queries) InsertPaperAccount(ctx context.Context, arg InsertPaperAccount
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.NetDeposits,
+		&i.NetTransfers,
 	)
 	return i, err
 }
@@ -404,7 +407,7 @@ func (q *Queries) InsertPaperAccount(ctx context.Context, arg InsertPaperAccount
 const insertPaperActivity = `-- name: InsertPaperActivity :one
 INSERT INTO paper_activity (account_id, epoch, type, order_id, fill_id)
 VALUES ($1, $2, $3, $4, $5)
-RETURNING seq, account_id, epoch, type, order_id, fill_id, created_at, deposit_id, order_list_id
+RETURNING seq, account_id, epoch, type, order_id, fill_id, created_at, deposit_id, order_list_id, market, transfer_id, futures_order_id, futures_fill_id, futures_position_id, futures_income_id
 `
 
 type InsertPaperActivityParams struct {
@@ -435,6 +438,12 @@ func (q *Queries) InsertPaperActivity(ctx context.Context, arg InsertPaperActivi
 		&i.CreatedAt,
 		&i.DepositID,
 		&i.OrderListID,
+		&i.Market,
+		&i.TransferID,
+		&i.FuturesOrderID,
+		&i.FuturesFillID,
+		&i.FuturesPositionID,
+		&i.FuturesIncomeID,
 	)
 	return i, err
 }
@@ -474,7 +483,7 @@ func (q *Queries) InsertPaperDeposit(ctx context.Context, arg InsertPaperDeposit
 const insertPaperDepositActivity = `-- name: InsertPaperDepositActivity :one
 INSERT INTO paper_activity (account_id, epoch, type, deposit_id)
 VALUES ($1, $2, 'ACCOUNT_DEPOSIT', $3)
-RETURNING seq, account_id, epoch, type, order_id, fill_id, created_at, deposit_id, order_list_id
+RETURNING seq, account_id, epoch, type, order_id, fill_id, created_at, deposit_id, order_list_id, market, transfer_id, futures_order_id, futures_fill_id, futures_position_id, futures_income_id
 `
 
 type InsertPaperDepositActivityParams struct {
@@ -498,6 +507,12 @@ func (q *Queries) InsertPaperDepositActivity(ctx context.Context, arg InsertPape
 		&i.CreatedAt,
 		&i.DepositID,
 		&i.OrderListID,
+		&i.Market,
+		&i.TransferID,
+		&i.FuturesOrderID,
+		&i.FuturesFillID,
+		&i.FuturesPositionID,
+		&i.FuturesIncomeID,
 	)
 	return i, err
 }
@@ -859,7 +874,7 @@ func (q *Queries) ListOpenPaperOrdersForSymbols(ctx context.Context, symbols []s
 }
 
 const listPaperActivityAfter = `-- name: ListPaperActivityAfter :many
-SELECT act.seq, act.account_id, act.epoch, act.type, act.order_id, act.fill_id, act.created_at, act.deposit_id, act.order_list_id
+SELECT act.seq, act.account_id, act.epoch, act.type, act.order_id, act.fill_id, act.created_at, act.deposit_id, act.order_list_id, act.market, act.transfer_id, act.futures_order_id, act.futures_fill_id, act.futures_position_id, act.futures_income_id
 FROM paper_activity act
 JOIN paper_accounts a ON a.id = act.account_id AND a.epoch = act.epoch
 WHERE a.clerk_user_id = $1
@@ -895,6 +910,12 @@ func (q *Queries) ListPaperActivityAfter(ctx context.Context, arg ListPaperActiv
 			&i.CreatedAt,
 			&i.DepositID,
 			&i.OrderListID,
+			&i.Market,
+			&i.TransferID,
+			&i.FuturesOrderID,
+			&i.FuturesFillID,
+			&i.FuturesPositionID,
+			&i.FuturesIncomeID,
 		); err != nil {
 			return nil, err
 		}
@@ -1379,7 +1400,7 @@ func (q *Queries) ListPaperPositions(ctx context.Context, accountID pgtype.UUID)
 }
 
 const lockPaperAccountByID = `-- name: LockPaperAccountByID :one
-SELECT id, clerk_user_id, epoch, starting_balance, created_at, updated_at, net_deposits FROM paper_accounts WHERE id = $1 FOR UPDATE
+SELECT id, clerk_user_id, epoch, starting_balance, created_at, updated_at, net_deposits, net_transfers FROM paper_accounts WHERE id = $1 FOR UPDATE
 `
 
 // The same lock for worker paths, which know the order but not its owner.
@@ -1394,12 +1415,13 @@ func (q *Queries) LockPaperAccountByID(ctx context.Context, id pgtype.UUID) (Pap
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.NetDeposits,
+		&i.NetTransfers,
 	)
 	return i, err
 }
 
 const lockPaperAccountByUser = `-- name: LockPaperAccountByUser :one
-SELECT id, clerk_user_id, epoch, starting_balance, created_at, updated_at, net_deposits FROM paper_accounts WHERE clerk_user_id = $1 FOR UPDATE
+SELECT id, clerk_user_id, epoch, starting_balance, created_at, updated_at, net_deposits, net_transfers FROM paper_accounts WHERE clerk_user_id = $1 FOR UPDATE
 `
 
 // The serialisation point for every user-initiated mutation (place, cancel, reset).
@@ -1414,6 +1436,7 @@ func (q *Queries) LockPaperAccountByUser(ctx context.Context, clerkUserID string
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.NetDeposits,
+		&i.NetTransfers,
 	)
 	return i, err
 }
@@ -1505,7 +1528,7 @@ const setPaperAccountNetDeposits = `-- name: SetPaperAccountNetDeposits :one
 UPDATE paper_accounts
 SET net_deposits = $2, updated_at = NOW()
 WHERE id = $1
-RETURNING id, clerk_user_id, epoch, starting_balance, created_at, updated_at, net_deposits
+RETURNING id, clerk_user_id, epoch, starting_balance, created_at, updated_at, net_deposits, net_transfers
 `
 
 type SetPaperAccountNetDepositsParams struct {
@@ -1526,6 +1549,7 @@ func (q *Queries) SetPaperAccountNetDeposits(ctx context.Context, arg SetPaperAc
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.NetDeposits,
+		&i.NetTransfers,
 	)
 	return i, err
 }

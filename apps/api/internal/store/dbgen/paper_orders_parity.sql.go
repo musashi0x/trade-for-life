@@ -296,7 +296,7 @@ const insertPaperOrderActivity = `-- name: InsertPaperOrderActivity :one
 
 INSERT INTO paper_activity (account_id, epoch, type, order_id, fill_id, order_list_id)
 VALUES ($1, $2, $3, $4, $5, $6)
-RETURNING seq, account_id, epoch, type, order_id, fill_id, created_at, deposit_id, order_list_id
+RETURNING seq, account_id, epoch, type, order_id, fill_id, created_at, deposit_id, order_list_id, market, transfer_id, futures_order_id, futures_fill_id, futures_position_id, futures_income_id
 `
 
 type InsertPaperOrderActivityParams struct {
@@ -334,6 +334,12 @@ func (q *Queries) InsertPaperOrderActivity(ctx context.Context, arg InsertPaperO
 		&i.CreatedAt,
 		&i.DepositID,
 		&i.OrderListID,
+		&i.Market,
+		&i.TransferID,
+		&i.FuturesOrderID,
+		&i.FuturesFillID,
+		&i.FuturesPositionID,
+		&i.FuturesIncomeID,
 	)
 	return i, err
 }
