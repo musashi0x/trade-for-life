@@ -1,0 +1,149 @@
+# Production stack for a single VPS. See deploy/README.md.
+#
+#   docker compose -f deploy/compose.yml up -d --build
+#
+# Only Caddy publishes ports (80/443). Postgres and Redis stay on the compose network:
+# Docker's published ports bypass ufw, so publishing them would expose them to the internet.
+
+name: tfl
+
+x-logging: &logging
+  # The json-file driver is unbounded by default and fills a VPS disk within weeks.
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: '5'
+
+# One image holds api, worker, migrate and telegram-dispatcher; each service picks its binary
+# with `entrypoint` (the image's ENTRYPOINT is api, so `command` would only append arguments).
+x-go: &go
+  build:
+    context: ../apps/api
+    args:
+      VERSION: ${VERSION:-dev}
+  image: tfl-api:latest
+  env_file: .env
+  environment:
+    APP_ENV: production
+    DATABASE_URL: postgres://tfl:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/tfl?sslmode=disable
+    REDIS_URL: redis://redis:6379
+    WEB_ORIGINS: https://${WEB_DOMAIN:?set WEB_DOMAIN in deploy/.env}
+    CLERK_AUTHORIZED_PARTIES: https://${WEB_DOMAIN}
+  logging: *logging
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: tfl
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: tfl
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U tfl -d tfl']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    logging: *logging
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # Append-only persistence: crossover state and alert dedupe keys live here and must
+    # survive a restart.
+    command: ['redis-server', '--appendonly', 'yes']
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    logging: *logging
+
+  # Runs once per `up` and exits; never part of API startup.
+  migrate:
+    <<: *go
+    entrypoint: ['/usr/local/bin/migrate']
+    restart: 'no'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # Single instance by design: it owns the Binance connections and request-weight budget.
+  worker:
+    <<: *go
+    entrypoint: ['/usr/local/bin/worker']
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  api:
+    <<: *go
+    entrypoint: ['/usr/local/bin/api']
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      worker:
+        condition: service_started
+
+  # Exits 0 when TELEGRAM_BOT_TOKEN is empty; on-failure keeps it down instead of looping.
+  telegram-dispatcher:
+    <<: *go
+    entrypoint: ['/usr/local/bin/telegram-dispatcher']
+    restart: on-failure
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  web:
+    build:
+      context: ..
+      dockerfile: apps/web/Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: https://${API_DOMAIN:?set API_DOMAIN in deploy/.env}
+        NEXT_PUBLIC_SITE_URL: https://${WEB_DOMAIN}
+        # Clerk middleware answers every page with a 500 without it.
+        NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY:?set NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY in deploy/.env}
+        NEXT_PUBLIC_SERVER_SCAN: ${NEXT_PUBLIC_SERVER_SCAN:-}
+        NEXT_PUBLIC_BUILD_ID: ${VERSION:-dev}
+    image: tfl-web:latest
+    restart: unless-stopped
+    environment:
+      CLERK_SECRET_KEY: ${CLERK_SECRET_KEY:?set CLERK_SECRET_KEY in deploy/.env}
+      AUTH_REQUIRED: ${AUTH_REQUIRED:-}
+    depends_on:
+      - api
+    logging: *logging
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - '80:80'
+      - '443:443'
+      - '443:443/udp'
+    environment:
+      WEB_DOMAIN: ${WEB_DOMAIN}
+      API_DOMAIN: ${API_DOMAIN}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in deploy/.env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - web
+      - api
+    logging: *logging
+
+volumes:
+  postgres-data:
+  redis-data:
+  caddy-data:
+  caddy-config:

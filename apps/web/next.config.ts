@@ -1,6 +1,8 @@
 import type { NextConfig } from 'next';
 
 const nextConfig: NextConfig = {
+  // Self-contained server bundle for the Docker image (apps/web/Dockerfile).
+  output: 'standalone',
   // Next 16 no longer runs ESLint during `next build`; `pnpm lint` is the gate.
   typescript: {
     ignoreBuildErrors: false,

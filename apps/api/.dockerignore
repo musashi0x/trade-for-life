@@ -2,3 +2,5 @@
 .git
 *.md
 sqlc.yaml
+# Local secrets; production config comes from the environment.
+.env*
