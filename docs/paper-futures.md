@@ -73,7 +73,7 @@ The futures market stream needs `MARKET_STREAM_ENABLED` as well, and reuses `MAR
 
 ## Rollout
 
-On the VPS, each "worker, then API" step below is the staged rollout in [deploy/README.md](../deploy/README.md#5-staged-rollouts-worker-first), and the migration runs as its `migrate` step.
+On the VPS, each "worker, then API" step below is the staged rollout in [deploy/README.md](../deploy/README.md#6-staged-rollouts-worker-first), and the migration runs as its `migrate` step.
 
 1. Apply migration `00011_paper_futures.sql` with `go run ./cmd/migrate`. It is additive. Its down migration returns any futures money to spot USDT before dropping tables, so run it only to abandon the feature.
 2. Deploy the worker, then the API, then the web, all with `PAPER_FUTURES_ENABLED=false`. The web hides the Futures link while `/v1/futures/premiumIndex` answers 404.

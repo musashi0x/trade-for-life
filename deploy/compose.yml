@@ -2,8 +2,10 @@
 #
 #   docker compose -f deploy/compose.yml up -d --build
 #
-# Only Caddy publishes ports (80/443). Postgres and Redis stay on the compose network:
-# Docker's published ports bypass ufw, so publishing them would expose them to the internet.
+# Nothing publishes ports except the bundled Caddy (profile `caddy`). On a host that already
+# runs a reverse proxy container, leave that profile off and put web and api on the proxy's
+# Docker network instead (PROXY_NETWORK, see deploy/README.md). Postgres and Redis stay on
+# the internal network: Docker's published ports bypass ufw.
 
 name: tfl
 
@@ -92,6 +94,11 @@ services:
         condition: service_completed_successfully
       worker:
         condition: service_started
+    networks:
+      default:
+      edge:
+        # A unique name for the proxy to dial; the service name `api` may clash on a shared network.
+        aliases: [tfl-api]
 
   # Opt-in via COMPOSE_PROFILES=telegram in deploy/.env, because it exits 0 while
   # TELEGRAM_BOT_TOKEN is empty and unless-stopped would restart it forever. (on-failure
@@ -123,10 +130,14 @@ services:
       AUTH_REQUIRED: ${AUTH_REQUIRED:-}
     depends_on:
       - api
+    networks:
+      edge:
+        aliases: [tfl-web]
     logging: *logging
 
   caddy:
     image: caddy:2-alpine
+    profiles: [caddy]
     restart: unless-stopped
     ports:
       - '80:80'
@@ -135,7 +146,7 @@ services:
     environment:
       WEB_DOMAIN: ${WEB_DOMAIN}
       API_DOMAIN: ${API_DOMAIN}
-      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in deploy/.env}
+    networks: [edge]
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
@@ -144,6 +155,13 @@ services:
       - web
       - api
     logging: *logging
+
+networks:
+  # Where the reverse proxy reaches web and api. Created here for the bundled Caddy; with
+  # PROXY_NETWORK_EXTERNAL=true it is an existing network another proxy already uses.
+  edge:
+    name: ${PROXY_NETWORK:-tfl_edge}
+    external: ${PROXY_NETWORK_EXTERNAL:-false}
 
 volumes:
   postgres-data:
