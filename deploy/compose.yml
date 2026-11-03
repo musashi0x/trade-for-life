@@ -93,11 +93,14 @@ services:
       worker:
         condition: service_started
 
-  # Exits 0 when TELEGRAM_BOT_TOKEN is empty; on-failure keeps it down instead of looping.
+  # Opt-in via COMPOSE_PROFILES=telegram in deploy/.env, because it exits 0 while
+  # TELEGRAM_BOT_TOKEN is empty and unless-stopped would restart it forever. (on-failure
+  # would not loop, but it also leaves a clean SIGTERM exit down after a host reboot.)
   telegram-dispatcher:
     <<: *go
     entrypoint: ['/usr/local/bin/telegram-dispatcher']
-    restart: on-failure
+    profiles: [telegram]
+    restart: unless-stopped
     depends_on:
       migrate:
         condition: service_completed_successfully

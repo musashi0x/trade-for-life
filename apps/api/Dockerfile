@@ -1,6 +1,6 @@
 # Build stage.
 #
-# The build context is apps/api (the Railway service's root directory), so the Go module is
+# The build context is apps/api (see deploy/compose.yml), so the Go module is
 # self-contained here and nothing from the pnpm workspace is copied in.
 FROM golang:1.26-alpine AS build
 
@@ -27,7 +27,7 @@ RUN go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/api .
 #
 # All four binaries ship in one image so the API service, the worker service, the
 # telegram-dispatcher service, and the migration step deploy from a single build. Each
-# Railway service overrides the start command.
+# compose service overrides the entrypoint.
 FROM gcr.io/distroless/static-debian12:nonroot
 
 COPY --from=build /out/api /usr/local/bin/api

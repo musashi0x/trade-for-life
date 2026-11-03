@@ -15,8 +15,8 @@ const API_BASE_URL =
  * The build the browser is running, so a report resolves to a deploy.
  *
  * `NEXT_PUBLIC_BUILD_ID` is inlined at build time; a build that does not set it reports
- * `dev`, which is honest rather than wrong. On Railway the value to set it from is
- * `RAILWAY_GIT_COMMIT_SHA`.
+ * `dev`, which is honest rather than wrong. deploy/compose.yml sets it from `VERSION`, the
+ * short git commit.
  */
 export const BUILD_ID = process.env.NEXT_PUBLIC_BUILD_ID ?? 'dev';
 

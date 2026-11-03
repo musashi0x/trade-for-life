@@ -35,6 +35,7 @@ trade-for-life/
 ├── packages/
 │   ├── contracts/           # Shared TS types (domain + API)
 │   └── fixtures/            # Golden vectors (Go + Vitest parity)
+├── deploy/                  # Production: single-VPS Docker Compose + Caddy (README inside)
 ├── openspec/                # Spec-driven change proposals (local; may be gitignored)
 ├── docker-compose.yml       # Local Postgres :55432, Redis :56379
 ├── pnpm-workspace.yaml
@@ -92,6 +93,14 @@ sqlc generate          # after editing internal/store/queries/*.sql
 ```
 
 Probes: `GET /livez`, `GET /readyz` (not under `/v1`). Resource API lives under **`/v1`**.
+
+Production (single VPS, see `deploy/README.md`):
+
+```bash
+VERSION=$(git rev-parse --short HEAD) docker compose -f deploy/compose.yml up -d --build
+```
+
+`migrate` runs as a one-shot service before the worker and API on every `up`. Where a section below says "worker, then API", use the staged rollout in `deploy/README.md`. A new env var the services need goes in `deploy/.env.example` as well as `apps/api/.env.example`; a new `NEXT_PUBLIC_*` var also needs a build arg in `apps/web/Dockerfile` and `deploy/compose.yml`.
 
 ---
 
@@ -435,6 +444,7 @@ Before finishing a non-trivial change:
 | Shared types | `packages/contracts` |
 | Golden vectors | `packages/fixtures/vectors` |
 | Telegram delivery docs | `docs/telegram.md` |
+| Production deploy (VPS) | `deploy/` (`compose.yml`, `Caddyfile`, `.env.example`, `README.md`), `apps/api/Dockerfile`, `apps/web/Dockerfile` |
 | Paper engine (pure) | `apps/api/internal/papertrade` |
 | Stop / trailing / OCO rules (pure) | `apps/api/internal/papertrade/trigger.go`, `oco.go` |
 | Paper API handlers | `apps/api/internal/paperapi` (`orders.go`, `orderlists.go`, `deposit.go`) |

@@ -51,7 +51,9 @@ docker compose -f deploy/compose.yml logs -f api worker
 curl -s https://api.example.com/readyz           # your API_DOMAIN
 ```
 
-`telegram-dispatcher` shows `Exited (0)` while `TELEGRAM_BOT_TOKEN` is empty. That is expected.
+`telegram-dispatcher` is not listed until you add `COMPOSE_PROFILES=telegram` to
+`deploy/.env`; turn it on with the bot token, as [docs/telegram.md](../docs/telegram.md#rollout)
+describes.
 
 ## 4. Updates
 
@@ -64,11 +66,31 @@ Compose re-runs `migrate`, then recreates only the services whose image or confi
 A change to any `NEXT_PUBLIC_*` value needs this rebuild too, since it is baked into the web
 image.
 
-Feature flags (`PAPER_TRADING_ENABLED`, `MARKET_STREAM_ENABLED`, …) go in `deploy/.env` and
-must be on for both API and worker; the shared `env_file` takes care of that. Run the same
-`up -d` command after editing it.
+Feature flags (`PAPER_TRADING_ENABLED`, `MARKET_STREAM_ENABLED`, …) go in `deploy/.env`, which
+the API and worker share. A plain `up -d` after editing it recreates both at once; where a
+feature's docs ask for the worker first, use the staged rollout below.
 
-## 5. Backups
+## 5. Staged rollouts (worker first)
+
+Some changes must reach the worker before the API: code that changes a Redis or bus format
+(paper trading, market stream in [AGENTS.md](../AGENTS.md)) and flag flips
+([docs/paper-futures.md](../docs/paper-futures.md#rollout),
+[docs/telegram.md](../docs/telegram.md#rollout)). A container reads `deploy/.env` only when it
+is created, so the shared file still allows one service at a time:
+
+```bash
+dc() { docker compose -f deploy/compose.yml "$@"; }
+VERSION=$(git rev-parse --short HEAD) dc build   # only when the code changed
+dc run --rm migrate                              # migrations always go first
+dc up -d --no-deps worker                        # check its logs and /readyz
+dc up -d                                         # then the API, web and the rest
+```
+
+A flag flip is the same without the build and migrate steps: edit `deploy/.env`,
+`dc up -d --no-deps worker`, check, then `dc up -d --no-deps api`. Roll back in reverse order:
+API first, then worker.
+
+## 6. Backups
 
 Postgres lives in the `tfl_postgres-data` volume. A nightly dump, kept for 14 days:
 
