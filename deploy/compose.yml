@@ -55,7 +55,14 @@ services:
     restart: unless-stopped
     # Append-only persistence: crossover state and alert dedupe keys live here and must
     # survive a restart.
-    command: ['redis-server', '--appendonly', 'yes']
+    #
+    # Usage levels off near 60 MB because the kline cache caps itself (4096 entries, about
+    # 100 MB worst case). The ceiling is insurance against a bug, not a working limit, and it
+    # is noeviction on purpose: any eviction policy would drop crossover state or the price
+    # hashes silently, while a full Redis fails writes loudly in the worker logs.
+    command: ['redis-server', '--appendonly', 'yes', '--maxmemory', '256mb', '--maxmemory-policy', 'noeviction']
+    # Above maxmemory to leave room for the AOF rewrite fork.
+    mem_limit: 384m
     volumes:
       - redis-data:/data
     healthcheck:
