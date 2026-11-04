@@ -1,0 +1,16 @@
+# Build context for apps/web/Dockerfile (the repo root). The API image builds from apps/api
+# and uses apps/api/.dockerignore instead.
+.git
+**/node_modules
+**/.next
+**/.turbo
+**/*.tsbuildinfo
+**/.env
+**/.env.*
+!**/.env.example
+.agents
+.claude
+agent
+openspec
+deploy
+docs

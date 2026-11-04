@@ -1,0 +1,17 @@
+# Used by the bundled Caddy (profile `caddy`). With an existing proxy, copy these two site
+# blocks into its config instead.
+#
+# TLS certificates are issued and renewed automatically once both domains point at this host.
+# Caddy flushes text/event-stream responses immediately (the market stream SSE needs that)
+# and replaces any client-supplied X-Forwarded-For, so the API's per-address limits see the
+# real caller.
+
+{$WEB_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy tfl-web:3000
+}
+
+# No `encode` here: the SSE endpoint must not be compressed.
+{$API_DOMAIN} {
+	reverse_proxy tfl-api:8080
+}

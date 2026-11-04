@@ -410,7 +410,7 @@ func Load(service string) (*Config, error) {
 		problems = append(problems, fmt.Sprintf("APP_ENV must be %q or %q, got %q", Development, Production, env))
 	}
 
-	// Railway injects PORT. Defaulting keeps `go run ./cmd/api` working with no setup.
+	// Hosting platforms often inject PORT. Defaulting keeps `go run ./cmd/api` working with no setup.
 	portRaw := getenvDefault("PORT", "8080")
 	port, err := strconv.Atoi(portRaw)
 	switch {

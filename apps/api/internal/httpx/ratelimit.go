@@ -136,7 +136,7 @@ func (l *RateLimiter) pruneLocked(now time.Time) {
 
 // RateLimitByAddress rejects callers exceeding the public request rate.
 //
-// The address comes from Echo's RealIP, which honours the proxy headers Railway sets. That
+// The address comes from Echo's RealIP, which honours the proxy headers Caddy sets. That
 // is spoofable by a caller that can forge those headers, which is why this is a containment
 // measure and not an authorization one.
 func RateLimitByAddress(limiter *RateLimiter) echo.MiddlewareFunc {

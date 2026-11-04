@@ -46,6 +46,7 @@ cd apps/api && go test ./...
 
 ## Docs
 
+- [`deploy/README.md`](deploy/README.md) — production deploy on a VPS
 - [`apps/api/README.md`](apps/api/README.md) — configuration, endpoints, feature flags
 - [`docs/telegram.md`](docs/telegram.md) — Telegram alerts
 - [`packages/fixtures/README.md`](packages/fixtures/README.md) — fixture rules

@@ -163,15 +163,19 @@ sequence is:
 1. **Bot registration (out of band).** Create the bot via BotFather, capture
    the token and the @handle. Do not commit either to source control.
 
-2. **Staging.** Set `TELEGRAM_BOT_TOKEN`, `TELEGRAM_BOT_USERNAME`, and
-   `TELEGRAM_ENABLED=true` in Railway for the staging environment. The
-   dispatcher logs `telegram.disabled` and exits 0 if the token is empty.
+2. **Enable.** In `deploy/.env` on the VPS ([deploy/README.md](../deploy/README.md)),
+   set `TELEGRAM_BOT_TOKEN`, `TELEGRAM_BOT_USERNAME`, `TELEGRAM_ENABLED=true`
+   and `COMPOSE_PROFILES=telegram`, then run
+   `docker compose -f deploy/compose.yml up -d`. The profile is what creates
+   the dispatcher container; the API picks up the link endpoints on the same
+   `up`. The dispatcher logs `telegram.disabled` and exits 0 if the token is
+   empty.
 
-3. **Smoke test.** Link a personal account via the staging `/settings/telegram`
-   page. Watch for a `telegram.dispatch.sent` log line and a message in the
-   personal chat.
+3. **Smoke test.** Link a personal account via `/settings/telegram`. Watch
+   `docker compose -f deploy/compose.yml logs -f telegram-dispatcher` for a
+   `telegram.dispatch.sent` line and a message in the personal chat.
 
-4. **Production.** Same env vars in the prod Railway service. Monitor the
+4. **Monitor.** Watch the
    producer's `telegram.cross.cycle` line, one per evaluated timeframe per
    scan cycle, for `symbols_scanned`, `crosses_detected`, `crosses_confirmed`,
    and `publish_failures` — a non-zero `publish_failures` means alerts were
@@ -180,10 +184,14 @@ sequence is:
    `sent`, `skipped_opt_out`, `skipped_direction`, `skipped_dedup`,
    `skipped_revoked`, `failed`.
 
-5. **Roll back if needed.** Set `TELEGRAM_ENABLED=false` and redeploy. The
-   dispatcher exits 0; the link endpoints return 503; the in-app feed and
-   the scan cycle are unaffected. To stop the producer too, set
-   `CROSSOVER_ENABLED=false` and redeploy the worker: the scan loop falls back
+5. **Roll back if needed.** Set `TELEGRAM_ENABLED=false`, drop `telegram`
+   from `COMPOSE_PROFILES` (the dispatcher exits 0 with the flag off, so it
+   would otherwise restart once a minute), then run
+   `docker compose -f deploy/compose.yml --profile telegram rm -sf telegram-dispatcher`
+   and `docker compose -f deploy/compose.yml up -d`. The link endpoints return
+   503; the in-app feed and the scan cycle are unaffected. To stop the producer too, set
+   `CROSSOVER_ENABLED=false` and run
+   `docker compose -f deploy/compose.yml up -d --no-deps worker`: the scan loop falls back
    to its no-op sink. Detector state stays in Redis under its 30-day TTL, so a
    re-enable inside that window rehydrates any pending crosses.
 
