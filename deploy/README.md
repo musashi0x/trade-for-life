@@ -18,7 +18,7 @@ them with `sudo`, with variables after it: `sudo VERSION=... docker compose ...`
 
 - Ubuntu 24.04 (or any Linux with Docker Engine 24+ and the compose plugin), amd64.
 - At least 2 GB RAM for the running stack. Building the web image on the host needs about
-  2 GB more; on a smaller box, build on your machine instead (step 8).
+  2 GB more; on a smaller box, let CI build (step 8) or build on your machine (step 9).
 - Install Docker: `curl -fsSL https://get.docker.com | sh`
 - Firewall: allow only SSH and web.
 
@@ -137,7 +137,67 @@ Restore into a fresh stack: `docker compose -f deploy/compose.yml exec -T postgr
 
 Copy the dumps off the host as well; a backup on the same disk does not survive losing it.
 
-## 8. Small VPS: build on your machine
+## 8. CI/CD
+
+`.github/workflows/deploy.yml` deploys `main` after the CI workflow passes on it. The runner
+builds both images, joins your tailnet as an ephemeral node tagged `tag:ci`, copies the images
+and `deploy/compose.yml` to the VPS over SSH as a `deploy` user, runs `docker compose up -d`,
+and waits for `/readyz` to report the new commit. To deploy a branch or roll back, open
+Actions → Deploy → Run workflow and give it a ref (an older commit SHA rolls back; migrations
+are not undone). The VPS keeps the five newest images of each kind.
+
+Once CI owns the server copy of `deploy/compose.yml`, stop running `git pull` there; edit only
+`deploy/.env` by hand.
+
+One-time setup:
+
+1. **Deploy user on the VPS**, in the `docker` group (that is root-equivalent, which is why CI
+   gets its own user and key), owning the deploy folder. `.env` holds secrets, so make it
+   private to that user:
+
+   ```bash
+   sudo useradd -m -s /bin/bash -G docker deploy   # skip if it exists
+   sudo chown -R deploy:deploy /opt/trade-for-life/deploy && sudo chmod 600 /opt/trade-for-life/deploy/.env
+   ```
+
+2. **SSH key for CI**, made on your machine and authorized for that user only:
+
+   ```bash
+   ssh-keygen -t ed25519 -N '' -C github-actions-deploy -f ./tfl-deploy-key
+   ```
+
+   Append `tfl-deploy-key.pub` to `/home/deploy/.ssh/authorized_keys` on the VPS (mode 600,
+   owned by `deploy`). Record the host key CI should trust, using the same address you will
+   put in `DEPLOY_HOST`:
+
+   ```bash
+   ssh-keyscan -t ed25519 <vps-tailscale-ip> > ./tfl-known-hosts
+   ```
+
+3. **Tailscale**: in the access controls, add `tag:ci` under `tagOwners` and make sure the
+   policy lets `tag:ci` reach the VPS on port 22. Then create an OAuth client
+   (Settings → OAuth clients) with write access to auth keys, tagged `tag:ci`.
+
+4. **GitHub** (repo Settings → Secrets and variables → Actions):
+
+   | Kind | Name | Value |
+   | ---- | ---- | ----- |
+   | Secret | `TS_OAUTH_CLIENT_ID`, `TS_OAUTH_SECRET` | the Tailscale OAuth client |
+   | Secret | `DEPLOY_SSH_KEY` | contents of `tfl-deploy-key` (the private key) |
+   | Secret | `DEPLOY_KNOWN_HOSTS` | contents of `tfl-known-hosts` |
+   | Variable | `DEPLOY_HOST` | the VPS Tailscale IP or MagicDNS name |
+   | Variable | `WEB_DOMAIN`, `API_DOMAIN` | same as in `deploy/.env` |
+   | Variable | `CLERK_PUBLISHABLE_KEY` | `pk_live_…` (public, so a variable) |
+   | Variable (optional) | `DEPLOY_USER`, `DEPLOY_DIR`, `NEXT_PUBLIC_SERVER_SCAN` | defaults `deploy`, `/opt/trade-for-life`, empty |
+
+   Then delete the two key files from your machine. The job runs in the `production`
+   environment, so adding a required reviewer there turns every deploy into a one-click
+   approval.
+
+Changes that must reach the worker before the API (step 6) still need the staged rollout by
+hand, ideally with the Deploy workflow's approval gate holding the automatic run.
+
+## 9. Small VPS: build on your machine
 
 `next build` competes with everything else on a small host. Build both images locally for
 the VPS's architecture instead (amd64; on Apple Silicon this runs under emulation and takes
