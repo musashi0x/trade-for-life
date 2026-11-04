@@ -1,0 +1,143 @@
+name: Deploy
+
+# Ships main to the VPS after CI passes on it. "Run workflow" deploys any ref by hand, which
+# is also the rollback: run it with an older commit SHA.
+#
+# The runner builds amd64 images natively, joins the tailnet as an ephemeral node, copies the
+# images to the VPS over SSH and restarts the stack. No registry is involved, so the VPS
+# needs no credentials beyond the deploy user's authorized key. One-time setup:
+# deploy/README.md, "CI/CD".
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit SHA, branch or tag to deploy (empty = the branch picked above)
+        required: false
+
+permissions:
+  contents: read
+
+# Never two deploys at once, and never cancel one halfway through a restart.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 30
+    env:
+      DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ vars.DEPLOY_USER || 'deploy' }}
+      DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '/opt/trade-for-life' }}
+      WEB_DOMAIN: ${{ vars.WEB_DOMAIN }}
+      API_DOMAIN: ${{ vars.API_DOMAIN }}
+      CLERK_PUBLISHABLE_KEY: ${{ vars.CLERK_PUBLISHABLE_KEY }}
+    steps:
+      - name: Check configuration
+        run: |
+          missing=0
+          for v in DEPLOY_HOST WEB_DOMAIN API_DOMAIN CLERK_PUBLISHABLE_KEY; do
+            if [ -z "${!v}" ]; then echo "::error::repository variable $v is not set"; missing=1; fi
+          done
+          exit $missing
+
+      - uses: actions/checkout@v5
+        with:
+          # workflow_run checks out the default branch otherwise, not the commit CI passed.
+          ref: ${{ inputs.ref || github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Version
+        id: version
+        run: echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build API image
+        uses: docker/build-push-action@v7
+        with:
+          context: apps/api
+          platforms: linux/amd64
+          load: true
+          tags: tfl-api:latest,tfl-api:${{ steps.version.outputs.sha }}
+          build-args: VERSION=${{ steps.version.outputs.sha }}
+          cache-from: type=gha,scope=deploy-api
+          cache-to: type=gha,mode=max,scope=deploy-api
+
+      # Must match the web service's build args in deploy/compose.yml.
+      - name: Build web image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: apps/web/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: tfl-web:latest,tfl-web:${{ steps.version.outputs.sha }}
+          build-args: |
+            NEXT_PUBLIC_API_BASE_URL=https://${{ env.API_DOMAIN }}
+            NEXT_PUBLIC_SITE_URL=https://${{ env.WEB_DOMAIN }}
+            NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=${{ env.CLERK_PUBLISHABLE_KEY }}
+            NEXT_PUBLIC_SERVER_SCAN=${{ vars.NEXT_PUBLIC_SERVER_SCAN }}
+            NEXT_PUBLIC_BUILD_ID=${{ steps.version.outputs.sha }}
+          cache-from: type=gha,scope=deploy-web
+          cache-to: type=gha,mode=max,scope=deploy-web
+
+      - name: Join tailnet
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          ping: ${{ env.DEPLOY_HOST }}
+
+      - name: SSH key
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
+          # Pinned host key: a changed key fails the deploy instead of being trusted.
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf 'Host vps\n  HostName %s\n  User %s\n  BatchMode yes\n' "$DEPLOY_HOST" "$DEPLOY_USER" > ~/.ssh/config
+
+      - name: Ship images and compose file
+        run: |
+          sha=${{ steps.version.outputs.sha }}
+          docker save tfl-api:latest "tfl-api:$sha" tfl-web:latest "tfl-web:$sha" | gzip | ssh vps 'gunzip | docker load'
+          scp deploy/compose.yml deploy/Caddyfile "vps:$DEPLOY_DIR/deploy/"
+
+      # migrate runs first; a failed migration fails `up` and so the job.
+      - name: Restart
+        run: |
+          ssh vps bash -s -- "$DEPLOY_DIR" <<'EOF'
+          set -euo pipefail
+          cd "$1"
+          docker compose -f deploy/compose.yml up -d --no-build
+          # Keep the five newest versions of each image for rollback.
+          for img in tfl-api tfl-web; do
+            docker images "$img" --format '{{.Tag}}' | grep -v '^latest$' | tail -n +6 | xargs -r -I{} docker rmi "$img:{}" >/dev/null || true
+          done
+          EOF
+
+      - name: Wait for the new version
+        run: |
+          want=${{ steps.version.outputs.sha }}
+          for _ in $(seq 1 30); do
+            got=$(curl -fsS --max-time 5 "https://$API_DOMAIN/readyz" | jq -r .version || true)
+            [ "$got" = "$want" ] && { echo "API is serving $want"; exit 0; }
+            sleep 5
+          done
+          echo "::error::API still reports '$got', expected $want"
+          ssh vps bash -s -- "$DEPLOY_DIR" <<'EOF'
+          cd "$1"
+          docker compose -f deploy/compose.yml ps -a
+          docker compose -f deploy/compose.yml logs --tail 50 migrate api worker
+          EOF
+          exit 1

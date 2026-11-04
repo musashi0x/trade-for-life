@@ -100,7 +100,7 @@ Production (single VPS, see `deploy/README.md`):
 VERSION=$(git rev-parse --short HEAD) docker compose -f deploy/compose.yml up -d --build
 ```
 
-`migrate` runs as a one-shot service before the worker and API on every `up`. Where a section below says "worker, then API", use the staged rollout in `deploy/README.md`. A new env var the services need goes in `deploy/.env.example` as well as `apps/api/.env.example`; a new `NEXT_PUBLIC_*` var also needs a build arg in `apps/web/Dockerfile` and `deploy/compose.yml`.
+Merges to `main` deploy automatically once CI passes (`.github/workflows/deploy.yml`, setup in `deploy/README.md` step 8). `migrate` runs as a one-shot service before the worker and API on every `up`. Where a section below says "worker, then API", use the staged rollout in `deploy/README.md`. A new env var the services need goes in `deploy/.env.example` as well as `apps/api/.env.example`; a new `NEXT_PUBLIC_*` var also needs a build arg in `apps/web/Dockerfile` and `deploy/compose.yml`.
 
 ---
 
