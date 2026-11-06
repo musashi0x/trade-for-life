@@ -427,8 +427,19 @@ func TestCheckWorker(t *testing.T) {
 		signals   bool
 		crossover bool
 		kinds     []string
+		bot       bool
+		futures   bool
 		wantNames []string // an error must name each of these; nil means no error
 	}{
+		{name: "bot with every dependency", bot: true, futures: true, signals: true, crossover: true},
+		{
+			name: "bot without signals", bot: true, futures: true, crossover: true,
+			wantNames: []string{"SIGNAL_BOT_ENABLED", "SIGNALS_ENABLED"},
+		},
+		{
+			name: "bot alone", bot: true,
+			wantNames: []string{"SIGNAL_BOT_ENABLED", "PAPER_FUTURES_ENABLED", "CROSSOVER_ENABLED"},
+		},
 		{name: "everything off"},
 		{name: "crossover only", crossover: true},
 		{name: "signals and crossover", signals: true, crossover: true},
@@ -450,7 +461,10 @@ func TestCheckWorker(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := &config.Config{SignalsEnabled: tt.signals, CrossoverEnabled: tt.crossover, SignalKinds: tt.kinds}
+			cfg := &config.Config{
+				SignalsEnabled: tt.signals, CrossoverEnabled: tt.crossover, SignalKinds: tt.kinds,
+				SignalBotEnabled: tt.bot, PaperFuturesEnabled: tt.futures,
+			}
 			err := cfg.CheckWorker()
 			if tt.wantNames == nil {
 				if err != nil {
@@ -850,5 +864,44 @@ func TestPaperFuturesSettingsAreLogged(t *testing.T) {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("LogValue lacks %q: %s", want, rendered)
 		}
+	}
+}
+
+func TestSignalBotConfig(t *testing.T) {
+	tests := []struct {
+		name, enabled, poll, age string
+		wantPoll, wantAge        time.Duration
+		wantErr                  string
+	}{
+		{name: "defaults", wantPoll: 5 * time.Second, wantAge: 5 * time.Minute},
+		{name: "custom", enabled: "true", poll: "2s", age: "10m", wantPoll: 2 * time.Second, wantAge: 10 * time.Minute},
+		{name: "poll below a second", poll: "500ms", wantErr: "SIGNAL_BOT_POLL_INTERVAL"},
+		{name: "age below a minute", age: "30s", wantErr: "SIGNAL_BOT_MAX_SIGNAL_AGE"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setValid(t)
+			t.Setenv("SIGNAL_BOT_ENABLED", tt.enabled)
+			t.Setenv("SIGNAL_BOT_POLL_INTERVAL", tt.poll)
+			t.Setenv("SIGNAL_BOT_MAX_SIGNAL_AGE", tt.age)
+
+			cfg, err := config.Load("worker")
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("Load() = %v, want an error naming %s", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() = %v, want no error", err)
+			}
+			if cfg.SignalBotEnabled != (tt.enabled == "true") {
+				t.Errorf("SignalBotEnabled = %v", cfg.SignalBotEnabled)
+			}
+			if cfg.SignalBotPollInterval != tt.wantPoll || cfg.SignalBotMaxSignalAge != tt.wantAge {
+				t.Errorf("poll, age = %v, %v; want %v, %v",
+					cfg.SignalBotPollInterval, cfg.SignalBotMaxSignalAge, tt.wantPoll, tt.wantAge)
+			}
+		})
 	}
 }

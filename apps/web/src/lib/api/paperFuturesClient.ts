@@ -15,6 +15,9 @@ import type {
   PaperFuturesRules,
   PaperTransferRequest,
   PaperTransferResponse,
+  SignalBotConfig,
+  SignalBotConfigRequest,
+  SignalBotDecisionsResponse,
 } from '@trade-for-life/contracts';
 import { API_BASE_URL, retryDelayMs, type TokenSource } from './marketData';
 import { decode, suffix, toApiError } from './paperClient';
@@ -164,6 +167,24 @@ export class PaperFuturesClient {
   /** `GET /v1/paper/futures/rules/:symbol`: filters, fees and leverage brackets. */
   getRules(symbol: string): Promise<PaperFuturesRules> {
     return this.request(`/v1/paper/futures/rules/${encodeURIComponent(symbol)}`);
+  }
+
+  /** `GET /v1/paper/bot`: the signal bot's configuration, or the defaults before a save. 404 when the bot is off. */
+  getBotConfig(): Promise<SignalBotConfig> {
+    return this.request('/v1/paper/bot');
+  }
+
+  /** `PUT /v1/paper/bot`: replaces the whole configuration. */
+  putBotConfig(config: SignalBotConfigRequest): Promise<SignalBotConfig> {
+    return this.request('/v1/paper/bot', { method: 'PUT', body: JSON.stringify(config) });
+  }
+
+  /** `GET /v1/paper/bot/decisions?before=&limit=`, newest first. */
+  listBotDecisions(params: { before?: string | null; limit?: number } = {}): Promise<SignalBotDecisionsResponse> {
+    const query = new URLSearchParams();
+    if (params.before) query.set('before', params.before);
+    if (params.limit !== undefined) query.set('limit', String(params.limit));
+    return this.request(`/v1/paper/bot/decisions${suffix(query)}`);
   }
 
   /** `GET /v1/futures/premiumIndex?symbol=` (public): mark, index, funding, last price. */

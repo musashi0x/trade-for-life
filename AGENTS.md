@@ -347,6 +347,21 @@ The worker polls public news sources and stores headlines tagged with the USDT p
   - `?symbol=` filters the tab, and symbol chips set it.
   - Each Signals row links to `/signals?tab=news&symbol=<SYMBOL>`.
 
+### Signal bot (`apps/api/internal/signalbot`)
+
+A per-user bot that trades confirmed EMA7×EMA25 crossovers in the user's paper futures wallet, gated by `SIGNAL_BOT_ENABLED` (default `false`). The worker refuses it without `PAPER_FUTURES_ENABLED`, `SIGNALS_ENABLED` and `CROSSOVER_ENABLED` (`Config.CheckWorker`); the API mounts `/v1/paper/bot` only with `PAPER_FUTURES_ENABLED` on too. Spec and design: OpenSpec change `signal-bot`.
+
+- **Intake.** The worker polls `market_signals` (kind `CROSSOVER_CONFIRMED`) after the one-row cursor `signal_bot_cursor` every `SIGNAL_BOT_POLL_INTERVAL` (5s). First start sets the cursor to the newest stored signal, so history is never traded. The cursor advances only once every applicable user has a decision; an infrastructure error stops the tick and the signal is retried.
+- **Who.** A signal applies to a user whose bot is enabled, set to the signal's timeframe (`1h|4h|1d`, one per bot) and who has the symbol on their watchlist. Only those pairs write a `signal_bot_decisions` row (unique per user and event).
+- **What.** `UP` opens a long, `DOWN` a short: a `MARKET` entry of margin × leverage / last, then a `STOP_MARKET` and a `TAKE_PROFIT_MARKET`, both `closePosition` on `MARK_PRICE`, priced from the average entry. Same direction holds; opposite direction closes (`MARKET` reduce-only), cancels the bot orders on the symbol, then opens. Stale (`SIGNAL_BOT_MAX_SIGNAL_AGE`, 5m) or catch-up signals are skipped. Checks, in order: eligible perpetual, max bot positions, fresh futures last price, stop-loss inside `100/leverage − first-tier maintenance %`, minimum quantity and notional.
+- **Ownership.** A position is the bot's only when a decision row names it; an order is the bot's only when its `clientOrderId` starts with `bot-` (`bot-<32 hex of event id>-e|sl|tp|x|f`). Any other position or open order on the symbol makes the bot skip it (`MANUAL_EXPOSURE`) and touch nothing there, leverage included. The bot never transfers funds; an empty wallet is `WALLET_UNFUNDED`.
+- **Order of writes.** Entry, then the decision row, then the exits. A crash between entry and decision is resumed by finding the entry's `clientOrderId`; a crash before the exits is repaired by the reconcile sweep.
+- **Reconcile** (every tick, before new signals): cancel bot orders on symbols with no open bot position (futures has no OCO, so a closed position's losing exit stays `NEW` until its own trigger), and re-place missing exits of open bot positions under their original ids. An exit the user cancelled is not placed again (logged once). An exit refused as would-trigger-immediately closes the position at market and rewrites the decision to `FAILED` / `EXIT_WOULD_TRIGGER`.
+- **Order path.** `paperapi.FuturesTrader` is the futures placement path without HTTP (rules, validation, fresh prices, store, bus announce). The futures handlers and the bot both use it; the worker builds it with the Redis bus publisher so the matcher indexes bot exits at once.
+- **Endpoints** (Clerk-gated): `GET /v1/paper/bot` (stored config or defaults: disabled, 4h, 100 USDT, 3×, 5 positions, sl 2%, tp 4%), `PUT /v1/paper/bot` (full replace; out of bounds is `400 PAPER_INVALID_BOT_CONFIG` naming the field and limit), `GET /v1/paper/bot/decisions?before=&limit=`. Decisions are pruned with `SIGNALS_RETENTION`.
+- **Migration** `00012_signal_bot.sql`: `signal_bot_config`, `signal_bot_decisions`, `signal_bot_cursor`. Rollout: migrate, deploy worker and API with the flag off, then turn it on in the worker, then the API.
+- **Web.** The futures dock's Bot tab (`components/futures/BotPanel.tsx`) shows when `GET /v1/paper/bot` answers, and reloads its decision log each time it is opened.
+
 ### Indicator / scan parity (critical)
 
 1. **Fixtures are the cross-language spec.** Generate once, then freeze (`packages/fixtures/README.md`).
@@ -472,5 +487,9 @@ Before finishing a non-trivial change:
 | Futures focus sockets (worker) | `apps/api/cmd/worker/marketstream.go` (`futuresFocusOptions`, `focusGroup`) |
 | Paper futures web | `apps/web/src/app/paper/futures`, `apps/web/src/components/futures`, `apps/web/src/lib/api/paperFuturesClient.ts`, `docs/paper-futures.md` |
 | News tab / client | `apps/web/src/components/signals/NewsTab.tsx`, `apps/web/src/lib/api/newsClient.ts`, `apps/web/src/lib/news` |
+| Signal bot rules / executor (worker) | `apps/api/internal/signalbot` (`signalbot.go` pure, `bot.go` I/O) |
+| Signal bot store / API | `apps/api/internal/store/signalbotstore.go`, `apps/api/internal/signalbotapi` |
+| Shared futures order path | `apps/api/internal/paperapi/futures_trader.go` |
+| Signal bot web tab | `apps/web/src/components/futures/BotPanel.tsx`, bot methods in `apps/web/src/lib/api/paperFuturesClient.ts` |
 
 When unsure, read `apps/api/README.md` and the active OpenSpec design before inventing new patterns.

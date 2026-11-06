@@ -813,6 +813,7 @@ export type PaperErrorCode =
   | 'PAPER_INVALID_TRAILING_DELTA'
   | 'PAPER_INVALID_OCO_PRICES'
   | 'PAPER_DEPOSIT_LIMIT'
+  | 'PAPER_INVALID_BOT_CONFIG'
   | 'PAPER_FUTURES_SYMBOL_UNAVAILABLE'
   | 'PAPER_FUTURES_INSUFFICIENT_MARGIN'
   | 'PAPER_FUTURES_REDUCE_ONLY_REJECTED'
@@ -1322,3 +1323,60 @@ export type MarketStreamEvent =
   | { type: 'status'; data: MarketStreamStatus };
 
 export type MarketStreamEventType = MarketStreamEvent['type'];
+
+// ---- Signal bot (`/v1/paper/bot`) ------------------------------------------------------
+
+/**
+ * One user's signal bot: trades confirmed EMA7×EMA25 crossovers in the paper futures wallet,
+ * long on UP and short on DOWN, with a stop-loss and take-profit that close the position.
+ * Money and percentages are decimal strings; percentages are percent (`"2"` is 2%).
+ */
+export interface SignalBotConfig {
+  enabled: boolean;
+  timeframe: '1h' | '4h' | '1d';
+  marginUsdt: string;
+  leverage: number;
+  maxPositions: number;
+  stopLossPct: string;
+  takeProfitPct: string;
+  /** Null until the first save: the server answers with its defaults. */
+  updatedAt: string | null;
+}
+
+export type SignalBotConfigRequest = Omit<SignalBotConfig, 'updatedAt'>;
+
+export type SignalBotDecisionStatus = 'OPENED' | 'REVERSED' | 'SKIPPED' | 'FAILED';
+
+export type SignalBotDecisionReason =
+  | 'STALE_SIGNAL'
+  | 'SAME_DIRECTION'
+  | 'MANUAL_EXPOSURE'
+  | 'NOT_PERPETUAL'
+  | 'MAX_POSITIONS'
+  | 'PRICE_UNAVAILABLE'
+  | 'STOP_BEYOND_LIQUIDATION'
+  | 'BELOW_MIN_NOTIONAL'
+  | 'WALLET_UNFUNDED'
+  | 'EXIT_WOULD_TRIGGER'
+  | 'REJECTED';
+
+/** What the bot did with one signal. Prices are the perpetual's, not the spot close. */
+export interface SignalBotDecision {
+  id: string;
+  symbol: string;
+  timeframe: string;
+  direction: 'UP' | 'DOWN';
+  status: SignalBotDecisionStatus;
+  reason: SignalBotDecisionReason | null;
+  message: string | null;
+  positionId: string | null;
+  entryPrice: string | null;
+  stopPrice: string | null;
+  takeProfitPrice: string | null;
+  createdAt: string;
+}
+
+export interface SignalBotDecisionsResponse {
+  decisions: SignalBotDecision[];
+  nextBefore: string | null;
+}

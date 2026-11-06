@@ -323,6 +323,41 @@ type ScanResult struct {
 	CycleID                       *string
 }
 
+type SignalBotConfig struct {
+	ClerkUserID   string
+	Enabled       bool
+	Timeframe     string
+	MarginUsdt    decimal.Decimal
+	Leverage      int32
+	MaxPositions  int32
+	StopLossPct   decimal.Decimal
+	TakeProfitPct decimal.Decimal
+	UpdatedAt     pgtype.Timestamptz
+}
+
+type SignalBotCursor struct {
+	ID        bool
+	LastSeq   int64
+	UpdatedAt pgtype.Timestamptz
+}
+
+type SignalBotDecision struct {
+	ID              pgtype.UUID
+	ClerkUserID     string
+	EventID         string
+	Symbol          string
+	Timeframe       string
+	Direction       string
+	Status          string
+	Reason          *string
+	Message         *string
+	PositionID      pgtype.UUID
+	EntryPrice      decimal.NullDecimal
+	StopPrice       decimal.NullDecimal
+	TakeProfitPrice decimal.NullDecimal
+	CreatedAt       pgtype.Timestamptz
+}
+
 type Symbol struct {
 	Symbol                string
 	BaseAsset             string

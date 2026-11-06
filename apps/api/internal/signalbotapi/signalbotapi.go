@@ -1,0 +1,274 @@
+// Package signalbotapi serves the signal bot's configuration and decision log under
+// /v1/paper/bot. The owner is always the verified Clerk subject.
+package signalbotapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/labstack/echo/v4"
+	"github.com/shopspring/decimal"
+
+	"github.com/musashi0x/trade-for-life/apps/api/internal/auth"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/papertrade"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/signalbot"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
+)
+
+// maxBody bounds the configuration body.
+const maxBody = 4 << 10
+
+// Store is the bot persistence the handlers use.
+type Store interface {
+	GetConfig(ctx context.Context, owner string) (store.SignalBotConfig, bool, error)
+	PutConfig(ctx context.Context, c store.SignalBotConfig) (store.SignalBotConfig, error)
+	ListDecisions(ctx context.Context, owner, cursor string, limit int) ([]store.SignalBotDecision, string, error)
+}
+
+// Accounts makes sure the owner's user_settings row exists before the first write.
+type Accounts interface {
+	EnsureUserSettings(ctx context.Context, owner string) error
+}
+
+// Options configures the handlers.
+type Options struct {
+	Store    Store
+	Accounts Accounts
+	Logger   *slog.Logger
+}
+
+// Handlers serves the bot endpoints.
+type Handlers struct {
+	store    Store
+	accounts Accounts
+	logger   *slog.Logger
+}
+
+// New builds the handlers.
+func New(opts Options) *Handlers {
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+	return &Handlers{store: opts.Store, accounts: opts.Accounts, logger: opts.Logger}
+}
+
+// Register mounts the routes on an authenticated group.
+func (h *Handlers) Register(g *echo.Group) {
+	g.GET("/paper/bot", h.GetConfig)
+	g.PUT("/paper/bot", h.PutConfig)
+	g.GET("/paper/bot/decisions", h.ListDecisions)
+}
+
+type configDTO struct {
+	Enabled       bool       `json:"enabled"`
+	Timeframe     string     `json:"timeframe"`
+	MarginUSDT    string     `json:"marginUsdt"`
+	Leverage      int        `json:"leverage"`
+	MaxPositions  int        `json:"maxPositions"`
+	StopLossPct   string     `json:"stopLossPct"`
+	TakeProfitPct string     `json:"takeProfitPct"`
+	UpdatedAt     *time.Time `json:"updatedAt"`
+}
+
+// configBody is the PUT body: the whole configuration, every field required.
+type configBody struct {
+	Enabled       *bool   `json:"enabled"`
+	Timeframe     *string `json:"timeframe"`
+	MarginUSDT    *string `json:"marginUsdt"`
+	Leverage      *int    `json:"leverage"`
+	MaxPositions  *int    `json:"maxPositions"`
+	StopLossPct   *string `json:"stopLossPct"`
+	TakeProfitPct *string `json:"takeProfitPct"`
+}
+
+type decisionDTO struct {
+	ID              string    `json:"id"`
+	Symbol          string    `json:"symbol"`
+	Timeframe       string    `json:"timeframe"`
+	Direction       string    `json:"direction"`
+	Status          string    `json:"status"`
+	Reason          *string   `json:"reason"`
+	Message         *string   `json:"message"`
+	PositionID      *string   `json:"positionId"`
+	EntryPrice      *string   `json:"entryPrice"`
+	StopPrice       *string   `json:"stopPrice"`
+	TakeProfitPrice *string   `json:"takeProfitPrice"`
+	CreatedAt       time.Time `json:"createdAt"`
+}
+
+type decisionsResponse struct {
+	Decisions  []decisionDTO `json:"decisions"`
+	NextBefore *string       `json:"nextBefore"`
+}
+
+// GetConfig returns the stored configuration, or the defaults with enabled false.
+func (h *Handlers) GetConfig(c echo.Context) error {
+	owner, err := auth.Owner(c)
+	if err != nil {
+		return err
+	}
+	cfg, found, err := h.store.GetConfig(c.Request().Context(), owner)
+	if err != nil {
+		return httpx.Internal(err)
+	}
+	if !found {
+		return c.JSON(http.StatusOK, toConfigDTO(signalbot.DefaultConfig(), nil))
+	}
+	return c.JSON(http.StatusOK, toConfigDTO(fromStore(cfg), &cfg.UpdatedAt))
+}
+
+// PutConfig replaces the configuration after validation.
+func (h *Handlers) PutConfig(c echo.Context) error {
+	owner, err := auth.Owner(c)
+	if err != nil {
+		return err
+	}
+	ctx := c.Request().Context()
+	cfg, err := decodeConfig(c)
+	if err != nil {
+		return err
+	}
+	if err := signalbot.ValidateConfig(cfg); err != nil {
+		return rejection(err)
+	}
+	if err := h.accounts.EnsureUserSettings(ctx, owner); err != nil {
+		return httpx.Internal(err)
+	}
+	saved, err := h.store.PutConfig(ctx, store.SignalBotConfig{
+		ClerkUserID: owner, Enabled: cfg.Enabled, Timeframe: cfg.Timeframe, MarginUSDT: cfg.MarginUSDT,
+		Leverage: cfg.Leverage, MaxPositions: cfg.MaxPositions, StopLossPct: cfg.StopLossPct, TakeProfitPct: cfg.TakeProfitPct,
+	})
+	if err != nil {
+		return httpx.Internal(err)
+	}
+	return c.JSON(http.StatusOK, toConfigDTO(fromStore(saved), &saved.UpdatedAt))
+}
+
+// ListDecisions returns one page of the caller's decisions, newest first.
+func (h *Handlers) ListDecisions(c echo.Context) error {
+	owner, err := auth.Owner(c)
+	if err != nil {
+		return err
+	}
+	limit := 50
+	if raw := c.QueryParam("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 100 {
+			return httpx.BadRequest("limit must be an integer between 1 and 100")
+		}
+		limit = n
+	}
+	rows, next, err := h.store.ListDecisions(c.Request().Context(), owner, c.QueryParam("before"), limit)
+	if errors.Is(err, store.ErrInvalidPaperCursor) {
+		return httpx.BadRequest("before is not a valid cursor")
+	}
+	if err != nil {
+		return httpx.Internal(err)
+	}
+	out := decisionsResponse{Decisions: make([]decisionDTO, 0, len(rows))}
+	for _, d := range rows {
+		out.Decisions = append(out.Decisions, toDecisionDTO(d))
+	}
+	if next != "" {
+		out.NextBefore = &next
+	}
+	return c.JSON(http.StatusOK, out)
+}
+
+func decodeConfig(c echo.Context) (signalbot.Config, error) {
+	var body configBody
+	dec := json.NewDecoder(http.MaxBytesReader(c.Response(), c.Request().Body, maxBody))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return signalbot.Config{}, httpx.PayloadTooLarge("request body is too large")
+		}
+		return signalbot.Config{}, invalid("request body must be a JSON object with string decimal fields")
+	}
+	if body.Enabled == nil || body.Timeframe == nil || body.Leverage == nil || body.MaxPositions == nil {
+		return signalbot.Config{}, invalid("enabled, timeframe, marginUsdt, leverage, maxPositions, stopLossPct and takeProfitPct are all required")
+	}
+	cfg := signalbot.Config{Enabled: *body.Enabled, Timeframe: *body.Timeframe, Leverage: *body.Leverage, MaxPositions: *body.MaxPositions}
+	for _, f := range []struct {
+		name string
+		raw  *string
+		dst  *decimal.Decimal
+	}{
+		{"marginUsdt", body.MarginUSDT, &cfg.MarginUSDT},
+		{"stopLossPct", body.StopLossPct, &cfg.StopLossPct},
+		{"takeProfitPct", body.TakeProfitPct, &cfg.TakeProfitPct},
+	} {
+		if f.raw == nil {
+			return signalbot.Config{}, invalid(f.name + " is required")
+		}
+		v, err := decimal.NewFromString(*f.raw)
+		if err != nil {
+			return signalbot.Config{}, invalid(f.name + " must be a decimal string")
+		}
+		*f.dst = v
+	}
+	return cfg, nil
+}
+
+func invalid(msg string) error {
+	return httpx.NewError(http.StatusBadRequest, papertrade.ErrInvalidBotConfig.Code, msg)
+}
+
+// rejection turns a validation error into its 400.
+func rejection(err error) error {
+	var r *papertrade.Error
+	if errors.As(err, &r) {
+		return httpx.NewError(http.StatusBadRequest, r.Code, r.Message)
+	}
+	return httpx.Internal(err)
+}
+
+func fromStore(c store.SignalBotConfig) signalbot.Config {
+	return signalbot.Config{
+		Enabled: c.Enabled, Timeframe: c.Timeframe, MarginUSDT: c.MarginUSDT, Leverage: c.Leverage,
+		MaxPositions: c.MaxPositions, StopLossPct: c.StopLossPct, TakeProfitPct: c.TakeProfitPct,
+	}
+}
+
+func toConfigDTO(c signalbot.Config, updated *time.Time) configDTO {
+	return configDTO{
+		Enabled: c.Enabled, Timeframe: c.Timeframe, MarginUSDT: c.MarginUSDT.String(), Leverage: c.Leverage,
+		MaxPositions: c.MaxPositions, StopLossPct: c.StopLossPct.String(), TakeProfitPct: c.TakeProfitPct.String(),
+		UpdatedAt: updated,
+	}
+}
+
+func toDecisionDTO(d store.SignalBotDecision) decisionDTO {
+	out := decisionDTO{
+		ID: d.ID.String(), Symbol: d.Symbol, Timeframe: d.Timeframe, Direction: d.Direction, Status: d.Status,
+		Reason: optional(d.Reason), Message: optional(d.Message), CreatedAt: d.CreatedAt,
+		EntryPrice: nullDecimal(d.EntryPrice), StopPrice: nullDecimal(d.StopPrice), TakeProfitPrice: nullDecimal(d.TakeProfitPrice),
+	}
+	if d.PositionID != nil {
+		id := d.PositionID.String()
+		out.PositionID = &id
+	}
+	return out
+}
+
+func optional(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+func nullDecimal(v decimal.NullDecimal) *string {
+	if !v.Valid {
+		return nil
+	}
+	s := v.Decimal.String()
+	return &s
+}

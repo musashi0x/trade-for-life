@@ -13,6 +13,7 @@ import { decimalSign, formatPrice, formatQuantity, formatQuote } from '@/lib/pap
 import { FUTURES_ORDER_TYPE_LABEL, formatSignedPercent, futuresExpiryText } from '@/lib/futures/display';
 import { formatAtTick, formatClock } from '@/lib/trade/display';
 import type { Paged } from '@/components/trade/BottomTabs';
+import { BotPanel, useSignalBot } from './BotPanel';
 import { MarginDialog } from './MarginDialog';
 
 const TRIGGER =
@@ -78,8 +79,14 @@ export function FuturesTabs({
   tickFor: (symbol: string) => string | null;
 }) {
   const positions = account?.positions ?? [];
+  const bot = useSignalBot(client);
   return (
-    <Tabs.Root defaultValue="positions" className="flex h-full min-h-0 flex-col">
+    <Tabs.Root
+      defaultValue="positions"
+      // The bot acts in the worker, so its log is refreshed whenever the tab is opened.
+      onValueChange={(value) => value === 'bot' && void bot.reload()}
+      className="flex h-full min-h-0 flex-col"
+    >
       <Tabs.List aria-label="Futures account" className="flex shrink-0 gap-5 overflow-x-auto border-b border-[var(--color-desk-border)] px-3">
         <Tabs.Trigger value="positions" className={TRIGGER}>
           Positions ({positions.length})
@@ -96,6 +103,11 @@ export function FuturesTabs({
         <Tabs.Trigger value="income" className={TRIGGER}>
           Transactions
         </Tabs.Trigger>
+        {bot.available && (
+          <Tabs.Trigger value="bot" className={TRIGGER}>
+            Bot{bot.config?.enabled ? ' (on)' : ''}
+          </Tabs.Trigger>
+        )}
       </Tabs.List>
 
       <Tabs.Content value="positions" className={CONTENT}>
@@ -223,6 +235,12 @@ export function FuturesTabs({
         )}
         <LoadMore page={income} />
       </Tabs.Content>
+
+      {bot.available && bot.config && (
+        <Tabs.Content value="bot" className={CONTENT}>
+          <BotPanel client={client} config={bot.config} decisions={bot.decisions} onSaved={bot.setConfig} />
+        </Tabs.Content>
+      )}
     </Tabs.Root>
   );
 }

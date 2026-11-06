@@ -21,6 +21,7 @@ type Querier interface {
 	// itself are unchanged either way; only the timestamp moves, which is why the add stays a
 	// no-op from the caller's point of view.
 	AddWatchlistSymbol(ctx context.Context, arg AddWatchlistSymbolParams) error
+	AdvanceSignalBotCursor(ctx context.Context, lastSeq int64) error
 	// A reset zeroes net_deposits and net_transfers along with the epoch: top-ups and transfers
 	// belong to the epoch they were made in, so the deposit cap and the PnL baseline both start over.
 	BumpPaperAccountEpoch(ctx context.Context, arg BumpPaperAccountEpochParams) (PaperAccount, error)
@@ -94,6 +95,8 @@ type Querier interface {
 	// Drops rows for symbols no longer in the scan set, so a delisted pair stops appearing in
 	// the screener rather than sitting there frozen at its last computed state.
 	DeleteScanResultsOutsideSet(ctx context.Context, dollar_1 []string) error
+	// Deletes up to batch_size of the oldest decisions created before the cutoff.
+	DeleteSignalBotDecisionsOlderThan(ctx context.Context, arg DeleteSignalBotDecisionsOlderThanParams) (int64, error)
 	// Old-epoch rows are invisible to every read, so deleting them needs no account lock: no
 	// writer touches them and no cursor can point into them. Activity goes first because it
 	// references fills and orders; the FKs cascade anyway, but explicit deletes keep the counts
@@ -171,6 +174,9 @@ type Querier interface {
 	// idempotency check must see an old-epoch row to tell a replay from a reuse.
 	GetPaperTransferByClientRef(ctx context.Context, arg GetPaperTransferByClientRefParams) (PaperTransfer, error)
 	GetScanResult(ctx context.Context, symbol string) (ScanResult, error)
+	// Signal bot: configuration, decisions and the worker's cursor over market_signals.
+	GetSignalBotConfig(ctx context.Context, clerkUserID string) (SignalBotConfig, error)
+	GetSignalBotCursor(ctx context.Context) (int64, error)
 	// Queries for the shared symbol universe.
 	//
 	// The per-account queries — watchlists, settings, alerts — arrive with the tasks that
@@ -208,6 +214,9 @@ type Querier interface {
 	// Used by the first-sign-in migration to tell "never saved anything" from "saved and then
 	// cleared", which the prompt must not conflate.
 	HasUserSettings(ctx context.Context, clerkUserID string) (bool, error)
+	// Creates the cursor at the newest stored signal, so a first start trades nothing from
+	// before it. A no-op when the cursor exists.
+	InitSignalBotCursor(ctx context.Context) error
 	// Queries backing persisted alert history, per-user read state, and the retention sweep.
 	//
 	// Every account-scoped statement filters on clerk_user_id in the statement itself rather
@@ -288,6 +297,7 @@ type Querier interface {
 	InsertPaperTransfer(ctx context.Context, arg InsertPaperTransferParams) (PaperTransfer, error)
 	// A transfer entry carries no market of its own meaning: reads of either market return it.
 	InsertPaperTransferActivity(ctx context.Context, arg InsertPaperTransferActivityParams) (PaperActivity, error)
+	InsertSignalBotDecision(ctx context.Context, arg InsertSignalBotDecisionParams) (int64, error)
 	// Returns the watchlist row, or no rows if the symbol is not on the user's
 	// watchlist. The handler uses this to validate PUT
 	// /v1/watchlist/:symbol/telegram-direction: a direction set on a non-watchlist
@@ -315,11 +325,14 @@ type Querier interface {
 	// borrow the same guarantee and does not add a second thing to fix if alert writing is ever
 	// sharded.
 	ListAlerts(ctx context.Context, arg ListAlertsParams) ([]Alert, error)
+	ListCrossoverSignalsAfter(ctx context.Context, arg ListCrossoverSignalsAfterParams) ([]MarketSignal, error)
 	// The batch kline endpoint checks every missed symbol in one round trip rather than one
 	// GetSymbol per symbol, so a batch of misses costs one query however large it is.
 	ListEligibleAmong(ctx context.Context, symbols []string) ([]string, error)
 	ListEligibleFuturesSymbols(ctx context.Context) ([]string, error)
 	ListEligibleSymbols(ctx context.Context, arg ListEligibleSymbolsParams) ([]Symbol, error)
+	// Every enabled bot, for the reconcile sweep.
+	ListEnabledSignalBots(ctx context.Context) ([]SignalBotConfig, error)
 	// One page of the feed, newest first. Every filter is optional: a NULL scalar or an empty
 	// symbol list matches everything. The caller asks for one row more than it serves to learn
 	// whether an older page exists.
@@ -397,6 +410,13 @@ type Querier interface {
 	// and filtered per account in the API rather than paginated — pagination over a list the
 	// client re-sorts locally would just move the sort server-side without saving anything.
 	ListScanResults(ctx context.Context) ([]ScanResult, error)
+	// One page of a user's decisions, newest first, keyset on (created_at, id).
+	ListSignalBotDecisions(ctx context.Context, arg ListSignalBotDecisionsParams) ([]SignalBotDecision, error)
+	// The decisions that opened any of the given positions: which of a user's open positions
+	// the bot owns, and the exit prices it set for them.
+	ListSignalBotDecisionsForPositions(ctx context.Context, arg ListSignalBotDecisionsForPositionsParams) ([]SignalBotDecision, error)
+	// The users one signal applies to: bot enabled, same timeframe, symbol on their watchlist.
+	ListSignalBotsForSignal(ctx context.Context, arg ListSignalBotsForSignalParams) ([]SignalBotConfig, error)
 	// The dispatcher's per-event join. For a CROSSOVER_CONFIRMED event with the given
 	// (symbol, direction), returns one row per user that should receive a Telegram
 	// message, with the chat_id and the alert kind.
@@ -486,6 +506,7 @@ type Querier interface {
 	// double-apply.
 	SetPaperFuturesBalance(ctx context.Context, arg SetPaperFuturesBalanceParams) (PaperFuturesAccount, error)
 	SetPaperFuturesWallet(ctx context.Context, arg SetPaperFuturesWalletParams) (PaperFuturesAccount, error)
+	SignalBotDecisionExists(ctx context.Context, arg SignalBotDecisionExistsParams) (bool, error)
 	SumOpenPaperFuturesOrderLocks(ctx context.Context, accountIds []pgtype.UUID) ([]SumOpenPaperFuturesOrderLocksRow, error)
 	// Taken by the sweep so that several API replicas running the same ticker do not delete the
 	// same rows at once. Transaction-scoped, so a replica that dies mid-sweep releases it.
@@ -501,6 +522,10 @@ type Querier interface {
 	TryWatchlistRetentionLock(ctx context.Context, lockKey int64) (bool, error)
 	// Written whole from the engine's result.
 	UpdatePaperFuturesPosition(ctx context.Context, arg UpdatePaperFuturesPositionParams) (PaperFuturesPosition, error)
+	// Rewrites the outcome of a decision already recorded, for the one case where the bot learns
+	// it after recording: an exit refused because the price was past it, so the position was
+	// closed at market.
+	UpdateSignalBotDecisionOutcome(ctx context.Context, arg UpdateSignalBotDecisionOutcomeParams) (int64, error)
 	// Queries backing paper futures: simulated USDⓈ-M perpetuals (isolated margin, one-way mode),
 	// funded from the spot paper account.
 	//
@@ -523,6 +548,7 @@ type Querier interface {
 	// a filter over them at read time. Nothing here is scoped by account, because nothing here
 	// is per-account.
 	UpsertScanResult(ctx context.Context, arg UpsertScanResultParams) error
+	UpsertSignalBotConfig(ctx context.Context, arg UpsertSignalBotConfigParams) (SignalBotConfig, error)
 	// The trading rules are overwritten on every refresh, including with NULL: exchangeInfo is
 	// the source of truth, and a rule Binance stopped publishing must not linger as a stale
 	// value that paper trading would keep validating against.

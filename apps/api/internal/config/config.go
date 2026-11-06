@@ -75,6 +75,13 @@ var KnownSignalKinds = []string{"RVOL_SPIKE", "DONCHIAN_BREAKOUT", "SQUEEZE_BREA
 // than a deliberate choice.
 const MinSignalRetention = 24 * time.Hour
 
+// Signal bot timing defaults: how often the worker polls for new signals, and how old a
+// signal may be when the bot sees it and still be traded.
+const (
+	DefaultSignalBotPollInterval = 5 * time.Second
+	DefaultSignalBotMaxSignalAge = 5 * time.Minute
+)
+
 // News feed defaults and floors. A poll interval under a minute would be impolite to the
 // sources for no gain: none of them publishes that often, and the feeds advertise a 5 minute
 // TTL.
@@ -285,6 +292,17 @@ type Config struct {
 	PaperFuturesTakerFee        decimal.Decimal
 	PaperFuturesDefaultLeverage int
 
+	// SignalBotEnabled gates the signal bot in both binaries: the worker trades confirmed
+	// crossovers in each opted-in user's paper futures wallet, and the API mounts
+	// /v1/paper/bot. In the worker it needs paper futures, signals and the crossover producer
+	// (CheckWorker); the API mounts the routes only with paper futures on too.
+	//
+	// SignalBotPollInterval is how often the worker reads new signals and reconciles bot
+	// orders. SignalBotMaxSignalAge is how old a signal may be and still be traded.
+	SignalBotEnabled      bool
+	SignalBotPollInterval time.Duration
+	SignalBotMaxSignalAge time.Duration
+
 	// MarketStreamEnabled gates the live market stream in both binaries: the worker's focus
 	// connection (depth, trades, forming candles for viewed symbols) and the API's
 	// `/v1/market/stream` route. It also starts the mini-ticker feed, which the 24h ticker
@@ -320,6 +338,26 @@ func (c *Config) CheckWorker() error {
 		// The feed is recorded from the crossover producer or from a named kind. With
 		// neither the worker would start cleanly and the feed would stay empty forever.
 		return errors.New("SIGNALS_ENABLED=true requires CROSSOVER_ENABLED=true or SIGNAL_KINDS in the worker")
+	}
+	if c.SignalBotEnabled {
+		// The bot trades stored crossovers in the futures wallet: without any of these it
+		// would start cleanly and never place an order.
+		var missing []string
+		for _, dep := range []struct {
+			name string
+			on   bool
+		}{
+			{"PAPER_FUTURES_ENABLED", c.PaperFuturesEnabled},
+			{"SIGNALS_ENABLED", c.SignalsEnabled},
+			{"CROSSOVER_ENABLED", c.CrossoverEnabled},
+		} {
+			if !dep.on {
+				missing = append(missing, dep.name+"=true")
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("SIGNAL_BOT_ENABLED=true requires %s in the worker", strings.Join(missing, ", "))
+		}
 	}
 	return nil
 }
@@ -385,6 +423,9 @@ func (c *Config) LogValue() slog.Value {
 		slog.String("paper_futures_maker_fee", c.PaperFuturesMakerFee.String()),
 		slog.String("paper_futures_taker_fee", c.PaperFuturesTakerFee.String()),
 		slog.Int("paper_futures_default_leverage", c.PaperFuturesDefaultLeverage),
+		slog.Bool("signal_bot_enabled", c.SignalBotEnabled),
+		slog.String("signal_bot_poll_interval", c.SignalBotPollInterval.String()),
+		slog.String("signal_bot_max_signal_age", c.SignalBotMaxSignalAge.String()),
 		slog.Bool("market_stream_enabled", c.MarketStreamEnabled),
 		slog.Int("market_stream_max_symbols", c.MarketStreamMaxSymbols),
 		slog.Int("market_stream_max_per_caller", c.MarketStreamMaxPerCaller),
@@ -653,6 +694,17 @@ func Load(service string) (*Config, error) {
 	}
 	cfg.PaperFuturesDefaultLeverage, err = intInRange(
 		"PAPER_FUTURES_DEFAULT_LEVERAGE", DefaultPaperFuturesLeverage, 1, MaxPaperFuturesLeverage)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+
+	// Signal bot. Off by default; the timings are validated even with the flag off.
+	cfg.SignalBotEnabled = strings.EqualFold(os.Getenv("SIGNAL_BOT_ENABLED"), "true")
+	cfg.SignalBotPollInterval, err = durationAtLeast("SIGNAL_BOT_POLL_INTERVAL", DefaultSignalBotPollInterval, time.Second)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+	cfg.SignalBotMaxSignalAge, err = durationAtLeast("SIGNAL_BOT_MAX_SIGNAL_AGE", DefaultSignalBotMaxSignalAge, time.Minute)
 	if err != nil {
 		problems = append(problems, err.Error())
 	}

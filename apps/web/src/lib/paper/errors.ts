@@ -48,6 +48,7 @@ export const PAPER_ERROR_MESSAGES = {
     'Leverage can only change while the symbol has no open position and no open orders.',
   PAPER_FUTURES_MARGIN_REDUCE_LIMIT: 'That much margin cannot be removed from the position.',
   PAPER_TRANSFER_INSUFFICIENT: 'That amount is not free to transfer.',
+  PAPER_INVALID_BOT_CONFIG: 'That bot setting is out of range.',
 } as const satisfies Record<PaperErrorCode, string>;
 
 /**
@@ -69,6 +70,7 @@ const SERVER_MESSAGE_CODES: ReadonlySet<PaperErrorCode> = new Set<PaperErrorCode
   'PAPER_FUTURES_LEVERAGE_NOT_ALLOWED',
   'PAPER_FUTURES_MARGIN_REDUCE_LIMIT',
   'PAPER_TRANSFER_INSUFFICIENT',
+  'PAPER_INVALID_BOT_CONFIG',
 ]);
 
 const GENERIC = 'Something went wrong. Try again.';

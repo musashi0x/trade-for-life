@@ -30,6 +30,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/marketstream"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/news"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/paperapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/paperfutures"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/paperfuturesmatch"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/papermatch"
@@ -37,6 +38,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/prices"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/scanloop"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/scanner"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/signalbot"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/signaldetect"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
 )
@@ -296,6 +298,7 @@ func run() error {
 		futures        *futuresPipeline
 		futuresMatcher *paperfuturesmatch.Matcher
 		futuresJobs    *paperfuturesmatch.Jobs
+		signalBot      *signalbot.Bot
 	)
 	if cfg.PaperFuturesEnabled {
 		futuresClient := binance.NewFuturesClient(binance.ClientOptions{
@@ -351,6 +354,31 @@ func run() error {
 			slog.String("mark_hash", prices.FuturesMarkHashKey),
 			slog.Int("eligible_symbols", futures.eligible.Len()),
 		)
+
+		// The signal bot trades stored crossovers through the same order path as the API,
+		// announcing to the futures matcher above over the bus. CheckWorker has already
+		// refused the flag without signals and the crossover producer.
+		if cfg.SignalBotEnabled {
+			signalBot = signalbot.New(signalbot.Options{
+				Store:    store.NewSignalBotStore(db),
+				Accounts: futuresStore,
+				Trader: paperapi.NewFuturesTrader(paperapi.FuturesOptions{
+					Store:     futuresStore,
+					Prices:    futuresPrices,
+					Publisher: paperapi.NewFuturesBusPublisher(redis.Client),
+					Config:    paperapi.FuturesConfigFrom(cfg),
+					Logger:    logger,
+				}),
+				PollInterval: cfg.SignalBotPollInterval,
+				MaxSignalAge: cfg.SignalBotMaxSignalAge,
+				Retention:    cfg.SignalRetention,
+				Logger:       logger.With(slog.String("component", "signalbot")),
+			})
+			logger.Info("signal bot enabled",
+				slog.String("poll_interval", cfg.SignalBotPollInterval.String()),
+				slog.String("max_signal_age", cfg.SignalBotMaxSignalAge.String()),
+			)
+		}
 	} else {
 		logger.Info("paper futures disabled",
 			slog.String("enable_with", "PAPER_FUTURES_ENABLED=true"),
@@ -478,6 +506,9 @@ func run() error {
 		wg.Go(func() { futures.Run(ctx) })
 		wg.Go(func() { futuresMatcher.Run(ctx) })
 		wg.Go(func() { futuresJobs.Run(ctx) })
+		if signalBot != nil {
+			wg.Go(func() { signalBot.Run(ctx) })
+		}
 		if futuresMarket != nil {
 			wg.Go(func() { futuresMarket.Run(ctx) })
 		}

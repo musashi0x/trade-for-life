@@ -24,11 +24,12 @@ const SERVER_MESSAGE_CODES: PaperErrorCode[] = [
   'PAPER_FUTURES_LEVERAGE_NOT_ALLOWED',
   'PAPER_FUTURES_MARGIN_REDUCE_LIMIT',
   'PAPER_TRANSFER_INSUFFICIENT',
+  'PAPER_INVALID_BOT_CONFIG',
 ];
 
 describe('describePaperError', () => {
-  it('has a non-empty static message for every one of the twenty-two codes', () => {
-    expect(ALL_CODES).toHaveLength(22);
+  it('has a non-empty static message for every one of the twenty-three codes', () => {
+    expect(ALL_CODES).toHaveLength(23);
     for (const code of ALL_CODES) {
       expect(PAPER_ERROR_MESSAGES[code].length).toBeGreaterThan(20);
     }

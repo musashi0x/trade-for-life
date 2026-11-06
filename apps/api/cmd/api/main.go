@@ -37,6 +37,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/prices"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/scanapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/signalapi"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/signalbotapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store/dbgen"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/telegram"
@@ -403,6 +404,15 @@ func run() error {
 		// Paper futures, on the same group and terms, only with its own flag on.
 		if futuresHandlers != nil {
 			futuresHandlers.Register(authenticated)
+		}
+		// The signal bot trades in the futures wallet, so its routes need both flags; off,
+		// /v1/paper/bot is a 404 and the web hides the tab.
+		if cfg.SignalBotEnabled && cfg.PaperFuturesEnabled {
+			signalbotapi.New(signalbotapi.Options{
+				Store:    store.NewSignalBotStore(db),
+				Accounts: store.NewAccountStore(db),
+				Logger:   logger,
+			}).Register(authenticated)
 		}
 	} else {
 		logger.Warn("clerk is not configured; account endpoints are not mounted",
