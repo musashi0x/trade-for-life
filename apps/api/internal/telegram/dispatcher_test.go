@@ -329,6 +329,17 @@ func TestDispatcher_BotEvent(t *testing.T) {
 			t.Fatalf("repeat: %+v, want skipped_dedup=1", out)
 		}
 	})
+	t.Run("a close is not swallowed by its open", func(t *testing.T) {
+		d, _ := newD(t, map[string]int64{"u1": 111})
+		if out := d.handleBotEvent(t.Context(), ev); out.Sent != 1 {
+			t.Fatalf("open: %+v, want sent=1", out)
+		}
+		closeEv := *ev
+		closeEv.Kind, closeEv.CloseKind = BotKindClose, BotCloseStopLoss
+		if out := d.handleBotEvent(t.Context(), &closeEv); out.Sent != 1 {
+			t.Fatalf("close: %+v, want sent=1", out)
+		}
+	})
 	t.Run("skips a user with no active link", func(t *testing.T) {
 		d, _ := newD(t, nil)
 		if out := d.handleBotEvent(t.Context(), ev); out.Sent != 0 || out.SkippedRevoked != 1 {

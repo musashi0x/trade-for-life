@@ -255,6 +255,50 @@ func (s *SignalBotStore) PruneDecisions(ctx context.Context, olderThan time.Time
 	}
 }
 
+// SignalBotClose is a closed bot position whose close is not announced yet. ExitClientOrderID
+// is the order that made the last fill, empty for a liquidation; Fees totals every fill.
+type SignalBotClose struct {
+	ClerkUserID, EventID, Timeframe, Direction, Symbol string
+	EntryPrice, ExitPrice, RealizedPnL, Fees           decimal.Decimal
+	Leverage                                           int
+	CloseReason, ExitClientOrderID                     string
+	OpenedAt, ClosedAt                                 time.Time
+}
+
+// ClosesToNotify returns up to limit closed bot positions not announced yet, oldest first.
+func (s *SignalBotStore) ClosesToNotify(ctx context.Context, limit int) ([]SignalBotClose, error) {
+	rows, err := s.queries.ListSignalBotClosesToNotify(ctx, int32(limit))
+	if err != nil {
+		return nil, fmt.Errorf("list signal bot closes to notify: %w", err)
+	}
+	out := make([]SignalBotClose, 0, len(rows))
+	for _, r := range rows {
+		c := SignalBotClose{
+			ClerkUserID: r.ClerkUserID, EventID: r.EventID, Timeframe: r.Timeframe, Direction: r.Direction,
+			Symbol: r.Symbol, EntryPrice: r.EntryPrice, ExitPrice: r.ExitPrice, RealizedPnL: r.RealizedPnl,
+			Fees: r.Fees, Leverage: int(r.Leverage), OpenedAt: r.OpenedAt.Time, ClosedAt: r.ClosedAt.Time,
+		}
+		if r.CloseReason != nil {
+			c.CloseReason = *r.CloseReason
+		}
+		if r.ExitClientOrderID != nil {
+			c.ExitClientOrderID = *r.ExitClientOrderID
+		}
+		out = append(out, c)
+	}
+	return out, nil
+}
+
+// MarkCloseNotified records that the close of the owner's decision was announced.
+func (s *SignalBotStore) MarkCloseNotified(ctx context.Context, owner, eventID string) error {
+	if err := s.queries.MarkSignalBotCloseNotified(ctx, dbgen.MarkSignalBotCloseNotifiedParams{
+		ClerkUserID: owner, EventID: eventID,
+	}); err != nil {
+		return fmt.Errorf("mark signal bot close notified: %w", err)
+	}
+	return nil
+}
+
 func botConfigsFromRows(rows []dbgen.SignalBotConfig) []SignalBotConfig {
 	out := make([]SignalBotConfig, 0, len(rows))
 	for _, r := range rows {

@@ -410,6 +410,11 @@ type Querier interface {
 	// and filtered per account in the API rather than paginated — pagination over a list the
 	// client re-sorts locally would just move the sort server-side without saving anything.
 	ListScanResults(ctx context.Context) ([]ScanResult, error)
+	// Bot positions that have closed and whose close is not announced yet, oldest close first,
+	// with what the message needs: the last fill (its price, and the order that made it, NULL for
+	// a liquidation) and the position's total fees. No epoch filter: a reset closes positions of
+	// the old epoch.
+	ListSignalBotClosesToNotify(ctx context.Context, rowLimit int32) ([]ListSignalBotClosesToNotifyRow, error)
 	// One page of a user's decisions, newest first, keyset on (created_at, id).
 	ListSignalBotDecisions(ctx context.Context, arg ListSignalBotDecisionsParams) ([]SignalBotDecision, error)
 	// The decisions that opened any of the given positions: which of a user's open positions
@@ -476,6 +481,7 @@ type Querier interface {
 	// records the extreme it triggered from, monotonically: the stored extreme never moves back
 	// toward the market, even if a checkpoint landed between the caller's read and this update.
 	MarkPaperOrderWorking(ctx context.Context, arg MarkPaperOrderWorkingParams) (PaperOrder, error)
+	MarkSignalBotCloseNotified(ctx context.Context, arg MarkSignalBotCloseNotifiedParams) error
 	// Delisted pairs are marked ineligible rather than deleted, so historical alerts that
 	// reference them still resolve.
 	//

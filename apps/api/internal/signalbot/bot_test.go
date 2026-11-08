@@ -35,10 +35,12 @@ type world struct {
 	stale     bool
 	noWallet  bool
 	// wouldTrigger makes the engine refuse this exit type as already past its price.
-	wouldTrigger paperfutures.OrderType
-	placed       []string // clientOrderIds in placement order, replays excluded
-	leverage     map[string]int
-	notified     []telegram.BotPositionEvent
+	wouldTrigger  paperfutures.OrderType
+	placed        []string // clientOrderIds in placement order, replays excluded
+	leverage      map[string]int
+	notified      []telegram.BotPositionEvent
+	closedBy      map[uuid.UUID]string // position → clientOrderId of its closing fill
+	closeNotified map[string]bool      // event id → close announced
 }
 
 func (w *world) PublishBotPosition(_ context.Context, ev telegram.BotPositionEvent) error {
@@ -54,10 +56,12 @@ func newWorld() *world {
 			Leverage: cfg.Leverage, MaxPositions: cfg.MaxPositions, StopLossPct: cfg.StopLossPct,
 			TakeProfitPct: cfg.TakeProfitPct,
 		}},
-		decisions: map[string]store.SignalBotDecision{},
-		byID:      map[string]store.FuturesOrderResult{},
-		last:      d("2000"),
-		leverage:  map[string]int{},
+		decisions:     map[string]store.SignalBotDecision{},
+		byID:          map[string]store.FuturesOrderResult{},
+		last:          d("2000"),
+		leverage:      map[string]int{},
+		closedBy:      map[uuid.UUID]string{},
+		closeNotified: map[string]bool{},
 	}
 }
 
@@ -128,6 +132,44 @@ func (w *world) DecisionsForPositions(_ context.Context, _ string, ids []uuid.UU
 	return out, nil
 }
 func (w *world) PruneDecisions(context.Context, time.Time) (int64, error) { return 0, nil }
+
+func (w *world) ClosesToNotify(context.Context, int) ([]store.SignalBotClose, error) {
+	var out []store.SignalBotClose
+	for _, dec := range w.decisions {
+		if (dec.Status != StatusOpened && dec.Status != StatusReversed) || w.closeNotified[dec.EventID] {
+			continue
+		}
+		for _, p := range w.positions {
+			if p.ID != *dec.PositionID || p.ClosedAt == nil {
+				continue
+			}
+			reason := store.FuturesCloseClosed
+			if p.CloseReason != nil {
+				reason = *p.CloseReason
+			}
+			out = append(out, store.SignalBotClose{
+				ClerkUserID: owner, EventID: dec.EventID, Timeframe: dec.Timeframe, Direction: dec.Direction,
+				Symbol: p.Symbol, EntryPrice: p.EntryPrice, ExitPrice: w.last, RealizedPnL: p.RealizedPnL,
+				Fees: d("0.5"), Leverage: 3, CloseReason: reason, ExitClientOrderID: w.closedBy[p.ID],
+				OpenedAt: botNow.Add(-90 * time.Minute), ClosedAt: *p.ClosedAt,
+			})
+		}
+	}
+	return out, nil
+}
+
+func (w *world) MarkCloseNotified(_ context.Context, _, eventID string) error {
+	w.closeNotified[eventID] = true
+	return nil
+}
+
+// closeBy closes the open position on symbol as clientOrderID's fill would.
+func (w *world) closeBy(symbol, clientOrderID string, pnl decimal.Decimal) {
+	i := w.openPosition(symbol)
+	closed := botNow
+	w.positions[i].ClosedAt, w.positions[i].RealizedPnL = &closed, pnl
+	w.closedBy[w.positions[i].ID] = clientOrderID
+}
 
 // ---- Accounts ----
 
@@ -212,6 +254,7 @@ func (w *world) Place(ctx context.Context, _ string, req paperfutures.OrderReque
 		case req.ReduceOnly:
 			closed := botNow
 			w.positions[i].ClosedAt = &closed
+			w.closedBy[w.positions[i].ID] = id
 			res.Fills = []store.FuturesFill{{PositionID: w.positions[i].ID}}
 		default:
 			side := paperfutures.Long
@@ -518,7 +561,7 @@ func TestNotifiesOnlyOpenedPositions(t *testing.T) {
 		t.Fatalf("after open: %d notifications, want 1", len(w.notified))
 	}
 	want := telegram.BotPositionEvent{
-		UserID: owner, EventID: up.EventID, Symbol: "ETHUSDT", Timeframe: "4h", Direction: DirectionUp,
+		Kind: telegram.BotKindOpen, UserID: owner, EventID: up.EventID, Symbol: "ETHUSDT", Timeframe: "4h", Direction: DirectionUp,
 		Leverage: 3, Quantity: "0.15", Entry: "2000", Stop: "1960", TakeProfit: "2080",
 	}
 	if w.notified[0] != want {
@@ -545,6 +588,76 @@ func TestNotifiesOnlyOpenedPositions(t *testing.T) {
 	flat.newBot().Tick(context.Background())
 	if len(flat.notified) != 0 {
 		t.Errorf("a flattened position was announced: %+v", flat.notified)
+	}
+}
+
+func TestNotifiesCloses(t *testing.T) {
+	w := newWorld()
+	up := w.signal(DirectionUp)
+	bot := w.newBot()
+	bot.Tick(context.Background())
+	w.closeBy("ETHUSDT", OrderID(up.EventID, LegTakeProfit), d("8"))
+	bot.Tick(context.Background())
+	bot.Tick(context.Background()) // announced once only
+
+	closes := func() []telegram.BotPositionEvent {
+		var out []telegram.BotPositionEvent
+		for _, ev := range w.notified {
+			if ev.IsClose() {
+				out = append(out, ev)
+			}
+		}
+		return out
+	}
+	got := closes()
+	want := telegram.BotPositionEvent{
+		Kind: telegram.BotKindClose, UserID: owner, EventID: up.EventID, Symbol: "ETHUSDT", Timeframe: "4h",
+		Direction: DirectionUp, Leverage: 3, Entry: "2000", Exit: "2000", CloseKind: telegram.BotCloseTakeProfit,
+		NetPnL: "7.5", Fees: "0.5", HeldSeconds: 5400,
+	}
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("take-profit close: %+v, want exactly %+v", got, want)
+	}
+
+	// A reversal closes the long through the bot's own close order; the next tick announces it.
+	w.signal(DirectionUp)
+	bot.Tick(context.Background())
+	long := w.signals[len(w.signals)-1]
+	w.signal(DirectionDown)
+	bot.Tick(context.Background())
+	bot.Tick(context.Background())
+	if got := closes(); len(got) != 2 || got[1].EventID != long.EventID || got[1].CloseKind != telegram.BotCloseReversed {
+		t.Fatalf("reversal close: %+v, want a REVERSED close of %s", got, long.EventID)
+	}
+
+	// A reset is marked without a message.
+	reset := store.FuturesCloseReset
+	i := w.openPosition("ETHUSDT")
+	closed := botNow
+	w.positions[i].ClosedAt, w.positions[i].CloseReason = &closed, &reset
+	bot.Tick(context.Background())
+	short := w.signals[len(w.signals)-1]
+	if len(closes()) != 2 || !w.closeNotified[short.EventID] {
+		t.Fatalf("reset: %d closes, marked %v; want no new message and the close marked", len(closes()), w.closeNotified[short.EventID])
+	}
+}
+
+func TestCloseKind(t *testing.T) {
+	id := func(leg string) string { return OrderID("sha256:"+strings.Repeat("a", 64), leg) }
+	for _, tt := range []struct {
+		reason, order, want string
+	}{
+		{store.FuturesCloseClosed, id(LegStopLoss), telegram.BotCloseStopLoss},
+		{store.FuturesCloseClosed, id(LegTakeProfit), telegram.BotCloseTakeProfit},
+		{store.FuturesCloseClosed, id(LegClose), telegram.BotCloseReversed},
+		{store.FuturesCloseClosed, "web-123", telegram.BotCloseManual},
+		{store.FuturesCloseClosed, "", telegram.BotCloseManual},
+		{store.FuturesCloseLiquidated, "", telegram.BotCloseLiquidated},
+		{store.FuturesCloseDelisted, "", telegram.BotCloseDelisted},
+	} {
+		if got := CloseKind(store.SignalBotClose{CloseReason: tt.reason, ExitClientOrderID: tt.order}); got != tt.want {
+			t.Errorf("CloseKind(%s, %q) = %s, want %s", tt.reason, tt.order, got, tt.want)
+		}
 	}
 }
 

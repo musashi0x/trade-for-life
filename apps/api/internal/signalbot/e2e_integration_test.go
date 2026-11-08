@@ -22,9 +22,17 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/signalbot"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store/dbgen"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/telegram"
 )
 
 func d(s string) decimal.Decimal { return decimal.RequireFromString(s) }
+
+type recorder struct{ events []telegram.BotPositionEvent }
+
+func (r *recorder) PublishBotPosition(_ context.Context, ev telegram.BotPositionEvent) error {
+	r.events = append(r.events, ev)
+	return nil
+}
 
 // TestSignalBotEndToEnd runs the bot against the docker-compose Postgres and Redis with the
 // real futures store and order path: an UP cross opens a long with both exits, then a DOWN
@@ -118,8 +126,9 @@ func TestSignalBotEndToEnd(t *testing.T) {
 		}
 	}
 
+	notes := &recorder{}
 	bot := signalbot.New(signalbot.Options{
-		Store: botStore, Accounts: futuresStore,
+		Store: botStore, Accounts: futuresStore, Notifier: notes,
 		Trader: paperapi.NewFuturesTrader(paperapi.FuturesOptions{
 			Store: futuresStore, Prices: futuresPrices,
 			Config: paperapi.FuturesConfig{
@@ -176,5 +185,36 @@ func TestSignalBotEndToEnd(t *testing.T) {
 	decisions, _, err := botStore.ListDecisions(ctx, user, "", 10)
 	if err != nil || len(decisions) != 2 || decisions[0].Status != signalbot.StatusReversed || decisions[1].Status != signalbot.StatusOpened {
 		t.Fatalf("decisions = %+v %v, want REVERSED then OPENED", decisions, err)
+	}
+
+	// The next tick announces the long the reversal closed, priced from its real fills.
+	bot.Tick(ctx)
+	var closes []telegram.BotPositionEvent
+	for _, ev := range notes.events {
+		if ev.IsClose() && ev.UserID == user {
+			closes = append(closes, ev)
+		}
+	}
+	if len(closes) != 1 {
+		t.Fatalf("close events = %+v, want one", closes)
+	}
+	c := closes[0]
+	if c.EventID != decisions[1].EventID || c.CloseKind != telegram.BotCloseReversed || c.Direction != signalbot.DirectionUp ||
+		c.Leverage != 3 || !d(c.Entry).IsPositive() || !d(c.Exit).IsPositive() || !d(c.Fees).IsPositive() {
+		t.Fatalf("close event = %+v, want the long's REVERSED close with entry, exit and fees", c)
+	}
+	// Net PnL is realized minus fees, so a flat-price round trip loses exactly the fees.
+	if want := d(c.Fees).Neg(); !d(c.NetPnL).Equal(want) {
+		t.Errorf("net PnL = %s, want %s at an unchanged price", c.NetPnL, want)
+	}
+	bot.Tick(ctx) // marked: not announced again
+	n := 0
+	for _, ev := range notes.events {
+		if ev.IsClose() && ev.UserID == user {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("close announced %d times, want once", n)
 	}
 }

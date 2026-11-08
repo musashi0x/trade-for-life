@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -42,6 +43,8 @@ type Store interface {
 	UpdateOutcome(ctx context.Context, owner, eventID, status, reason, message string) error
 	DecisionsForPositions(ctx context.Context, owner string, positionIDs []uuid.UUID) ([]store.SignalBotDecision, error)
 	PruneDecisions(ctx context.Context, olderThan time.Time) (int64, error)
+	ClosesToNotify(ctx context.Context, limit int) ([]store.SignalBotClose, error)
+	MarkCloseNotified(ctx context.Context, owner, eventID string) error
 }
 
 // Accounts reads a user's futures wallet, positions and open orders.
@@ -108,7 +111,7 @@ func New(opts Options) *Bot {
 
 // cycle counts one tick's work for the summary line.
 type cycle struct {
-	signals, opened, reversed, skipped, failed, orphans, repaired, errors int
+	signals, opened, reversed, skipped, failed, orphans, repaired, closes, errors int
 }
 
 // Run ticks until ctx is cancelled. An error inside a tick is logged and retried on the next
@@ -145,8 +148,11 @@ func (b *Bot) Tick(ctx context.Context) {
 		b.log.Info("signalbot.cycle",
 			slog.Int("signals", c.signals), slog.Int("opened", c.opened), slog.Int("reversed", c.reversed),
 			slog.Int("skipped", c.skipped), slog.Int("failed", c.failed), slog.Int("orphans_cancelled", c.orphans),
-			slog.Int("exits_repaired", c.repaired), slog.Int("errors", c.errors))
+			slog.Int("exits_repaired", c.repaired), slog.Int("closes_notified", c.closes), slog.Int("errors", c.errors))
 	}()
+	// Closes are announced whatever happens below, and for disabled bots too: their positions
+	// still close.
+	b.notifyCloses(ctx, &c)
 
 	bots, err := b.store.EnabledBots(ctx)
 	if err != nil {
@@ -243,7 +249,7 @@ func (b *Bot) notify(ctx context.Context, bot store.SignalBotConfig, dec store.S
 		return
 	}
 	err := b.notifier.PublishBotPosition(ctx, telegram.BotPositionEvent{
-		UserID: dec.ClerkUserID, EventID: dec.EventID, Symbol: pos.Symbol, Timeframe: dec.Timeframe,
+		Kind: telegram.BotKindOpen, UserID: dec.ClerkUserID, EventID: dec.EventID, Symbol: pos.Symbol, Timeframe: dec.Timeframe,
 		Direction: dec.Direction, Reversed: dec.Status == StatusReversed, Leverage: bot.Leverage,
 		Quantity: pos.Quantity.String(), Entry: dec.EntryPrice.Decimal.String(),
 		Stop: dec.StopPrice.Decimal.String(), TakeProfit: dec.TakeProfitPrice.Decimal.String(),
@@ -252,6 +258,71 @@ func (b *Bot) notify(ctx context.Context, bot store.SignalBotConfig, dec store.S
 		b.log.Warn("signalbot notify failed", slog.String("owner", dec.ClerkUserID),
 			slog.String("event_id", dec.EventID), slog.String("error", err.Error()))
 	}
+}
+
+// closeBatch bounds how many closes one tick announces.
+const closeBatch = 50
+
+// notifyCloses announces bot positions that closed since the last tick. Each is published,
+// then marked: a failed mark republishes on the next tick and the dispatcher's dedupe drops
+// the copy. Errors are only logged and counted; they never touch the signal cursor.
+func (b *Bot) notifyCloses(ctx context.Context, c *cycle) {
+	if b.notifier == nil {
+		return
+	}
+	closes, err := b.store.ClosesToNotify(ctx, closeBatch)
+	if err != nil {
+		c.errors++
+		b.log.Warn("signalbot list closes", slog.String("error", err.Error()))
+		return
+	}
+	for _, cl := range closes {
+		// A reset books no PnL and closes every position at once: nothing worth a message.
+		if cl.CloseReason != store.FuturesCloseReset {
+			err := b.notifier.PublishBotPosition(ctx, telegram.BotPositionEvent{
+				Kind: telegram.BotKindClose, UserID: cl.ClerkUserID, EventID: cl.EventID, Symbol: cl.Symbol,
+				Timeframe: cl.Timeframe, Direction: cl.Direction, Leverage: cl.Leverage,
+				Entry: cl.EntryPrice.String(), Exit: cl.ExitPrice.String(), CloseKind: CloseKind(cl),
+				NetPnL: cl.RealizedPnL.Sub(cl.Fees).String(), Fees: cl.Fees.String(),
+				HeldSeconds: int64(cl.ClosedAt.Sub(cl.OpenedAt).Seconds()),
+			})
+			if err != nil {
+				c.errors++
+				b.log.Warn("signalbot notify close failed", slog.String("owner", cl.ClerkUserID),
+					slog.String("event_id", cl.EventID), slog.String("error", err.Error()))
+				return
+			}
+		}
+		if err := b.store.MarkCloseNotified(ctx, cl.ClerkUserID, cl.EventID); err != nil {
+			c.errors++
+			b.log.Warn("signalbot mark close notified", slog.String("event_id", cl.EventID), slog.String("error", err.Error()))
+			return
+		}
+		c.closes++
+	}
+}
+
+// CloseKind says how a bot position closed: the store's close reason, and for an ordinary
+// close the leg of the bot order that made the last fill. Any other order is the user's.
+func CloseKind(cl store.SignalBotClose) string {
+	switch cl.CloseReason {
+	case store.FuturesCloseLiquidated:
+		return telegram.BotCloseLiquidated
+	case store.FuturesCloseDelisted:
+		return telegram.BotCloseDelisted
+	}
+	if !IsBotOrder(cl.ExitClientOrderID) {
+		return telegram.BotCloseManual
+	}
+	switch cl.ExitClientOrderID[strings.LastIndexByte(cl.ExitClientOrderID, '-')+1:] {
+	case LegStopLoss:
+		return telegram.BotCloseStopLoss
+	case LegTakeProfit:
+		return telegram.BotCloseTakeProfit
+	case LegClose:
+		return telegram.BotCloseReversed
+	}
+	return telegram.BotCloseManual
 }
 
 // holding is what one user holds, split into the bot's and the user's own.

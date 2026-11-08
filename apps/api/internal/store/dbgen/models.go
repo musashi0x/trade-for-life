@@ -356,6 +356,7 @@ type SignalBotDecision struct {
 	StopPrice       decimal.NullDecimal
 	TakeProfitPrice decimal.NullDecimal
 	CreatedAt       pgtype.Timestamptz
+	CloseNotifiedAt pgtype.Timestamptz
 }
 
 type Symbol struct {

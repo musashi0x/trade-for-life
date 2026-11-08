@@ -231,7 +231,7 @@ func (d *Dispatcher) handleBotMessage(ctx context.Context, raw []byte) {
 	}
 	out := d.handleBotEvent(ctx, ev)
 	d.logger.Info("telegram.dispatch.bot",
-		"event_id", ev.EventID, "symbol", ev.Symbol,
+		"event_id", ev.EventID, "symbol", ev.Symbol, "kind", ev.Kind,
 		"sent", out.Sent, "skipped_dedup", out.SkippedDedup, "skipped_unlinked", out.SkippedRevoked,
 		"failed", out.Failed, "revoked", out.Revoked,
 	)
@@ -249,10 +249,14 @@ func (d *Dispatcher) handleBotEvent(ctx context.Context, ev *BotPositionEvent) D
 		out.SkippedRevoked++
 		return out
 	}
-	// The bot's event id is the crossover's, so its dedupe key needs its own namespace or a
-	// crossover alert for the same signal would swallow it.
+	// The bot's event id is the crossover's, so its dedupe keys need their own namespaces or a
+	// crossover alert for the same signal would swallow them, and an open its close.
+	ns := ":bot:"
+	if ev.IsClose() {
+		ns = ":bot-close:"
+	}
 	target := DeliveryTargetRow{UserID: ev.UserID, ChatID: chatID, Kind: "BOT"}
-	d.send(ctx, target, "tfl:tg:sent:"+ev.UserID+":bot:"+ev.EventID, ev.EventID, FormatBotMessage(ev), &out)
+	d.send(ctx, target, "tfl:tg:sent:"+ev.UserID+ns+ev.EventID, ev.EventID, FormatBotMessage(ev), &out)
 	return out
 }
 

@@ -219,8 +219,88 @@ func (q *Queries) ListEnabledSignalBots(ctx context.Context) ([]SignalBotConfig,
 	return items, nil
 }
 
+const listSignalBotClosesToNotify = `-- name: ListSignalBotClosesToNotify :many
+SELECT d.clerk_user_id, d.event_id, d.timeframe, d.direction,
+       p.symbol, p.entry_price, p.leverage, p.realized_pnl, p.close_reason, p.opened_at,
+       p.closed_at::TIMESTAMPTZ AS closed_at,
+       lf.price AS exit_price, lf.client_order_id AS exit_client_order_id,
+       COALESCE(fees.total, 0)::NUMERIC AS fees
+FROM signal_bot_decisions d
+JOIN paper_futures_positions p ON p.id = d.position_id AND p.closed_at IS NOT NULL
+LEFT JOIN LATERAL (
+    SELECT f.price, o.client_order_id
+    FROM paper_futures_fills f
+    LEFT JOIN paper_futures_orders o ON o.id = f.order_id
+    WHERE f.position_id = p.id
+    ORDER BY f.reference_time DESC, f.filled_at DESC
+    LIMIT 1
+) lf ON TRUE
+LEFT JOIN LATERAL (
+    SELECT SUM(f.fee) AS total FROM paper_futures_fills f WHERE f.position_id = p.id
+) fees ON TRUE
+WHERE d.status IN ('OPENED', 'REVERSED') AND d.close_notified_at IS NULL
+ORDER BY p.closed_at
+LIMIT $1
+`
+
+type ListSignalBotClosesToNotifyRow struct {
+	ClerkUserID       string
+	EventID           string
+	Timeframe         string
+	Direction         string
+	Symbol            string
+	EntryPrice        decimal.Decimal
+	Leverage          int32
+	RealizedPnl       decimal.Decimal
+	CloseReason       *string
+	OpenedAt          pgtype.Timestamptz
+	ClosedAt          pgtype.Timestamptz
+	ExitPrice         decimal.Decimal
+	ExitClientOrderID *string
+	Fees              decimal.Decimal
+}
+
+// Bot positions that have closed and whose close is not announced yet, oldest close first,
+// with what the message needs: the last fill (its price, and the order that made it, NULL for
+// a liquidation) and the position's total fees. No epoch filter: a reset closes positions of
+// the old epoch.
+func (q *Queries) ListSignalBotClosesToNotify(ctx context.Context, rowLimit int32) ([]ListSignalBotClosesToNotifyRow, error) {
+	rows, err := q.db.Query(ctx, listSignalBotClosesToNotify, rowLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListSignalBotClosesToNotifyRow{}
+	for rows.Next() {
+		var i ListSignalBotClosesToNotifyRow
+		if err := rows.Scan(
+			&i.ClerkUserID,
+			&i.EventID,
+			&i.Timeframe,
+			&i.Direction,
+			&i.Symbol,
+			&i.EntryPrice,
+			&i.Leverage,
+			&i.RealizedPnl,
+			&i.CloseReason,
+			&i.OpenedAt,
+			&i.ClosedAt,
+			&i.ExitPrice,
+			&i.ExitClientOrderID,
+			&i.Fees,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSignalBotDecisions = `-- name: ListSignalBotDecisions :many
-SELECT id, clerk_user_id, event_id, symbol, timeframe, direction, status, reason, message, position_id, entry_price, stop_price, take_profit_price, created_at FROM signal_bot_decisions
+SELECT id, clerk_user_id, event_id, symbol, timeframe, direction, status, reason, message, position_id, entry_price, stop_price, take_profit_price, created_at, close_notified_at FROM signal_bot_decisions
 WHERE clerk_user_id = $1
   AND ($2::TIMESTAMPTZ IS NULL
        OR (created_at, id) < ($2::TIMESTAMPTZ, $3::UUID))
@@ -265,6 +345,7 @@ func (q *Queries) ListSignalBotDecisions(ctx context.Context, arg ListSignalBotD
 			&i.StopPrice,
 			&i.TakeProfitPrice,
 			&i.CreatedAt,
+			&i.CloseNotifiedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -277,7 +358,7 @@ func (q *Queries) ListSignalBotDecisions(ctx context.Context, arg ListSignalBotD
 }
 
 const listSignalBotDecisionsForPositions = `-- name: ListSignalBotDecisionsForPositions :many
-SELECT id, clerk_user_id, event_id, symbol, timeframe, direction, status, reason, message, position_id, entry_price, stop_price, take_profit_price, created_at FROM signal_bot_decisions
+SELECT id, clerk_user_id, event_id, symbol, timeframe, direction, status, reason, message, position_id, entry_price, stop_price, take_profit_price, created_at, close_notified_at FROM signal_bot_decisions
 WHERE clerk_user_id = $1
   AND position_id = ANY($2::UUID[])
 `
@@ -313,6 +394,7 @@ func (q *Queries) ListSignalBotDecisionsForPositions(ctx context.Context, arg Li
 			&i.StopPrice,
 			&i.TakeProfitPrice,
 			&i.CreatedAt,
+			&i.CloseNotifiedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -368,6 +450,21 @@ func (q *Queries) ListSignalBotsForSignal(ctx context.Context, arg ListSignalBot
 		return nil, err
 	}
 	return items, nil
+}
+
+const markSignalBotCloseNotified = `-- name: MarkSignalBotCloseNotified :exec
+UPDATE signal_bot_decisions SET close_notified_at = NOW()
+WHERE clerk_user_id = $1 AND event_id = $2
+`
+
+type MarkSignalBotCloseNotifiedParams struct {
+	ClerkUserID string
+	EventID     string
+}
+
+func (q *Queries) MarkSignalBotCloseNotified(ctx context.Context, arg MarkSignalBotCloseNotifiedParams) error {
+	_, err := q.db.Exec(ctx, markSignalBotCloseNotified, arg.ClerkUserID, arg.EventID)
+	return err
 }
 
 const signalBotDecisionExists = `-- name: SignalBotDecisionExists :one
