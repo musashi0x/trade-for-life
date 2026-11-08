@@ -15,6 +15,7 @@ import { formatAtTick, formatClock } from '@/lib/trade/display';
 import type { Paged } from '@/components/trade/BottomTabs';
 import { BotPanel, useSignalBot } from './BotPanel';
 import { MarginDialog } from './MarginDialog';
+import { PnlPanel } from './PnlPanel';
 
 const TRIGGER =
   'relative shrink-0 py-2 text-[13px] text-[var(--color-text-dim)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] data-[state=active]:font-semibold data-[state=active]:text-[var(--color-text-primary)] data-[state=active]:after:absolute data-[state=active]:after:inset-x-0 data-[state=active]:after:-bottom-px data-[state=active]:after:h-0.5 data-[state=active]:after:bg-[var(--color-warn)]';
@@ -102,6 +103,9 @@ export function FuturesTabs({
         </Tabs.Trigger>
         <Tabs.Trigger value="income" className={TRIGGER}>
           Transactions
+        </Tabs.Trigger>
+        <Tabs.Trigger value="pnl" className={TRIGGER}>
+          PnL
         </Tabs.Trigger>
         {bot.available && (
           <Tabs.Trigger value="bot" className={TRIGGER}>
@@ -234,6 +238,10 @@ export function FuturesTabs({
           </table>
         )}
         <LoadMore page={income} />
+      </Tabs.Content>
+
+      <Tabs.Content value="pnl" className={CONTENT}>
+        <PnlPanel account={account} client={client} />
       </Tabs.Content>
 
       {bot.available && bot.config && (
