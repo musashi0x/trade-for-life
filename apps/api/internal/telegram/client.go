@@ -147,6 +147,25 @@ func (c *Client) SendMessage(ctx context.Context, chatID int64, text string) err
 	return c.call(ctx, "sendMessage", nil, form, nil)
 }
 
+// SetMyCommands replaces the bot's "/" menu.
+func (c *Client) SetMyCommands(ctx context.Context, commands []Command) error {
+	type entry struct {
+		Command     string `json:"command"`
+		Description string `json:"description"`
+	}
+	list := make([]entry, len(commands))
+	for i, cmd := range commands {
+		list[i] = entry{Command: cmd.Name, Description: cmd.Description}
+	}
+	raw, err := json.Marshal(list)
+	if err != nil {
+		return fmt.Errorf("encode commands: %w", err)
+	}
+	form := url.Values{}
+	form.Set("commands", string(raw))
+	return c.call(ctx, "setMyCommands", nil, form, nil)
+}
+
 // apiError is the shape Telegram returns on a non-2xx response.
 type apiError struct {
 	OK          bool   `json:"ok"`

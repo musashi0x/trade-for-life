@@ -198,6 +198,9 @@ type Querier interface {
 	// started the bot, and revoked_at is non-NULL after a revoke (the row is kept so a
 	// re-link re-uses it).
 	GetTelegramLink(ctx context.Context, clerkUserID string) (GetTelegramLinkRow, error)
+	// The user a private chat is linked to, for the bot's chat commands. A chat linked from two
+	// accounts answers for the one linked last.
+	GetTelegramUserByChat(ctx context.Context, chatID *int64) (string, error)
 	// What paper trading needs to validate an order on one symbol. Ineligible and filterless
 	// rows are returned rather than filtered out, so the caller can tell "no such symbol" from
 	// "not tradable right now".

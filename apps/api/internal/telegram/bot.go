@@ -125,21 +125,24 @@ func (t *TokenStore) Revoke(ctx context.Context, userID string) error {
 // process holds a single Bot and runs HandleUpdate on every Update
 // returned by GetUpdates.
 type Bot struct {
-	client  *Client
-	tokens  *TokenStore
-	store   LinkStore
-	logger  *slog.Logger
-	botName string
+	client   *Client
+	tokens   *TokenStore
+	store    LinkStore
+	commands CommandSource
+	logger   *slog.Logger
+	botName  string
 }
 
 // BotOptions configures a Bot. BotName is the @handle without the leading
 // @, used to populate the deep link response.
 type BotOptions struct {
-	Client  *Client
-	Tokens  *TokenStore
-	Store   LinkStore
-	Logger  *slog.Logger
-	BotName string
+	Client *Client
+	Tokens *TokenStore
+	Store  LinkStore
+	// Commands answers /pnl, /positions and /bot; nil leaves only /start and /help.
+	Commands CommandSource
+	Logger   *slog.Logger
+	BotName  string
 }
 
 // NewBot builds a Bot.
@@ -149,11 +152,12 @@ func NewBot(opts BotOptions) *Bot {
 		logger = slog.Default()
 	}
 	return &Bot{
-		client:  opts.Client,
-		tokens:  opts.Tokens,
-		store:   opts.Store,
-		logger:  logger,
-		botName: opts.BotName,
+		client:   opts.Client,
+		tokens:   opts.Tokens,
+		store:    opts.Store,
+		commands: opts.Commands,
+		logger:   logger,
+		botName:  opts.BotName,
 	}
 }
 
@@ -162,19 +166,20 @@ func NewBot(opts BotOptions) *Bot {
 func (b *Bot) BotName() string { return b.botName }
 
 // HandleUpdate is the entry point the long-poll loop calls for each
-// update. It only handles /start <token> messages; every other update
-// type is acknowledged and ignored, so the offset advances cleanly.
+// update. It handles /start <token> and the chat commands; every other
+// update is acknowledged and ignored, so the offset advances cleanly.
 func (b *Bot) HandleUpdate(ctx context.Context, u Update) {
 	if u.Message == nil || u.Message.Text == "" {
 		return
 	}
 	text := strings.TrimSpace(u.Message.Text)
-	if !strings.HasPrefix(text, "/start") {
+	chatID := u.Message.Chat.ID
+	chatType := u.Message.Chat.Type
+	if name, _ := commandName(text); name != "start" {
+		b.handleCommand(ctx, chatID, chatType == "private", text)
 		return
 	}
 
-	chatID := u.Message.Chat.ID
-	chatType := u.Message.Chat.Type
 	if chatType != "private" {
 		// A group or supergroup is not a valid link target. Tell the
 		// user to message the bot directly; do not write to the link

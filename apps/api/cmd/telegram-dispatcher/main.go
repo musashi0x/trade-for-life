@@ -8,8 +8,9 @@
 //     Bot API for outbound alerts.
 //
 //  2. The bot long-poll, which receives /start <token> messages from
-//     users linking their Telegram account. The bot's handler resolves
-//     the user from the token and writes the chat_id to the link row.
+//     users linking their Telegram account (the handler resolves the
+//     user from the token and writes the chat_id to the link row), and
+//     the chat commands /pnl, /positions, /bot and /help of linked users.
 //
 // Single-instance by design: the upstream Telegram rate limit is a
 // per-process concern, and a second dispatcher would double-send. A
@@ -36,6 +37,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/cache"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/config"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/prices"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store/dbgen"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/telegram"
@@ -130,13 +132,29 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	// The bot's LinkStore is the slice of TelegramStore the bot needs.
 	botLinkStore := &telegramLinkStoreAdapter{store: telegramStore}
 
+	commands := &commandSource{
+		links: telegramStore, marks: prices.NewFuturesStore(rdb, time.Now),
+		staleAfter: cfg.PaperPriceStaleAfter, now: time.Now,
+	}
+	if cfg.PaperFuturesEnabled {
+		commands.futures = store.NewPaperFuturesStore(db)
+		if cfg.SignalBotEnabled {
+			commands.bots = store.NewSignalBotStore(db)
+		}
+	}
+
 	bot := telegram.NewBot(telegram.BotOptions{
-		Client:  botClient,
-		Tokens:  tokens,
-		Store:   botLinkStore,
-		Logger:  logger,
-		BotName: cfg.TelegramBotUsername,
+		Client:   botClient,
+		Tokens:   tokens,
+		Store:    botLinkStore,
+		Commands: commands,
+		Logger:   logger,
+		BotName:  cfg.TelegramBotUsername,
 	})
+	// Best effort: without the menu every command still works when typed.
+	if err := botClient.SetMyCommands(ctx, telegram.Commands); err != nil {
+		logger.Warn("telegram.bot.set_commands_failed", "error", err.Error())
+	}
 
 	dispatcher := telegram.NewDispatcher(telegram.DispatcherOptions{
 		Redis:            rdb,
