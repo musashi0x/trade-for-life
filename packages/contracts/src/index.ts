@@ -1380,3 +1380,27 @@ export interface SignalBotDecisionsResponse {
   decisions: SignalBotDecision[];
   nextBefore: string | null;
 }
+
+/** How a bot position closed. `MANUAL` is any close by an order that is not the bot's. */
+export type SignalBotCloseKind = 'STOP_LOSS' | 'TAKE_PROFIT' | 'REVERSED' | 'MANUAL' | 'LIQUIDATED' | 'DELISTED';
+
+/** One closed bot position. `netPnl` is realized PnL minus fees, without funding. */
+export interface SignalBotTrade {
+  symbol: string;
+  timeframe: string;
+  direction: 'UP' | 'DOWN';
+  leverage: number;
+  entryPrice: DecimalString;
+  exitPrice: DecimalString;
+  closeKind: SignalBotCloseKind;
+  netPnl: DecimalString;
+  fees: DecimalString;
+  openedAt: string;
+  closedAt: string;
+}
+
+/** `GET /v1/paper/bot/trades`: the newest 50 closed trades, and a summary over every stored one. */
+export interface SignalBotTradesResponse {
+  summary: { trades: number; wins: number; netPnl: DecimalString; fees: DecimalString };
+  trades: SignalBotTrade[];
+}

@@ -255,7 +255,7 @@ func (s *SignalBotStore) PruneDecisions(ctx context.Context, olderThan time.Time
 	}
 }
 
-// SignalBotClose is a closed bot position whose close is not announced yet. ExitClientOrderID
+// SignalBotClose is a closed bot position. ExitClientOrderID
 // is the order that made the last fill, empty for a liquidation; Fees totals every fill.
 type SignalBotClose struct {
 	ClerkUserID, EventID, Timeframe, Direction, Symbol string
@@ -273,20 +273,37 @@ func (s *SignalBotStore) ClosesToNotify(ctx context.Context, limit int) ([]Signa
 	}
 	out := make([]SignalBotClose, 0, len(rows))
 	for _, r := range rows {
-		c := SignalBotClose{
-			ClerkUserID: r.ClerkUserID, EventID: r.EventID, Timeframe: r.Timeframe, Direction: r.Direction,
-			Symbol: r.Symbol, EntryPrice: r.EntryPrice, ExitPrice: r.ExitPrice, RealizedPnL: r.RealizedPnl,
-			Fees: r.Fees, Leverage: int(r.Leverage), OpenedAt: r.OpenedAt.Time, ClosedAt: r.ClosedAt.Time,
-		}
-		if r.CloseReason != nil {
-			c.CloseReason = *r.CloseReason
-		}
-		if r.ExitClientOrderID != nil {
-			c.ExitClientOrderID = *r.ExitClientOrderID
-		}
-		out = append(out, c)
+		out = append(out, closeFromRow(r))
 	}
 	return out, nil
+}
+
+// Trades returns the owner's closed bot positions, newest close first, without reset closes.
+func (s *SignalBotStore) Trades(ctx context.Context, owner string) ([]SignalBotClose, error) {
+	rows, err := s.queries.ListSignalBotTrades(ctx, owner)
+	if err != nil {
+		return nil, fmt.Errorf("list signal bot trades: %w", err)
+	}
+	out := make([]SignalBotClose, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, closeFromRow(dbgen.ListSignalBotClosesToNotifyRow(r)))
+	}
+	return out, nil
+}
+
+func closeFromRow(r dbgen.ListSignalBotClosesToNotifyRow) SignalBotClose {
+	c := SignalBotClose{
+		ClerkUserID: r.ClerkUserID, EventID: r.EventID, Timeframe: r.Timeframe, Direction: r.Direction,
+		Symbol: r.Symbol, EntryPrice: r.EntryPrice, ExitPrice: r.ExitPrice, RealizedPnL: r.RealizedPnl,
+		Fees: r.Fees, Leverage: int(r.Leverage), OpenedAt: r.OpenedAt.Time, ClosedAt: r.ClosedAt.Time,
+	}
+	if r.CloseReason != nil {
+		c.CloseReason = *r.CloseReason
+	}
+	if r.ExitClientOrderID != nil {
+		c.ExitClientOrderID = *r.ExitClientOrderID
+	}
+	return c
 }
 
 // MarkCloseNotified records that the close of the owner's decision was announced.

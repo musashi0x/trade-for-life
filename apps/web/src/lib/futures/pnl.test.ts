@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { PaperFuturesEquityPoint } from '@trade-for-life/contracts';
-import { cumulativePnl, periodPnl, periodStart } from './pnl';
+import type { PaperFuturesEquityPoint, PaperFuturesPosition } from '@trade-for-life/contracts';
+import { botUnrealized, cumulativePnl, periodPnl, periodStart } from './pnl';
 
 const pt = (takenAt: string, equity: string, pnl: string): PaperFuturesEquityPoint => ({
   takenAt,
@@ -32,5 +32,15 @@ describe('futures period PnL', () => {
   it('rebases the curve on the start and ends at the live total', () => {
     const points = [pt('2026-11-07T23:00:00Z', '1010', '10'), pt('2026-11-08T03:00:00Z', '990', '-10')];
     expect(cumulativePnl(points, TODAY, { totalPnl: '12' }, NOW).map((p) => p.pnl)).toEqual(['0', '-20', '2']);
+  });
+});
+
+describe('bot unrealized PnL', () => {
+  it('sums only positions a bot decision names', () => {
+    const pos = (id: string, unrealizedPnl: string | null) => ({ id, unrealizedPnl }) as PaperFuturesPosition;
+    const positions = [pos('a', '4.12'), pos('b', '-1.5'), pos('c', null), pos('mine', '100')];
+    const decisions = [{ positionId: 'a' }, { positionId: 'b' }, { positionId: 'c' }, { positionId: null }];
+    expect(botUnrealized(positions, decisions)).toEqual({ count: 3, pnl: '2.62' });
+    expect(botUnrealized([], decisions)).toEqual({ count: 0, pnl: '0' });
   });
 });

@@ -420,6 +420,10 @@ type Querier interface {
 	// The decisions that opened any of the given positions: which of a user's open positions
 	// the bot owns, and the exit prices it set for them.
 	ListSignalBotDecisionsForPositions(ctx context.Context, arg ListSignalBotDecisionsForPositionsParams) ([]SignalBotDecision, error)
+	// One user's closed bot positions, newest close first, in the shape of
+	// ListSignalBotClosesToNotify. A reset books no PnL, so its closes are left out. Decisions are
+	// pruned with SIGNALS_RETENTION, which bounds the result.
+	ListSignalBotTrades(ctx context.Context, clerkUserID string) ([]ListSignalBotTradesRow, error)
 	// The users one signal applies to: bot enabled, same timeframe, symbol on their watchlist.
 	ListSignalBotsForSignal(ctx context.Context, arg ListSignalBotsForSignalParams) ([]SignalBotConfig, error)
 	// The dispatcher's per-event join. For a CROSSOVER_CONFIRMED event with the given

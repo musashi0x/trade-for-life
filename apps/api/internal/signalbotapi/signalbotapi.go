@@ -29,6 +29,7 @@ type Store interface {
 	GetConfig(ctx context.Context, owner string) (store.SignalBotConfig, bool, error)
 	PutConfig(ctx context.Context, c store.SignalBotConfig) (store.SignalBotConfig, error)
 	ListDecisions(ctx context.Context, owner, cursor string, limit int) ([]store.SignalBotDecision, string, error)
+	Trades(ctx context.Context, owner string) ([]store.SignalBotClose, error)
 }
 
 // Accounts makes sure the owner's user_settings row exists before the first write.
@@ -63,6 +64,7 @@ func (h *Handlers) Register(g *echo.Group) {
 	g.GET("/paper/bot", h.GetConfig)
 	g.PUT("/paper/bot", h.PutConfig)
 	g.GET("/paper/bot/decisions", h.ListDecisions)
+	g.GET("/paper/bot/trades", h.ListTrades)
 }
 
 type configDTO struct {
@@ -179,6 +181,70 @@ func (h *Handlers) ListDecisions(c echo.Context) error {
 		out.NextBefore = &next
 	}
 	return c.JSON(http.StatusOK, out)
+}
+
+// tradesShown caps the trades listed; the summary counts every stored one.
+const tradesShown = 50
+
+type tradeDTO struct {
+	Symbol     string    `json:"symbol"`
+	Timeframe  string    `json:"timeframe"`
+	Direction  string    `json:"direction"`
+	Leverage   int       `json:"leverage"`
+	EntryPrice string    `json:"entryPrice"`
+	ExitPrice  string    `json:"exitPrice"`
+	CloseKind  string    `json:"closeKind"`
+	NetPnl     string    `json:"netPnl"`
+	Fees       string    `json:"fees"`
+	OpenedAt   time.Time `json:"openedAt"`
+	ClosedAt   time.Time `json:"closedAt"`
+}
+
+type tradesSummaryDTO struct {
+	Trades int    `json:"trades"`
+	Wins   int    `json:"wins"`
+	NetPnl string `json:"netPnl"`
+	Fees   string `json:"fees"`
+}
+
+type tradesResponse struct {
+	Summary tradesSummaryDTO `json:"summary"`
+	Trades  []tradeDTO       `json:"trades"`
+}
+
+// ListTrades returns the caller's closed bot positions, newest first, with a summary over all
+// of them. Net PnL is realized PnL minus fees, without funding, as in the close notice.
+func (h *Handlers) ListTrades(c echo.Context) error {
+	owner, err := auth.Owner(c)
+	if err != nil {
+		return err
+	}
+	rows, err := h.store.Trades(c.Request().Context(), owner)
+	if err != nil {
+		return httpx.Internal(err)
+	}
+	return c.JSON(http.StatusOK, summarizeTrades(rows))
+}
+
+func summarizeTrades(rows []store.SignalBotClose) tradesResponse {
+	out := tradesResponse{Trades: make([]tradeDTO, 0, min(len(rows), tradesShown))}
+	net, fees := decimal.Zero, decimal.Zero
+	for i, r := range rows {
+		pnl := r.RealizedPnL.Sub(r.Fees)
+		net, fees = net.Add(pnl), fees.Add(r.Fees)
+		if pnl.IsPositive() {
+			out.Summary.Wins++
+		}
+		if i < tradesShown {
+			out.Trades = append(out.Trades, tradeDTO{
+				Symbol: r.Symbol, Timeframe: r.Timeframe, Direction: r.Direction, Leverage: r.Leverage,
+				EntryPrice: r.EntryPrice.String(), ExitPrice: r.ExitPrice.String(), CloseKind: signalbot.CloseKind(r),
+				NetPnl: pnl.String(), Fees: r.Fees.String(), OpenedAt: r.OpenedAt.UTC(), ClosedAt: r.ClosedAt.UTC(),
+			})
+		}
+	}
+	out.Summary.Trades, out.Summary.NetPnl, out.Summary.Fees = len(rows), net.String(), fees.String()
+	return out
 }
 
 func decodeConfig(c echo.Context) (signalbot.Config, error) {

@@ -246,7 +246,14 @@ export function FuturesTabs({
 
       {bot.available && bot.config && (
         <Tabs.Content value="bot" className={CONTENT}>
-          <BotPanel client={client} config={bot.config} decisions={bot.decisions} onSaved={bot.setConfig} />
+          <BotPanel
+            client={client}
+            account={account}
+            config={bot.config}
+            decisions={bot.decisions}
+            trades={bot.trades}
+            onSaved={bot.setConfig}
+          />
         </Tabs.Content>
       )}
     </Tabs.Root>

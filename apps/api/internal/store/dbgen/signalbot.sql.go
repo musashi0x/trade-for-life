@@ -406,6 +406,86 @@ func (q *Queries) ListSignalBotDecisionsForPositions(ctx context.Context, arg Li
 	return items, nil
 }
 
+const listSignalBotTrades = `-- name: ListSignalBotTrades :many
+SELECT d.clerk_user_id, d.event_id, d.timeframe, d.direction,
+       p.symbol, p.entry_price, p.leverage, p.realized_pnl, p.close_reason, p.opened_at,
+       p.closed_at::TIMESTAMPTZ AS closed_at,
+       lf.price AS exit_price, lf.client_order_id AS exit_client_order_id,
+       COALESCE(fees.total, 0)::NUMERIC AS fees
+FROM signal_bot_decisions d
+JOIN paper_futures_positions p ON p.id = d.position_id AND p.closed_at IS NOT NULL
+LEFT JOIN LATERAL (
+    SELECT f.price, o.client_order_id
+    FROM paper_futures_fills f
+    LEFT JOIN paper_futures_orders o ON o.id = f.order_id
+    WHERE f.position_id = p.id
+    ORDER BY f.reference_time DESC, f.filled_at DESC
+    LIMIT 1
+) lf ON TRUE
+LEFT JOIN LATERAL (
+    SELECT SUM(f.fee) AS total FROM paper_futures_fills f WHERE f.position_id = p.id
+) fees ON TRUE
+WHERE d.clerk_user_id = $1
+  AND d.status IN ('OPENED', 'REVERSED')
+  AND p.close_reason <> 'RESET'
+ORDER BY p.closed_at DESC
+`
+
+type ListSignalBotTradesRow struct {
+	ClerkUserID       string
+	EventID           string
+	Timeframe         string
+	Direction         string
+	Symbol            string
+	EntryPrice        decimal.Decimal
+	Leverage          int32
+	RealizedPnl       decimal.Decimal
+	CloseReason       *string
+	OpenedAt          pgtype.Timestamptz
+	ClosedAt          pgtype.Timestamptz
+	ExitPrice         decimal.Decimal
+	ExitClientOrderID *string
+	Fees              decimal.Decimal
+}
+
+// One user's closed bot positions, newest close first, in the shape of
+// ListSignalBotClosesToNotify. A reset books no PnL, so its closes are left out. Decisions are
+// pruned with SIGNALS_RETENTION, which bounds the result.
+func (q *Queries) ListSignalBotTrades(ctx context.Context, clerkUserID string) ([]ListSignalBotTradesRow, error) {
+	rows, err := q.db.Query(ctx, listSignalBotTrades, clerkUserID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListSignalBotTradesRow{}
+	for rows.Next() {
+		var i ListSignalBotTradesRow
+		if err := rows.Scan(
+			&i.ClerkUserID,
+			&i.EventID,
+			&i.Timeframe,
+			&i.Direction,
+			&i.Symbol,
+			&i.EntryPrice,
+			&i.Leverage,
+			&i.RealizedPnl,
+			&i.CloseReason,
+			&i.OpenedAt,
+			&i.ClosedAt,
+			&i.ExitPrice,
+			&i.ExitClientOrderID,
+			&i.Fees,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSignalBotsForSignal = `-- name: ListSignalBotsForSignal :many
 SELECT DISTINCT c.clerk_user_id, c.enabled, c.timeframe, c.margin_usdt, c.leverage, c.max_positions, c.stop_loss_pct, c.take_profit_pct, c.updated_at
 FROM signal_bot_config c

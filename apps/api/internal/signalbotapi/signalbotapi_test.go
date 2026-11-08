@@ -27,6 +27,8 @@ type fakeStore struct {
 	gotCursor string
 	gotLimit  int
 	cursorErr error
+	trades    []store.SignalBotClose
+	tradesFor string
 }
 
 func (f *fakeStore) GetConfig(_ context.Context, owner string) (store.SignalBotConfig, bool, error) {
@@ -43,6 +45,11 @@ func (f *fakeStore) PutConfig(_ context.Context, c store.SignalBotConfig) (store
 func (f *fakeStore) ListDecisions(_ context.Context, _, cursor string, limit int) ([]store.SignalBotDecision, string, error) {
 	f.gotCursor, f.gotLimit = cursor, limit
 	return f.decisions, f.next, f.cursorErr
+}
+
+func (f *fakeStore) Trades(_ context.Context, owner string) ([]store.SignalBotClose, error) {
+	f.tradesFor = owner
+	return f.trades, nil
 }
 
 type fakeAccounts struct{ ensured []string }
@@ -180,5 +187,41 @@ func TestListDecisionsBadInput(t *testing.T) {
 	ev.store.cursorErr = store.ErrInvalidPaperCursor
 	if code, _ := ev.do(http.MethodGet, "/v1/paper/bot/decisions?before=junk", "", "user_1"); code != http.StatusBadRequest {
 		t.Errorf("bad cursor = %d, want 400", code)
+	}
+}
+
+func TestListTradesSummarizesNetPnl(t *testing.T) {
+	ev := newEnv()
+	d := decimal.RequireFromString
+	at := time.Date(2026, 11, 8, 4, 0, 0, 0, time.UTC)
+	ev.store.trades = []store.SignalBotClose{
+		{Symbol: "HBARUSDT", Direction: "UP", Leverage: 3, EntryPrice: d("0.06646"), ExitPrice: d("0.06912"),
+			RealizedPnL: d("12.01"), Fees: d("0.3"), CloseReason: store.FuturesCloseClosed,
+			ExitClientOrderID: "bot-040c0eb5074543d6272d64fc7e1b4118-tp", OpenedAt: at, ClosedAt: at.Add(time.Hour)},
+		// Realized a little, but fees make it a loss.
+		{Symbol: "ONDOUSDT", Direction: "DOWN", Leverage: 3, RealizedPnL: d("0.1"), Fees: d("0.25"),
+			CloseReason: store.FuturesCloseClosed, ExitClientOrderID: "manual-close"},
+		{Symbol: "ETHUSDT", Direction: "UP", RealizedPnL: d("-100"), Fees: d("0"), CloseReason: store.FuturesCloseLiquidated},
+	}
+
+	code, body := ev.do(http.MethodGet, "/v1/paper/bot/trades", "", "user_1")
+	summary, _ := body["summary"].(map[string]any)
+	rows, _ := body["trades"].([]any)
+	if code != http.StatusOK || ev.store.tradesFor != "user_1" || len(rows) != 3 {
+		t.Fatalf("GET trades = %d %v (owner %q)", code, body, ev.store.tradesFor)
+	}
+	if summary["trades"] != float64(3) || summary["wins"] != float64(1) || summary["netPnl"] != "-88.44" || summary["fees"] != "0.55" {
+		t.Errorf("summary = %v", summary)
+	}
+	first := rows[0].(map[string]any)
+	if first["closeKind"] != "TAKE_PROFIT" || first["netPnl"] != "11.71" || first["exitPrice"] != "0.06912" ||
+		rows[1].(map[string]any)["closeKind"] != "MANUAL" || rows[2].(map[string]any)["closeKind"] != "LIQUIDATED" {
+		t.Errorf("trades = %v", rows)
+	}
+}
+
+func TestListTradesNeedsAnOwner(t *testing.T) {
+	if code, _ := newEnv().do(http.MethodGet, "/v1/paper/bot/trades", "", ""); code != http.StatusUnauthorized {
+		t.Errorf("GET trades without an owner = %d, want 401", code)
 	}
 }

@@ -18,6 +18,7 @@ import type {
   SignalBotConfig,
   SignalBotConfigRequest,
   SignalBotDecisionsResponse,
+  SignalBotTradesResponse,
 } from '@trade-for-life/contracts';
 import { API_BASE_URL, retryDelayMs, type TokenSource } from './marketData';
 import { decode, suffix, toApiError } from './paperClient';
@@ -185,6 +186,11 @@ export class PaperFuturesClient {
     if (params.before) query.set('before', params.before);
     if (params.limit !== undefined) query.set('limit', String(params.limit));
     return this.request(`/v1/paper/bot/decisions${suffix(query)}`);
+  }
+
+  /** `GET /v1/paper/bot/trades`: closed bot positions with their net PnL, and a summary. */
+  listBotTrades(): Promise<SignalBotTradesResponse> {
+    return this.request('/v1/paper/bot/trades');
   }
 
   /** `GET /v1/futures/premiumIndex?symbol=` (public): mark, index, funding, last price. */

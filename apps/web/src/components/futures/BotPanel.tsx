@@ -2,15 +2,19 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import type {
+  PaperFuturesAccount,
+  SignalBotCloseKind,
   SignalBotConfig,
   SignalBotConfigRequest,
   SignalBotDecision,
   SignalBotDecisionReason,
+  SignalBotTradesResponse,
 } from '@trade-for-life/contracts';
 import { ApiError } from '@/lib/api/marketData';
 import type { PaperFuturesClient } from '@/lib/api/paperFuturesClient';
 import { describePaperError } from '@/lib/paper/errors';
-import { formatPrice } from '@/lib/paper/decimal';
+import { decimalSign, formatPrice, formatQuote } from '@/lib/paper/decimal';
+import { botUnrealized } from '@/lib/futures/pnl';
 import { formatClock } from '@/lib/trade/display';
 import { TradeField } from '@/components/trade/TradeField';
 import { Select, type SelectOption } from '@/components/ui/Select';
@@ -20,6 +24,20 @@ const TIMEFRAME_OPTIONS: readonly SelectOption<SignalBotConfig['timeframe']>[] =
   { value: '4h', label: '4h' },
   { value: '1d', label: '1d' },
 ];
+
+const CLOSE_KIND_TEXT: Record<SignalBotCloseKind, string> = {
+  STOP_LOSS: 'Stop-loss',
+  TAKE_PROFIT: 'Take-profit',
+  REVERSED: 'Reversed',
+  MANUAL: 'Closed by you',
+  LIQUIDATED: 'Liquidated',
+  DELISTED: 'Delisted',
+};
+
+function signedClass(value: string): string {
+  const sign = decimalSign(value);
+  return sign > 0 ? 'text-[var(--color-bid)]' : sign < 0 ? 'text-[var(--color-ask)]' : 'text-[var(--color-text-primary)]';
+}
 
 const TABLE = 'w-full min-w-[44rem] border-collapse text-[12px]';
 const TH = 'px-3 py-2 text-left font-normal text-[var(--color-text-dim)]';
@@ -47,13 +65,19 @@ export function useSignalBot(client: PaperFuturesClient | null) {
   const [config, setConfig] = useState<SignalBotConfig | null>(null);
   const [available, setAvailable] = useState(false);
   const [decisions, setDecisions] = useState<SignalBotDecision[]>([]);
+  const [trades, setTrades] = useState<SignalBotTradesResponse | null>(null);
 
   // null: the bot is switched off on the server (404); undefined: any other failure, kept as is.
   const load = useCallback(async () => {
     if (!client) return undefined;
     try {
-      const [cfg, page] = await Promise.all([client.getBotConfig(), client.listBotDecisions({ limit: 50 })]);
-      return { cfg, decisions: page.decisions };
+      const [cfg, page, closed] = await Promise.all([
+        client.getBotConfig(),
+        client.listBotDecisions({ limit: 50 }),
+        // Optional: an API older than the web serves no trades, and that must not hide the tab.
+        client.listBotTrades().catch(() => null),
+      ]);
+      return { cfg, decisions: page.decisions, trades: closed };
     } catch (err) {
       return err instanceof ApiError && err.status === 404 ? null : undefined;
     }
@@ -65,6 +89,7 @@ export function useSignalBot(client: PaperFuturesClient | null) {
     if (result) {
       setConfig(result.cfg);
       setDecisions(result.decisions);
+      setTrades(result.trades);
     }
   }, []);
 
@@ -80,7 +105,7 @@ export function useSignalBot(client: PaperFuturesClient | null) {
 
   const reload = useCallback(async () => apply(await load()), [load, apply]);
 
-  return { available, config, decisions, reload, setConfig };
+  return { available, config, decisions, trades, reload, setConfig };
 }
 
 type Draft = Omit<SignalBotConfigRequest, 'leverage' | 'maxPositions'> & { leverage: string; maxPositions: string };
@@ -97,18 +122,23 @@ function toDraft(c: SignalBotConfig): Draft {
   };
 }
 
-/** Configuration form and decision log of the signal bot. */
+/** PnL summary, configuration form, decision log and closed trades of the signal bot. */
 export function BotPanel({
   client,
+  account,
   config,
   decisions,
+  trades,
   onSaved,
 }: {
   client: PaperFuturesClient | null;
+  account: PaperFuturesAccount | null;
   config: SignalBotConfig;
   decisions: readonly SignalBotDecision[];
+  trades: SignalBotTradesResponse | null;
   onSaved: (config: SignalBotConfig) => void;
 }) {
+  const open = botUnrealized(account?.positions ?? [], decisions);
   const [draft, setDraft] = useState<Draft>(() => toDraft(config));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -139,6 +169,35 @@ export function BotPanel({
 
   return (
     <div className="flex flex-col gap-4 p-3">
+      {trades && (
+        <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <div>
+            <dt className="text-[12px] text-[var(--color-text-dim)]">Realized PnL</dt>
+            <dd className={`mt-1 text-[16px] font-semibold tabular-nums ${signedClass(trades.summary.netPnl)}`}>
+              {formatQuote(trades.summary.netPnl, true)} USDT
+            </dd>
+            <dd className="text-[11px] text-[var(--color-text-dim)]">after {formatQuote(trades.summary.fees)} USDT fees</dd>
+          </div>
+          <div>
+            <dt className="text-[12px] text-[var(--color-text-dim)]">Unrealized PnL</dt>
+            <dd className={`mt-1 text-[16px] font-semibold tabular-nums ${signedClass(open.pnl)}`}>
+              {formatQuote(open.pnl, true)} USDT
+            </dd>
+            <dd className="text-[11px] text-[var(--color-text-dim)]">
+              {open.count} open position{open.count === 1 ? '' : 's'}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-[12px] text-[var(--color-text-dim)]">Win rate</dt>
+            <dd className="mt-1 text-[16px] font-semibold tabular-nums text-[var(--color-text-primary)]">
+              {trades.summary.trades > 0 ? `${Math.round((trades.summary.wins / trades.summary.trades) * 100)}%` : '—'}
+            </dd>
+            <dd className="text-[11px] text-[var(--color-text-dim)]">
+              {trades.summary.wins} of {trades.summary.trades} closed
+            </dd>
+          </div>
+        </dl>
+      )}
       <form onSubmit={save} noValidate className="flex flex-col gap-3">
         <p className="text-[12px] leading-relaxed text-[var(--color-text-secondary)]">
           Trades confirmed EMA7×EMA25 crossovers on your watchlist in the futures wallet: long on an up cross, short
@@ -214,6 +273,37 @@ export function BotPanel({
                 <td className={TD}>{d.entryPrice ? formatPrice(d.entryPrice) : '—'}</td>
                 <td className={TD}>{d.stopPrice ? formatPrice(d.stopPrice) : '—'}</td>
                 <td className={TD}>{d.takeProfitPrice ? formatPrice(d.takeProfitPrice) : '—'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+
+      {trades && trades.trades.length > 0 && (
+        <table className={TABLE}>
+          <thead>
+            <tr>
+              {['Closed', 'Symbol', 'Side', 'Exit', 'Entry', 'Exit price', 'Net PnL'].map((h) => (
+                <th key={h} className={TH}>
+                  {h}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {trades.trades.map((t) => (
+              <tr key={`${t.symbol}-${t.closedAt}`} className="border-t border-[var(--color-desk-border)]">
+                <td className={TD}>{formatClock(Date.parse(t.closedAt))}</td>
+                <td className={TD}>
+                  {t.symbol} <span className="text-[var(--color-text-dim)]">{t.leverage}×</span>
+                </td>
+                <td className={`${TD} ${t.direction === 'UP' ? 'text-[var(--color-bid)]' : 'text-[var(--color-ask)]'}`}>
+                  {t.direction === 'UP' ? 'Long' : 'Short'} {t.timeframe}
+                </td>
+                <td className={TD}>{CLOSE_KIND_TEXT[t.closeKind]}</td>
+                <td className={TD}>{formatPrice(t.entryPrice)}</td>
+                <td className={TD}>{formatPrice(t.exitPrice)}</td>
+                <td className={`${TD} ${signedClass(t.netPnl)}`}>{formatQuote(t.netPnl, true)} USDT</td>
               </tr>
             ))}
           </tbody>

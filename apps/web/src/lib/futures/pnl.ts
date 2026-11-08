@@ -1,5 +1,5 @@
-import type { DecimalString, PaperFuturesEquityPoint } from '@trade-for-life/contracts';
-import { divFloor, isPositive, parseFixed, sub, toPlain, ZERO } from '@/lib/trade/fixed';
+import type { DecimalString, PaperFuturesEquityPoint, PaperFuturesPosition } from '@trade-for-life/contracts';
+import { add, divFloor, isPositive, parseFixed, sub, toPlain, ZERO } from '@/lib/trade/fixed';
 
 const DAY_MS = 86_400_000;
 
@@ -56,4 +56,17 @@ export function cumulativePnl(
     ...points.filter((p) => Date.parse(p.takenAt) > startMs).map((p) => ({ takenAt: p.takenAt, pnl: rebase(p.pnl) })),
     { takenAt: new Date(nowMs).toISOString(), pnl: rebase(current.totalPnl) },
   ];
+}
+
+/**
+ * The marked unrealized PnL of the open positions the bot owns: those a decision names. Open
+ * bot positions are always among the newest decisions, which the Bot tab loads.
+ */
+export function botUnrealized(
+  positions: readonly PaperFuturesPosition[],
+  decisions: readonly { positionId: string | null }[],
+): { count: number; pnl: DecimalString } {
+  const owned = new Set(decisions.map((d) => d.positionId));
+  const mine = positions.filter((p) => owned.has(p.id));
+  return { count: mine.length, pnl: toPlain(mine.reduce((sum, p) => add(sum, parseFixed(p.unrealizedPnl) ?? ZERO), ZERO)) };
 }
