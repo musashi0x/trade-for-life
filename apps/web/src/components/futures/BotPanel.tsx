@@ -13,6 +13,13 @@ import { describePaperError } from '@/lib/paper/errors';
 import { formatPrice } from '@/lib/paper/decimal';
 import { formatClock } from '@/lib/trade/display';
 import { TradeField } from '@/components/trade/TradeField';
+import { Select, type SelectOption } from '@/components/ui/Select';
+
+const TIMEFRAME_OPTIONS: readonly SelectOption<SignalBotConfig['timeframe']>[] = [
+  { value: '1h', label: '1h' },
+  { value: '4h', label: '4h' },
+  { value: '1d', label: '1d' },
+];
 
 const TABLE = 'w-full min-w-[44rem] border-collapse text-[12px]';
 const TH = 'px-3 py-2 text-left font-normal text-[var(--color-text-dim)]';
@@ -140,18 +147,17 @@ export function BotPanel({
           and stops are checked on 1-second samples, so a fast wick can pass a stop.
         </p>
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-          <label className="flex h-9 items-center gap-2 rounded bg-[var(--color-desk-field)] px-2.5 text-[12px]">
+          <div className="flex h-9 items-center gap-2 rounded bg-[var(--color-desk-field)] px-2.5 text-[12px]">
             <span className="text-[var(--color-text-dim)]">Timeframe</span>
-            <select
+            <Select<Draft['timeframe']>
+              variant="bare"
               value={draft.timeframe}
-              onChange={(e) => set({ timeframe: e.target.value as Draft['timeframe'] })}
-              className="flex-1 bg-transparent text-right text-[var(--color-text-primary)] focus-visible:outline-none"
-            >
-              <option value="1h">1h</option>
-              <option value="4h">4h</option>
-              <option value="1d">1d</option>
-            </select>
-          </label>
+              options={TIMEFRAME_OPTIONS}
+              onValueChange={(timeframe) => set({ timeframe })}
+              label="Timeframe"
+              className="ml-auto text-[var(--color-text-primary)]"
+            />
+          </div>
           <TradeField label="Margin" unit="USDT" value={draft.marginUsdt} onChange={(v) => set({ marginUsdt: v })} />
           <TradeField label="Leverage" unit="×" value={draft.leverage} onChange={(v) => set({ leverage: v })} />
           <TradeField label="Max positions" unit="" value={draft.maxPositions} onChange={(v) => set({ maxPositions: v })} />
