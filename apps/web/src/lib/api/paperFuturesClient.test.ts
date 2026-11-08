@@ -13,6 +13,32 @@ function client(fetchImpl: typeof fetch) {
 }
 
 describe('PaperFuturesClient', () => {
+  it('replaces the bot config with PUT and pages decisions with before', async () => {
+    const calls: { url: string; init: RequestInit }[] = [];
+    const fetchImpl = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(url), init: init ?? {} });
+      return new Response(JSON.stringify({ decisions: [], nextBefore: null }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const c = client(fetchImpl);
+    const config = {
+      enabled: true, timeframe: '4h' as const, marginUsdt: '100', leverage: 3, maxPositions: 5,
+      stopLossPct: '2', takeProfitPct: '4',
+    };
+    await c.putBotConfig(config);
+    await c.listBotDecisions({ before: 'cur', limit: 20 });
+    expect(calls[0]!.url).toBe('http://api.test/v1/paper/bot');
+    expect(calls[0]!.init.method).toBe('PUT');
+    expect(JSON.parse(String(calls[0]!.init.body))).toEqual(config);
+    expect(calls[1]!.url).toBe('http://api.test/v1/paper/bot/decisions?before=cur&limit=20');
+  });
+
+  it('surfaces 404 from the bot config when the bot is off', async () => {
+    const fetchImpl = vi.fn(async () =>
+      new Response(JSON.stringify({ error: { code: 'not_found', message: 'Not Found' } }), { status: 404 }),
+    ) as unknown as typeof fetch;
+    await expect(client(fetchImpl).getBotConfig()).rejects.toMatchObject({ status: 404 });
+  });
+
   it('sends the bearer token and a generated clientOrderId once', async () => {
     const calls: { url: string; init: RequestInit }[] = [];
     const fetchImpl = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {

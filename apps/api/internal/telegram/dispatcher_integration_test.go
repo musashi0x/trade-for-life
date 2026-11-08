@@ -271,6 +271,14 @@ func (a *integrationStoreAdapter) RevokeLinkForChat(ctx context.Context, userID 
 	return a.store.RevokeLinkForChat(ctx, userID, chatID)
 }
 
+func (a *integrationStoreAdapter) LinkedChat(ctx context.Context, userID string) (int64, bool, error) {
+	link, err := a.store.GetLink(ctx, userID)
+	if err != nil || link == nil || link.ChatID == nil || link.RevokedAt != nil {
+		return 0, false, err
+	}
+	return *link.ChatID, true, nil
+}
+
 // captureClient records SendMessage invocations. Defined here for the
 // captureTransport below. The dispatcher sends from its own goroutines,
 // so the fields are mutex-guarded rather than read directly.

@@ -17,7 +17,7 @@ const PAD = 6;
  * `Number()` appears here for pixel coordinates only. The values shown as text (first, last,
  * high, low) are the server's strings, picked by comparing coordinates but never recomputed.
  */
-export function EquitySparkline({ points }: { points: readonly PaperEquityPoint[] }) {
+export function EquitySparkline({ points }: { points: readonly Pick<PaperEquityPoint, 'takenAt' | 'pnl'>[] }) {
   const titleId = useId();
 
   if (points.length < 2) {

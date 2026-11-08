@@ -147,3 +147,13 @@ LEFT JOIN telegram_watchlist_direction d
   ON d.clerk_user_id = u.clerk_user_id
  AND d.symbol        = $1
 WHERE COALESCE(d.direction, 'BOTH') IN ('BOTH', $2::text);
+
+-- name: GetTelegramUserByChat :one
+-- The user a private chat is linked to, for the bot's chat commands. A chat linked from two
+-- accounts answers for the one linked last.
+SELECT clerk_user_id
+FROM telegram_link
+WHERE chat_id = $1
+  AND revoked_at IS NULL
+ORDER BY linked_at DESC NULLS LAST
+LIMIT 1;

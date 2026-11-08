@@ -120,6 +120,24 @@ func (q *Queries) GetTelegramLink(ctx context.Context, clerkUserID string) (GetT
 	return i, err
 }
 
+const getTelegramUserByChat = `-- name: GetTelegramUserByChat :one
+SELECT clerk_user_id
+FROM telegram_link
+WHERE chat_id = $1
+  AND revoked_at IS NULL
+ORDER BY linked_at DESC NULLS LAST
+LIMIT 1
+`
+
+// The user a private chat is linked to, for the bot's chat commands. A chat linked from two
+// accounts answers for the one linked last.
+func (q *Queries) GetTelegramUserByChat(ctx context.Context, chatID *int64) (string, error) {
+	row := q.db.QueryRow(ctx, getTelegramUserByChat, chatID)
+	var clerk_user_id string
+	err := row.Scan(&clerk_user_id)
+	return clerk_user_id, err
+}
+
 const getWatchlistDirection = `-- name: GetWatchlistDirection :one
 SELECT direction, updated_at
 FROM telegram_watchlist_direction

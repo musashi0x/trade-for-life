@@ -23,6 +23,8 @@ import (
 // pre-loaded by the test setup.
 type fakeStore struct {
 	targets []DeliveryTargetRow
+	// chats is each user's active link, read by LinkedChat.
+	chats map[string]int64
 
 	// mu guards revoked; the dispatcher calls RevokeLinkForChat from its
 	// own goroutine in the Run-based tests.
@@ -41,6 +43,11 @@ func (f *fakeStore) RevokeLinkForChat(_ context.Context, userID string, chatID i
 	defer f.mu.Unlock()
 	f.revoked = append(f.revoked, DeliveryTargetRow{UserID: userID, ChatID: chatID})
 	return nil
+}
+
+func (f *fakeStore) LinkedChat(_ context.Context, userID string) (int64, bool, error) {
+	id, ok := f.chats[userID]
+	return id, ok, nil
 }
 
 // fakePrices is the PriceSource the test injects. It returns a fixed
@@ -297,6 +304,67 @@ func TestDispatcher_RevokesUnreachableChat(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDispatcher_BotEvent(t *testing.T) {
+	okBody := `{"ok":true,"result":{}}`
+	newD := func(t *testing.T, chats map[string]int64) (*Dispatcher, *miniredis.Miniredis) {
+		d, mr, cleanup := newTestDispatcher(t, &fakeStore{chats: chats}, &fakePrices{}, nil, 1000)
+		t.Cleanup(cleanup)
+		d.client = &Client{token: "fake", api: "http://telegram.test", http: &http.Client{
+			Transport: statusTransport{status: http.StatusOK, body: okBody},
+		}}
+		return d, mr
+	}
+	ev := &BotPositionEvent{UserID: "u1", EventID: "sha256:abc", Symbol: "BTCUSDT", Timeframe: "1h", Direction: "UP"}
+
+	t.Run("sends once to the linked chat", func(t *testing.T) {
+		d, mr := newD(t, map[string]int64{"u1": 111})
+		// A crossover alert for the same signal must not swallow the bot message.
+		_ = mr.Set("tfl:tg:sent:u1:"+ev.EventID, "1")
+		if out := d.handleBotEvent(t.Context(), ev); out.Sent != 1 {
+			t.Fatalf("first: %+v, want sent=1", out)
+		}
+		if out := d.handleBotEvent(t.Context(), ev); out.Sent != 0 || out.SkippedDedup != 1 {
+			t.Fatalf("repeat: %+v, want skipped_dedup=1", out)
+		}
+	})
+	t.Run("a close is not swallowed by its open", func(t *testing.T) {
+		d, _ := newD(t, map[string]int64{"u1": 111})
+		if out := d.handleBotEvent(t.Context(), ev); out.Sent != 1 {
+			t.Fatalf("open: %+v, want sent=1", out)
+		}
+		closeEv := *ev
+		closeEv.Kind, closeEv.CloseKind = BotKindClose, BotCloseStopLoss
+		if out := d.handleBotEvent(t.Context(), &closeEv); out.Sent != 1 {
+			t.Fatalf("close: %+v, want sent=1", out)
+		}
+	})
+	t.Run("skips a user with no active link", func(t *testing.T) {
+		d, _ := newD(t, nil)
+		if out := d.handleBotEvent(t.Context(), ev); out.Sent != 0 || out.SkippedRevoked != 1 {
+			t.Fatalf("unlinked: %+v, want skipped=1", out)
+		}
+	})
+	t.Run("arrives over the bot channel", func(t *testing.T) {
+		d, mr := newD(t, map[string]int64{"u1": 111})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { _ = d.Run(ctx); close(done) }()
+		defer func() { cancel(); <-done }()
+		time.Sleep(300 * time.Millisecond)
+
+		if err := NewBotPublisher(d.rdb).PublishBotPosition(ctx, *ev); err != nil {
+			t.Fatal(err)
+		}
+		key := "tfl:tg:sent:u1:bot:" + ev.EventID
+		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline) && !exists(mr, key); {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if !exists(mr, key) {
+			t.Fatal("bot event was not dispatched")
+		}
+	})
 }
 
 func TestRateLimiter_WaitsBetweenSends(t *testing.T) {

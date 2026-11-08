@@ -653,7 +653,7 @@ func TestEveryPaperCodeHasAStatus(t *testing.T) {
 		papertrade.ErrTooManyOpenOrders, papertrade.ErrOrderNotOpen, papertrade.ErrInvalidOrder,
 		papertrade.ErrWouldTriggerImmediately, papertrade.ErrWouldMatchImmediately,
 		papertrade.ErrInvalidStopPrice, papertrade.ErrInvalidTrailingDelta,
-		papertrade.ErrInvalidOCOPrices, papertrade.ErrDepositLimit,
+		papertrade.ErrInvalidOCOPrices, papertrade.ErrDepositLimit, papertrade.ErrInvalidBotConfig,
 	} {
 		if _, ok := statusByCode[sentinel.Code]; !ok {
 			t.Errorf("%s has no HTTP status in statusByCode", sentinel.Code)
@@ -667,7 +667,7 @@ func TestNewPaperCodesAre400WithTheirMessage(t *testing.T) {
 	for _, sentinel := range []*papertrade.Error{
 		papertrade.ErrWouldTriggerImmediately, papertrade.ErrWouldMatchImmediately,
 		papertrade.ErrInvalidStopPrice, papertrade.ErrInvalidTrailingDelta,
-		papertrade.ErrInvalidOCOPrices, papertrade.ErrDepositLimit,
+		papertrade.ErrInvalidOCOPrices, papertrade.ErrDepositLimit, papertrade.ErrInvalidBotConfig,
 	} {
 		t.Run(sentinel.Code, func(t *testing.T) {
 			var apiErr *httpx.APIError

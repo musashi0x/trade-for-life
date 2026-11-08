@@ -117,6 +117,7 @@ type FuturesHandlers struct {
 	cfg       FuturesConfig
 	logger    *slog.Logger
 	now       func() time.Time
+	trader    *FuturesTrader
 }
 
 // NewFutures builds FuturesHandlers.
@@ -128,7 +129,7 @@ func NewFutures(opts FuturesOptions) *FuturesHandlers {
 		opts.Now = time.Now
 	}
 	return &FuturesHandlers{store: opts.Store, prices: opts.Prices, publisher: opts.Publisher,
-		cfg: opts.Config, logger: opts.Logger, now: opts.Now}
+		cfg: opts.Config, logger: opts.Logger, now: opts.Now, trader: NewFuturesTrader(opts)}
 }
 
 // Register mounts the authenticated futures routes.
@@ -283,14 +284,11 @@ func (h *FuturesHandlers) SetLeverage(c echo.Context) error {
 	if err := decodeStrict(c, &body); err != nil {
 		return mapError(err)
 	}
-	symbol, rules, err := h.rules(c, body.Symbol)
+	symbol, maxLeverage, err := h.trader.SetLeverage(c.Request().Context(), owner, body.Symbol, body.Leverage)
 	if err != nil {
-		return err
-	}
-	if err := h.store.SetLeverage(c.Request().Context(), owner, symbol, body.Leverage, rules.Brackets.MaxLeverage()); err != nil {
 		return mapError(err)
 	}
-	return c.JSON(http.StatusOK, map[string]any{"symbol": symbol, "leverage": body.Leverage, "maxLeverage": rules.Brackets.MaxLeverage()})
+	return c.JSON(http.StatusOK, map[string]any{"symbol": symbol, "leverage": body.Leverage, "maxLeverage": maxLeverage})
 }
 
 type positionMarginRequest struct {
@@ -368,74 +366,15 @@ func (h *FuturesHandlers) PlaceOrder(c echo.Context) error {
 	if err != nil {
 		return mapError(err)
 	}
-	if clientOrderID != "" {
-		prior, found, err := h.store.FindOrder(ctx, owner, clientOrderID)
-		if err != nil {
-			return mapError(err)
-		}
-		if found {
-			return c.JSON(http.StatusOK, h.placeResponse(c, prior))
-		}
-	}
-
-	_, rules, err := h.rules(c, req.Symbol)
-	if err != nil {
-		return err
-	}
-	if err := paperfutures.ValidateOrder(req, rules.Filters); err != nil {
-		return mapError(err)
-	}
-	last, ok, err := h.freshLast(c, req.Symbol)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return mapError(papertrade.ErrPriceUnavailable)
-	}
-	mark, ok, err := h.freshMark(c, req.Symbol)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return mapError(papertrade.ErrPriceUnavailable)
-	}
-
-	res, err := h.store.PlaceOrder(ctx, owner, store.FuturesPlaceParams{
-		Request: req, ClientOrderID: clientOrderID, Fees: h.cfg.Fees, Last: last, Mark: mark,
-		DefaultLeverage: h.cfg.DefaultLeverage, MaxOpenOrders: h.cfg.MaxOpenOrders,
-	})
+	res, err := h.trader.Place(ctx, owner, req, clientOrderID)
 	if err != nil {
 		return mapError(err)
-	}
-	if res.Created {
-		h.announce(c, res)
 	}
 	status := http.StatusCreated
 	if !res.Created {
 		status = http.StatusOK
 	}
 	return c.JSON(status, h.placeResponse(c, res))
-}
-
-// announce tells the matcher what a placement changed: a newly resting order, and every
-// position its fill legs touched (a closed one with zero quantity, so the sweep drops it).
-func (h *FuturesHandlers) announce(c echo.Context, res store.FuturesOrderResult) {
-	if res.Order.Status == store.FuturesStatusNew {
-		ref := res.Order.Ref()
-		h.publish(c, paperbus.FuturesMessage{Op: paperbus.FuturesOpAddOrder, Order: &ref})
-	}
-	if res.Position != nil {
-		ref := res.Position.Ref()
-		if res.Position.ClosedAt != nil {
-			ref.Quantity = decimal.Zero
-		}
-		h.publishPosition(c, ref)
-	}
-	for _, f := range res.Fills {
-		if res.Position == nil || f.PositionID != res.Position.ID {
-			h.publishPosition(c, store.FuturesPositionRef{PositionID: f.PositionID, Symbol: f.Symbol})
-		}
-	}
 }
 
 func (h *FuturesHandlers) placeResponse(c echo.Context, res store.FuturesOrderResult) futuresPlaceResponse {
@@ -503,12 +442,10 @@ func (h *FuturesHandlers) CancelOrder(c echo.Context) error {
 	if err != nil {
 		return httpx.NotFound("order not found")
 	}
-	order, err := h.store.CancelOrder(c.Request().Context(), owner, id)
+	order, err := h.trader.Cancel(c.Request().Context(), owner, id)
 	if err != nil {
 		return mapError(err)
 	}
-	ref := order.Ref()
-	h.publish(c, paperbus.FuturesMessage{Op: paperbus.FuturesOpRemoveOrder, Order: &ref})
 	return c.JSON(http.StatusOK, toFuturesOrderDTO(order))
 }
 
@@ -756,62 +693,17 @@ func (h *FuturesHandlers) GetPremiumIndex(c echo.Context) error {
 // rules resolves a symbol for a request: safe, listed, eligible and tradable, or the
 // PAPER_FUTURES_SYMBOL_UNAVAILABLE rejection.
 func (h *FuturesHandlers) rules(c echo.Context, raw string) (string, store.FuturesSymbolRules, error) {
-	symbol := normalizeSymbol(raw)
-	unavailable := mapError(reject(paperfutures.ErrSymbolUnavailable, "symbol %q is not available for paper futures", symbol))
-	if !binance.IsSafeSymbol(symbol) {
-		return "", store.FuturesSymbolRules{}, unavailable
-	}
-	rules, err := h.store.SymbolRules(c.Request().Context(), symbol)
-	if errors.Is(err, store.ErrFuturesSymbolNotFound) {
-		return "", store.FuturesSymbolRules{}, unavailable
-	}
-	if err != nil {
-		return "", store.FuturesSymbolRules{}, mapError(err)
-	}
-	if !rules.Filters.Tradable {
-		return "", store.FuturesSymbolRules{}, unavailable
-	}
-	return symbol, rules, nil
-}
-
-func (h *FuturesHandlers) freshLast(c echo.Context, symbol string) (paperfutures.PriceSample, bool, error) {
-	s, ok, err := h.prices.GetLast(c.Request().Context(), symbol)
-	if err != nil {
-		return paperfutures.PriceSample{}, false, mapError(err)
-	}
-	if !ok || h.now().UnixMilli()-s.EventTime > h.cfg.PriceStaleAfter.Milliseconds() {
-		return paperfutures.PriceSample{}, false, nil
-	}
-	return paperfutures.PriceSample{Price: s.Price, EventTime: s.EventTime}, true, nil
+	symbol, rules, err := h.trader.Rules(c.Request().Context(), raw)
+	return symbol, rules, mapError(err)
 }
 
 func (h *FuturesHandlers) freshMark(c echo.Context, symbol string) (paperfutures.PriceSample, bool, error) {
-	m, ok, err := h.prices.GetMark(c.Request().Context(), symbol)
-	if err != nil {
-		return paperfutures.PriceSample{}, false, mapError(err)
-	}
-	if !ok || h.now().UnixMilli()-m.EventTime > h.cfg.PriceStaleAfter.Milliseconds() {
-		return paperfutures.PriceSample{}, false, nil
-	}
-	return paperfutures.PriceSample{Price: m.MarkPrice, EventTime: m.EventTime}, true, nil
+	sample, ok, err := h.trader.FreshMark(c.Request().Context(), symbol)
+	return sample, ok, mapError(err)
 }
 
 func (h *FuturesHandlers) publishPosition(c echo.Context, ref store.FuturesPositionRef) {
-	h.publish(c, paperbus.FuturesMessage{Op: paperbus.FuturesOpPosition, Position: &ref})
-}
-
-// publish announces a committed change, detached from the request's cancellation, and never
-// fails the request: the matcher's reload is the backstop.
-func (h *FuturesHandlers) publish(c echo.Context, msg paperbus.FuturesMessage) {
-	if h.publisher == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request().Context()), publishTimeout)
-	defer cancel()
-	if err := h.publisher.PublishFutures(ctx, msg); err != nil {
-		h.log(c).Warn("paper futures change not announced to the matcher; the periodic reload will catch it",
-			slog.String("op", string(msg.Op)), slog.String("error", err.Error()))
-	}
+	h.trader.publishPosition(c.Request().Context(), ref)
 }
 
 func (h *FuturesHandlers) log(c echo.Context) *slog.Logger {

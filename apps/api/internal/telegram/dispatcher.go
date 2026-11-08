@@ -35,6 +35,9 @@ type DispatcherStore interface {
 	// RevokeLinkForChat revokes the user's link only while it still
 	// points at chatID, so a re-link to another chat is left alone.
 	RevokeLinkForChat(ctx context.Context, userID string, chatID int64) error
+	// LinkedChat is the user's chat while their link is active; ok is false when they never
+	// linked or revoked.
+	LinkedChat(ctx context.Context, userID string) (chatID int64, ok bool, err error)
 }
 
 // DeliveryTargetRow is one row the dispatcher turns into a Telegram send.
@@ -133,11 +136,11 @@ type DispatchOutcome struct {
 // ctx is cancelled. The function is the entry point for the long-
 // running dispatcher binary.
 func (d *Dispatcher) Run(ctx context.Context) error {
-	sub := d.rdb.Subscribe(ctx, crossover.ChannelName)
+	sub := d.rdb.Subscribe(ctx, crossover.ChannelName, BotChannelName)
 	defer func() { _ = sub.Close() }()
 
 	ch := sub.Channel()
-	d.logger.Info("telegram.dispatcher.started", "channel", crossover.ChannelName)
+	d.logger.Info("telegram.dispatcher.started", "channels", []string{crossover.ChannelName, BotChannelName})
 
 	for {
 		select {
@@ -147,6 +150,10 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 		case msg, ok := <-ch:
 			if !ok {
 				return errors.New("redis pubsub channel closed")
+			}
+			if msg.Channel == BotChannelName {
+				d.handleBotMessage(ctx, []byte(msg.Payload))
+				continue
 			}
 			ev, err := decodeEvent([]byte(msg.Payload))
 			if err != nil {
@@ -206,64 +213,105 @@ func (d *Dispatcher) handleEvent(ctx context.Context, ev *crossover.Event) Dispa
 		d.logger.Warn("telegram.dispatch.price_lookup_failed", "symbol", ev.Symbol, "error", err.Error())
 	}
 
+	text := FormatMessage(MessageFromEvent(ev, change24h))
 	for _, target := range targets {
-		// Per-target classification happens first so the rate limiter
-		// is only consulted for sends that will actually happen.
 		// The store's join already applied opt-out and direction; the
 		// only client-side filter that remains is the dedupe check.
-		dedupKey := "tfl:tg:sent:" + target.UserID + ":" + ev.EventID
-		ok, err := d.rdb.SetNX(ctx, dedupKey, 1, 24*time.Hour).Result()
-		if err != nil {
-			d.logger.Warn("telegram.dispatch.dedup_setnx_failed", "error", err.Error())
-			out.Failed++
-			continue
-		}
-		if !ok {
-			out.SkippedDedup++
-			continue
-		}
-
-		// Apply the rate limit. The wait is in-process; the caller's
-		// context cancellation aborts the wait and we mark the event
-		// as failed. The dedupe key stays set, so a retry from a
-		// restarted dispatcher will see "skipped_dedup" rather than
-		// double-sending.
-		if err := d.waitForToken(ctx, target.ChatID); err != nil {
-			out.Failed++
-			continue
-		}
-
-		text := FormatMessage(MessageFromEvent(ev, change24h))
-		latencyStart := d.now()
-		err = d.client.SendMessage(ctx, target.ChatID, text)
-		latencyMs := time.Since(latencyStart).Milliseconds()
-		if err != nil {
-			out.Failed++
-			if IsRateLimited(err) {
-				d.logger.Warn("telegram.dispatch.retry_after",
-					"chat_id_masked", maskChat(target.ChatID),
-					"event_id", ev.EventID,
-				)
-				continue
-			}
-			d.logger.Warn("telegram.dispatch.failed",
-				"chat_id_masked", maskChat(target.ChatID),
-				"event_id", ev.EventID,
-				"error", err.Error(),
-			)
-			if errors.Is(err, ErrChatUnreachable) && d.revokeUnreachable(ctx, target, ev.EventID) {
-				out.Revoked++
-			}
-			continue
-		}
-		d.logger.Info("telegram.dispatch.sent",
-			"chat_id_masked", maskChat(target.ChatID),
-			"event_id", ev.EventID,
-			"latency_ms", latencyMs,
-		)
-		out.Sent++
+		d.send(ctx, target, "tfl:tg:sent:"+target.UserID+":"+ev.EventID, ev.EventID, text, &out)
 	}
 	return out
+}
+
+// handleBotMessage sends one signal-bot position to its owner's linked chat.
+func (d *Dispatcher) handleBotMessage(ctx context.Context, raw []byte) {
+	ev, err := decodeBotEvent(raw)
+	if err != nil {
+		d.logger.Warn("telegram.dispatcher.bad_bot_event", "error", err.Error())
+		return
+	}
+	out := d.handleBotEvent(ctx, ev)
+	d.logger.Info("telegram.dispatch.bot",
+		"event_id", ev.EventID, "symbol", ev.Symbol, "kind", ev.Kind,
+		"sent", out.Sent, "skipped_dedup", out.SkippedDedup, "skipped_unlinked", out.SkippedRevoked,
+		"failed", out.Failed, "revoked", out.Revoked,
+	)
+}
+
+func (d *Dispatcher) handleBotEvent(ctx context.Context, ev *BotPositionEvent) DispatchOutcome {
+	var out DispatchOutcome
+	chatID, ok, err := d.store.LinkedChat(ctx, ev.UserID)
+	if err != nil {
+		d.logger.Warn("telegram.dispatch.linked_chat_failed", "error", err.Error())
+		out.Failed++
+		return out
+	}
+	if !ok {
+		out.SkippedRevoked++
+		return out
+	}
+	// The bot's event id is the crossover's, so its dedupe keys need their own namespaces or a
+	// crossover alert for the same signal would swallow them, and an open its close.
+	ns := ":bot:"
+	if ev.IsClose() {
+		ns = ":bot-close:"
+	}
+	target := DeliveryTargetRow{UserID: ev.UserID, ChatID: chatID, Kind: "BOT"}
+	d.send(ctx, target, "tfl:tg:sent:"+ev.UserID+ns+ev.EventID, ev.EventID, FormatBotMessage(ev), &out)
+	return out
+}
+
+// send delivers text to one target at most once per dedupKey, under the rate limiter, and
+// counts the result into out.
+func (d *Dispatcher) send(ctx context.Context, target DeliveryTargetRow, dedupKey, eventID, text string, out *DispatchOutcome) {
+	ok, err := d.rdb.SetNX(ctx, dedupKey, 1, 24*time.Hour).Result()
+	if err != nil {
+		d.logger.Warn("telegram.dispatch.dedup_setnx_failed", "error", err.Error())
+		out.Failed++
+		return
+	}
+	if !ok {
+		out.SkippedDedup++
+		return
+	}
+
+	// Apply the rate limit. The wait is in-process; the caller's
+	// context cancellation aborts the wait and we mark the event
+	// as failed. The dedupe key stays set, so a retry from a
+	// restarted dispatcher will see "skipped_dedup" rather than
+	// double-sending.
+	if err := d.waitForToken(ctx, target.ChatID); err != nil {
+		out.Failed++
+		return
+	}
+
+	latencyStart := d.now()
+	err = d.client.SendMessage(ctx, target.ChatID, text)
+	latencyMs := time.Since(latencyStart).Milliseconds()
+	if err != nil {
+		out.Failed++
+		if IsRateLimited(err) {
+			d.logger.Warn("telegram.dispatch.retry_after",
+				"chat_id_masked", maskChat(target.ChatID),
+				"event_id", eventID,
+			)
+			return
+		}
+		d.logger.Warn("telegram.dispatch.failed",
+			"chat_id_masked", maskChat(target.ChatID),
+			"event_id", eventID,
+			"error", err.Error(),
+		)
+		if errors.Is(err, ErrChatUnreachable) && d.revokeUnreachable(ctx, target, eventID) {
+			out.Revoked++
+		}
+		return
+	}
+	d.logger.Info("telegram.dispatch.sent",
+		"chat_id_masked", maskChat(target.ChatID),
+		"event_id", eventID,
+		"latency_ms", latencyMs,
+	)
+	out.Sent++
 }
 
 // revokeUnreachable revokes a link whose chat Telegram refused with 403.

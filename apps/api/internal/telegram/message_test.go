@@ -174,3 +174,55 @@ func TestFormatChange_Sign(t *testing.T) {
 		t.Errorf("formatChange(0) = %q, want +0.0%%", got)
 	}
 }
+
+func TestFormatBotMessage(t *testing.T) {
+	ev := &BotPositionEvent{
+		Symbol: "btcusdt", Timeframe: "4h", Direction: "DOWN", Leverage: 3, Quantity: "0.004",
+		Entry: "75887.8", Stop: "77405.6", TakeProfit: "72852.3",
+	}
+	got := FormatBotMessage(ev)
+	for _, want := range []string{
+		"🤖 BOT ĐÃ MỞ VỊ THẾ SHORT — KHUNG 4H",
+		"Cặp: BTCUSDT (Perpetual, giả lập)",
+		"Đòn bẩy: 3x",
+		"Khối lượng: 0.004",
+		"Giá vào: 75,887.80",
+		"Cắt lỗ: 77,405.60",
+		"Chốt lời: 72,852.30",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+	ev.Reversed, ev.Direction = true, "UP"
+	if got := FormatBotMessage(ev); !strings.HasPrefix(got, "🤖 BOT ĐÃ ĐẢO CHIỀU SANG VỊ THẾ LONG") {
+		t.Errorf("reversal header: %q", strings.SplitN(got, "\n", 2)[0])
+	}
+}
+
+func TestFormatBotMessage_Close(t *testing.T) {
+	ev := &BotPositionEvent{
+		Kind: BotKindClose, Symbol: "BTCUSDT", Timeframe: "4h", Direction: "UP", Leverage: 3,
+		Entry: "75887.8", Exit: "78923.3", CloseKind: BotCloseTakeProfit, NetPnL: "11.92",
+		Fees: "0.3", HeldSeconds: 3*3600 + 12*60,
+	}
+	got := FormatBotMessage(ev)
+	for _, want := range []string{
+		"🎯 CHỐT LỜI — BOT ĐÃ ĐÓNG LONG (KHUNG 4H)",
+		"Giá vào: 75,887.80",
+		"Giá ra: 78,923.30",
+		"PnL ròng: +11.92 USDT (phí 0.30, chưa gồm funding)",
+		"Thời gian giữ: 3 giờ 12 phút",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+	ev.CloseKind, ev.Direction, ev.NetPnL, ev.HeldSeconds = BotCloseStopLoss, "DOWN", "-1234.5", 2*86400+5*3600
+	got = FormatBotMessage(ev)
+	for _, want := range []string{"🛑 CẮT LỖ — BOT ĐÃ ĐÓNG SHORT", "PnL ròng: -1,234.50 USDT", "Thời gian giữ: 2 ngày 5 giờ"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+}

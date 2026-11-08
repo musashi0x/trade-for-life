@@ -36,6 +36,7 @@ var statusByCode = map[string]int{
 	papertrade.ErrInvalidTrailingDelta.Code:    http.StatusBadRequest,
 	papertrade.ErrInvalidOCOPrices.Code:        http.StatusBadRequest,
 	papertrade.ErrDepositLimit.Code:            http.StatusBadRequest,
+	papertrade.ErrInvalidBotConfig.Code:        http.StatusBadRequest,
 
 	// Paper futures. All are about the request against the account's state as it is; the
 	// stale-price and not-open cases above already cover the ones that could change on retry.

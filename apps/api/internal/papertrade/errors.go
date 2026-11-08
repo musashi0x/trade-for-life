@@ -94,6 +94,12 @@ var (
 		Code:    "PAPER_DEPOSIT_LIMIT",
 		Message: "the deposit exceeds the allowed top-up",
 	}
+	// ErrInvalidBotConfig is a signal bot configuration out of bounds; the message names the
+	// field and the limit.
+	ErrInvalidBotConfig = &Error{
+		Code:    "PAPER_INVALID_BOT_CONFIG",
+		Message: "the signal bot configuration is not valid",
+	}
 )
 
 // reject builds a rejection with the sentinel's code and a specific message.

@@ -54,6 +54,18 @@ func NewTelegramStore(q dbgen.Querier) *TelegramStore {
 	return &TelegramStore{q: q}
 }
 
+// UserForChat returns the user a chat is linked to, or "" when it is linked to none.
+func (s *TelegramStore) UserForChat(ctx context.Context, chatID int64) (string, error) {
+	userID, err := s.q.GetTelegramUserByChat(ctx, &chatID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("get telegram user by chat: %w", err)
+	}
+	return userID, nil
+}
+
 // GetLink returns the user's link row or (nil, nil) if none exists. A row
 // with revoked_at non-nil is still returned so the API can report "you
 // previously linked, now revoked" to the UI.
