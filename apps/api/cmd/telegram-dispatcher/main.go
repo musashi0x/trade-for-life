@@ -256,6 +256,14 @@ func (a *telegramStoreAdapter) RevokeLinkForChat(ctx context.Context, userID str
 	return a.store.RevokeLinkForChat(ctx, userID, chatID)
 }
 
+func (a *telegramStoreAdapter) LinkedChat(ctx context.Context, userID string) (int64, bool, error) {
+	link, err := a.store.GetLink(ctx, userID)
+	if err != nil || link == nil || link.ChatID == nil || link.RevokedAt != nil {
+		return 0, false, err
+	}
+	return *link.ChatID, true, nil
+}
+
 // telegramLinkStoreAdapter wraps store.TelegramStore for the bot's
 // link consumption. It implements telegram.LinkStore.
 type telegramLinkStoreAdapter struct {

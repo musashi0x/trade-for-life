@@ -14,6 +14,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/paperfutures"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/papertrade"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/telegram"
 )
 
 var botNow = time.Date(2026, 11, 6, 8, 0, 0, 0, time.UTC)
@@ -37,6 +38,12 @@ type world struct {
 	wouldTrigger paperfutures.OrderType
 	placed       []string // clientOrderIds in placement order, replays excluded
 	leverage     map[string]int
+	notified     []telegram.BotPositionEvent
+}
+
+func (w *world) PublishBotPosition(_ context.Context, ev telegram.BotPositionEvent) error {
+	w.notified = append(w.notified, ev)
+	return nil
 }
 
 func newWorld() *world {
@@ -243,7 +250,7 @@ func (w *world) SetLeverage(_ context.Context, _, symbol string, leverage int) (
 
 func (w *world) newBot() *Bot {
 	return New(Options{
-		Store: w, Accounts: w, Trader: w, PollInterval: time.Second, MaxSignalAge: 5 * time.Minute,
+		Store: w, Accounts: w, Trader: w, Notifier: w, PollInterval: time.Second, MaxSignalAge: 5 * time.Minute,
 		Retention: time.Hour, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Now: func() time.Time { return botNow },
 	})
 }
@@ -499,6 +506,45 @@ func TestExitWouldTriggerFlattens(t *testing.T) {
 	mustDecision(t, w, sig, StatusFailed, ReasonExitWouldTrigger)
 	if w.openPosition("ETHUSDT") != -1 || len(w.openOrders("ETHUSDT")) != 0 {
 		t.Fatal("the position or its stop survived a refused take-profit")
+	}
+}
+
+func TestNotifiesOnlyOpenedPositions(t *testing.T) {
+	w := newWorld()
+	up := w.signal(DirectionUp)
+	bot := w.newBot()
+	bot.Tick(context.Background())
+	if len(w.notified) != 1 {
+		t.Fatalf("after open: %d notifications, want 1", len(w.notified))
+	}
+	want := telegram.BotPositionEvent{
+		UserID: owner, EventID: up.EventID, Symbol: "ETHUSDT", Timeframe: "4h", Direction: DirectionUp,
+		Leverage: 3, Quantity: "0.15", Entry: "2000", Stop: "1960", TakeProfit: "2080",
+	}
+	if w.notified[0] != want {
+		t.Errorf("event = %+v, want %+v", w.notified[0], want)
+	}
+
+	w.signal(DirectionUp) // holds
+	bot.Tick(context.Background())
+	w.cursor = 0 // replay: decisions exist, nothing new
+	bot.Tick(context.Background())
+	if len(w.notified) != 1 {
+		t.Fatalf("after hold and replay: %d notifications, want 1", len(w.notified))
+	}
+
+	w.signal(DirectionDown)
+	bot.Tick(context.Background())
+	if len(w.notified) != 2 || !w.notified[1].Reversed || w.notified[1].Direction != DirectionDown {
+		t.Fatalf("after reversal: %+v, want a second, reversed DOWN event", w.notified)
+	}
+
+	flat := newWorld()
+	flat.wouldTrigger = paperfutures.TypeTakeProfitMarket
+	flat.signal(DirectionUp)
+	flat.newBot().Tick(context.Background())
+	if len(flat.notified) != 0 {
+		t.Errorf("a flattened position was announced: %+v", flat.notified)
 	}
 }
 

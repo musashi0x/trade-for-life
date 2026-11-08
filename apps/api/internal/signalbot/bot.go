@@ -13,6 +13,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/paperfutures"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/papertrade"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/telegram"
 )
 
 // errExitNotLive is a stop-loss or take-profit whose clientOrderId was used before and is no
@@ -58,11 +59,18 @@ type Trader interface {
 	SetLeverage(ctx context.Context, owner, symbol string, leverage int) (string, int, error)
 }
 
+// Notifier announces a position the bot opened (telegram.BotPublisher).
+type Notifier interface {
+	PublishBotPosition(ctx context.Context, ev telegram.BotPositionEvent) error
+}
+
 // Options configures a Bot.
 type Options struct {
-	Store        Store
-	Accounts     Accounts
-	Trader       Trader
+	Store    Store
+	Accounts Accounts
+	Trader   Trader
+	// Notifier is optional; nil announces nothing.
+	Notifier     Notifier
 	PollInterval time.Duration
 	MaxSignalAge time.Duration
 	Retention    time.Duration
@@ -75,6 +83,7 @@ type Bot struct {
 	store    Store
 	accounts Accounts
 	trader   Trader
+	notifier Notifier
 	poll     time.Duration
 	maxAge   time.Duration
 	keep     time.Duration
@@ -92,7 +101,7 @@ func New(opts Options) *Bot {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	return &Bot{store: opts.Store, accounts: opts.Accounts, trader: opts.Trader, poll: opts.PollInterval,
+	return &Bot{store: opts.Store, accounts: opts.Accounts, trader: opts.Trader, notifier: opts.Notifier, poll: opts.PollInterval,
 		maxAge: opts.MaxSignalAge, keep: opts.Retention, log: opts.Logger, now: opts.Now,
 		deadExits: map[string]bool{}}
 }
@@ -220,8 +229,29 @@ func (b *Bot) handleSignal(ctx context.Context, sig store.MarketSignal, c *cycle
 		case StatusFailed:
 			c.failed++
 		}
+		if pos != nil && (dec.Status == StatusOpened || dec.Status == StatusReversed) {
+			b.notify(ctx, bot, dec, *pos)
+		}
 	}
 	return nil
+}
+
+// notify announces an opened position. A failure is only logged: returning it would hold
+// the cursor and retry a signal whose trade is already done.
+func (b *Bot) notify(ctx context.Context, bot store.SignalBotConfig, dec store.SignalBotDecision, pos store.FuturesPosition) {
+	if b.notifier == nil {
+		return
+	}
+	err := b.notifier.PublishBotPosition(ctx, telegram.BotPositionEvent{
+		UserID: dec.ClerkUserID, EventID: dec.EventID, Symbol: pos.Symbol, Timeframe: dec.Timeframe,
+		Direction: dec.Direction, Reversed: dec.Status == StatusReversed, Leverage: bot.Leverage,
+		Quantity: pos.Quantity.String(), Entry: dec.EntryPrice.Decimal.String(),
+		Stop: dec.StopPrice.Decimal.String(), TakeProfit: dec.TakeProfitPrice.Decimal.String(),
+	})
+	if err != nil {
+		b.log.Warn("signalbot notify failed", slog.String("owner", dec.ClerkUserID),
+			slog.String("event_id", dec.EventID), slog.String("error", err.Error()))
+	}
 }
 
 // holding is what one user holds, split into the bot's and the user's own.

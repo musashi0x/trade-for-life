@@ -41,6 +41,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/signalbot"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/signaldetect"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/telegram"
 )
 
 const serviceName = "worker"
@@ -369,6 +370,8 @@ func run() error {
 					Config:    paperapi.FuturesConfigFrom(cfg),
 					Logger:    logger,
 				}),
+				// Published whatever TELEGRAM_ENABLED says: with no dispatcher subscribed it is a no-op.
+				Notifier:     telegram.NewBotPublisher(redis.Client),
 				PollInterval: cfg.SignalBotPollInterval,
 				MaxSignalAge: cfg.SignalBotMaxSignalAge,
 				Retention:    cfg.SignalRetention,
