@@ -234,6 +234,34 @@ func (s *SignalBotStore) CrossoversAfter(ctx context.Context, after int64, limit
 	return out, nil
 }
 
+// CrossoversBetween returns the confirmed crossovers of one timeframe whose confirmation
+// candle opened in [from, until), ordered by that time and then seq.
+func (s *SignalBotStore) CrossoversBetween(ctx context.Context, timeframe string, from, until time.Time) ([]MarketSignal, error) {
+	rows, err := s.queries.ListCrossoversBetween(ctx, dbgen.ListCrossoversBetweenParams{
+		Timeframe: timeframe,
+		FromTime:  pgtype.Timestamptz{Time: from, Valid: true},
+		UntilTime: pgtype.Timestamptz{Time: until, Valid: true},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list %s crossovers between %s and %s: %w", timeframe, from, until, err)
+	}
+	out := make([]MarketSignal, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, marketSignalFromRow(r))
+	}
+	return out, nil
+}
+
+// OldestCrossover is the confirmation candle open time of the oldest stored crossover of the
+// timeframe; false when none is stored.
+func (s *SignalBotStore) OldestCrossover(ctx context.Context, timeframe string) (time.Time, bool, error) {
+	t, err := s.queries.OldestCrossoverTime(ctx, timeframe)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("oldest %s crossover: %w", timeframe, err)
+	}
+	return t.Time, t.Valid, nil
+}
+
 // PruneDecisions deletes decisions created before olderThan, in batches, and returns how
 // many it removed.
 func (s *SignalBotStore) PruneDecisions(ctx context.Context, olderThan time.Time) (int64, error) {

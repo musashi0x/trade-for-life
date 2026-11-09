@@ -15,6 +15,8 @@ import type {
   PaperFuturesRules,
   PaperTransferRequest,
   PaperTransferResponse,
+  SignalBotBacktestRequest,
+  SignalBotBacktestResult,
   SignalBotConfig,
   SignalBotConfigRequest,
   SignalBotDecisionsResponse,
@@ -191,6 +193,11 @@ export class PaperFuturesClient {
   /** `GET /v1/paper/bot/trades`: closed bot positions with their net PnL, and a summary. */
   listBotTrades(): Promise<SignalBotTradesResponse> {
     return this.request('/v1/paper/bot/trades');
+  }
+
+  /** `POST /v1/paper/bot/backtest`: what a configuration would have earned on stored signals. Writes nothing. */
+  backtestBot(body: SignalBotBacktestRequest): Promise<SignalBotBacktestResult> {
+    return this.request('/v1/paper/bot/backtest', { method: 'POST', body: JSON.stringify(body) });
   }
 
   /** `GET /v1/futures/premiumIndex?symbol=` (public): mark, index, funding, last price. */

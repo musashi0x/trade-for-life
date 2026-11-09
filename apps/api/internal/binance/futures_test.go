@@ -394,3 +394,36 @@ func TestFuturesFetchKlinesUsesTheFapiPath(t *testing.T) {
 		t.Errorf("candles = %+v, want the one closed candle", candles)
 	}
 }
+
+func TestFuturesFetchMarkKlinesSendsTheRange(t *testing.T) {
+	const quarter = int64(15 * 60 * 1000)
+	now := time.UnixMilli(1_700_000_000_000)
+	var gotPath, gotQuery string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotQuery = r.URL.Path, r.URL.RawQuery
+		open := now.UnixMilli() - 2*quarter
+		// Mark-price rows carry "0" volumes; the second candle is still forming.
+		_, _ = fmt.Fprintf(w, `[[%d,"100.5","101","100","100.75","0",%d,"0",900,"0","0","0"],`+
+			`[%d,"100.75","100.9","100.6","100.8","0",%d,"0",900,"0","0","0"]]`,
+			open, open+quarter-1, open+quarter*2, open+quarter*3-1)
+	}))
+	t.Cleanup(server.Close)
+
+	client := binance.NewFuturesClient(binance.ClientOptions{
+		BaseURL: server.URL,
+		Now:     func() time.Time { return now },
+	})
+	candles, err := client.FetchMarkKlines(context.Background(), "ETHUSDT", "15m", 1000, 2000, 499)
+	if err != nil {
+		t.Fatalf("FetchMarkKlines: %v", err)
+	}
+	if gotPath != "/fapi/v1/markPriceKlines" {
+		t.Errorf("path = %q, want /fapi/v1/markPriceKlines", gotPath)
+	}
+	if gotQuery != "endTime=2000&interval=15m&limit=499&startTime=1000&symbol=ETHUSDT" {
+		t.Errorf("query = %q", gotQuery)
+	}
+	if len(candles) != 1 || candles[0].Low != 100 || candles[0].Close != 100.75 {
+		t.Errorf("candles = %+v, want the one closed candle", candles)
+	}
+}

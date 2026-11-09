@@ -18,6 +18,7 @@ import { botUnrealized } from '@/lib/futures/pnl';
 import { formatClock } from '@/lib/trade/display';
 import { TradeField } from '@/components/trade/TradeField';
 import { Select, type SelectOption } from '@/components/ui/Select';
+import { BotBacktest } from './BotBacktest';
 
 const TIMEFRAME_OPTIONS: readonly SelectOption<SignalBotConfig['timeframe']>[] = [
   { value: '1h', label: '1h' },
@@ -278,6 +279,19 @@ export function BotPanel({
           </tbody>
         </table>
       )}
+
+      <BotBacktest
+        client={client}
+        reasonText={BOT_REASON_TEXT}
+        settings={{
+          timeframe: draft.timeframe,
+          marginUsdt: draft.marginUsdt,
+          leverage: Number(draft.leverage),
+          maxPositions: Number(draft.maxPositions),
+          stopLossPct: draft.stopLossPct,
+          takeProfitPct: draft.takeProfitPct,
+        }}
+      />
 
       {trades && trades.trades.length > 0 && (
         <table className={TABLE}>

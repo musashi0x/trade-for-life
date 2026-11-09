@@ -184,6 +184,57 @@ func (q *Queries) ListCrossoverSignalsAfter(ctx context.Context, arg ListCrossov
 	return items, nil
 }
 
+const listCrossoversBetween = `-- name: ListCrossoversBetween :many
+SELECT seq, event_id, kind, symbol, timeframe, direction, price, ema_fast, ema_slow, candle_open_time, cross_open_time, detected_at, catch_up, created_at, details FROM market_signals
+WHERE kind = 'CROSSOVER_CONFIRMED' AND timeframe = $1
+  AND candle_open_time >= $2 AND candle_open_time < $3
+ORDER BY candle_open_time, seq
+`
+
+type ListCrossoversBetweenParams struct {
+	Timeframe string
+	FromTime  pgtype.Timestamptz
+	UntilTime pgtype.Timestamptz
+}
+
+// Confirmed crossovers of one timeframe whose confirmation candle opened in [from, until),
+// in the order a backtest replays them.
+func (q *Queries) ListCrossoversBetween(ctx context.Context, arg ListCrossoversBetweenParams) ([]MarketSignal, error) {
+	rows, err := q.db.Query(ctx, listCrossoversBetween, arg.Timeframe, arg.FromTime, arg.UntilTime)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []MarketSignal{}
+	for rows.Next() {
+		var i MarketSignal
+		if err := rows.Scan(
+			&i.Seq,
+			&i.EventID,
+			&i.Kind,
+			&i.Symbol,
+			&i.Timeframe,
+			&i.Direction,
+			&i.Price,
+			&i.EmaFast,
+			&i.EmaSlow,
+			&i.CandleOpenTime,
+			&i.CrossOpenTime,
+			&i.DetectedAt,
+			&i.CatchUp,
+			&i.CreatedAt,
+			&i.Details,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listEnabledSignalBots = `-- name: ListEnabledSignalBots :many
 SELECT clerk_user_id, enabled, timeframe, margin_usdt, leverage, max_positions, stop_loss_pct, take_profit_pct, updated_at FROM signal_bot_config WHERE enabled ORDER BY clerk_user_id
 `
@@ -545,6 +596,19 @@ type MarkSignalBotCloseNotifiedParams struct {
 func (q *Queries) MarkSignalBotCloseNotified(ctx context.Context, arg MarkSignalBotCloseNotifiedParams) error {
 	_, err := q.db.Exec(ctx, markSignalBotCloseNotified, arg.ClerkUserID, arg.EventID)
 	return err
+}
+
+const oldestCrossoverTime = `-- name: OldestCrossoverTime :one
+SELECT MIN(candle_open_time)::TIMESTAMPTZ FROM market_signals
+WHERE kind = 'CROSSOVER_CONFIRMED' AND timeframe = $1
+`
+
+// The oldest stored confirmation candle of one timeframe's crossovers, NULL when none.
+func (q *Queries) OldestCrossoverTime(ctx context.Context, timeframe string) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, oldestCrossoverTime, timeframe)
+	var column_1 pgtype.Timestamptz
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const signalBotDecisionExists = `-- name: SignalBotDecisionExists :one

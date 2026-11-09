@@ -154,3 +154,16 @@ WHERE d.clerk_user_id = sqlc.arg(clerk_user_id)
   AND d.status IN ('OPENED', 'REVERSED')
   AND p.close_reason <> 'RESET'
 ORDER BY p.closed_at DESC;
+
+-- Confirmed crossovers of one timeframe whose confirmation candle opened in [from, until),
+-- in the order a backtest replays them.
+-- name: ListCrossoversBetween :many
+SELECT * FROM market_signals
+WHERE kind = 'CROSSOVER_CONFIRMED' AND timeframe = sqlc.arg(timeframe)
+  AND candle_open_time >= sqlc.arg(from_time) AND candle_open_time < sqlc.arg(until_time)
+ORDER BY candle_open_time, seq;
+
+-- The oldest stored confirmation candle of one timeframe's crossovers, NULL when none.
+-- name: OldestCrossoverTime :one
+SELECT MIN(candle_open_time)::TIMESTAMPTZ FROM market_signals
+WHERE kind = 'CROSSOVER_CONFIRMED' AND timeframe = sqlc.arg(timeframe);

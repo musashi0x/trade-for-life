@@ -119,6 +119,24 @@ func (f *FuturesClient) FetchKlines(ctx context.Context, symbol string, timefram
 	return ParseKlines(raw, f.client.now().UnixMilli())
 }
 
+// FetchMarkKlines returns the closed mark-price candles of a perpetual that open in
+// [startMs, endMs], oldest first, at most limit of them. The rows have kline shape with zero
+// volumes; weight follows the klines tiers.
+func (f *FuturesClient) FetchMarkKlines(ctx context.Context, symbol, interval string, startMs, endMs int64, limit int) ([]indicators.Candle, error) {
+	query := url.Values{}
+	query.Set("symbol", symbol)
+	query.Set("interval", interval)
+	query.Set("startTime", strconv.FormatInt(startMs, 10))
+	query.Set("endTime", strconv.FormatInt(endMs, 10))
+	query.Set("limit", strconv.Itoa(limit))
+
+	var raw []RawKline
+	if err := f.client.request(ctx, "/fapi/v1/markPriceKlines?"+query.Encode(), FuturesKlineWeight(limit), &raw); err != nil {
+		return nil, err
+	}
+	return ParseKlines(raw, f.client.now().UnixMilli())
+}
+
 // FetchExchangeInfo returns the raw futures listing.
 func (f *FuturesClient) FetchExchangeInfo(ctx context.Context) ([]RawFuturesSymbol, error) {
 	var payload struct {

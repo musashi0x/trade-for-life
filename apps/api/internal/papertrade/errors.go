@@ -100,6 +100,12 @@ var (
 		Code:    "PAPER_INVALID_BOT_CONFIG",
 		Message: "the signal bot configuration is not valid",
 	}
+	// ErrBacktestBusy is a backtest that cannot run now: the caller has one running, or its
+	// history is still being fetched. Retrying later succeeds.
+	ErrBacktestBusy = &Error{
+		Code:    "PAPER_BACKTEST_BUSY",
+		Message: "the backtest cannot run right now; try again in a minute",
+	}
 )
 
 // reject builds a rejection with the sentinel's code and a specific message.
