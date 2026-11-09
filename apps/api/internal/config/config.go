@@ -147,9 +147,12 @@ const (
 // Config is the fully validated configuration for either binary.
 type Config struct {
 	// Service names the running binary in every log line.
-	Service     string
-	Env         Environment
-	Port        int
+	Service string
+	Env     Environment
+	Port    int
+	// MetricsAddr is the Prometheus listener (e.g. ":9100"); empty turns it off. Off by
+	// default because api and worker share one host in local development.
+	MetricsAddr string
 	LogLevel    slog.Level
 	DatabaseURL string
 	RedisURL    string
@@ -462,6 +465,8 @@ func Load(service string) (*Config, error) {
 	default:
 		cfg.Port = port
 	}
+
+	cfg.MetricsAddr = os.Getenv("METRICS_ADDR")
 
 	levelRaw := getenvDefault("LOG_LEVEL", "info")
 	level, err := parseLevel(levelRaw)

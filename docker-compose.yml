@@ -50,5 +50,70 @@ services:
       timeout: 3s
       retries: 15
 
+  # ---- Local Grafana (opt-in): docker compose --profile observability up -d ----
+  # Grafana http://localhost:3300 (no login). Prometheus scrapes `go run` api/worker started
+  # with METRICS_ADDR=:9100 and :9101. To also see logs, run deploy/compose.yml locally with
+  # its GRAFANA_CLOUD_* vars pointed here (deploy/README.md step 10, "Local Grafana").
+  loki:
+    image: grafana/loki:3.6.20
+    container_name: tfl-loki
+    profiles: [observability]
+    ports:
+      - '127.0.0.1:3100:3100'
+
+  prometheus:
+    image: prom/prometheus:v3.15.1
+    container_name: tfl-prometheus
+    profiles: [observability]
+    command: ['--config.file=/etc/prometheus/prometheus.yml', '--web.enable-remote-write-receiver']
+    configs:
+      - source: prometheus
+        target: /etc/prometheus/prometheus.yml
+    ports:
+      - '127.0.0.1:9090:9090'
+
+  grafana:
+    image: grafana/grafana:13.0.11
+    container_name: tfl-grafana
+    profiles: [observability]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: 'true'
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: 'true'
+    configs:
+      - source: grafana-datasources
+        target: /etc/grafana/provisioning/datasources/local.yml
+      - source: grafana-dashboards
+        target: /etc/grafana/provisioning/dashboards/local.yml
+    volumes:
+      # The same JSON imports into Grafana Cloud (deploy/README.md step 10).
+      - ./deploy/grafana:/var/lib/grafana/dashboards:ro
+    ports:
+      - '127.0.0.1:3300:3000'
+    depends_on: [loki, prometheus]
+
+configs:
+  prometheus:
+    content: |
+      scrape_configs:
+        - job_name: tfl-dev
+          scrape_interval: 15s
+          static_configs:
+            - targets: ['host.docker.internal:9100']
+              labels: {service: api}
+            - targets: ['host.docker.internal:9101']
+              labels: {service: worker}
+  grafana-datasources:
+    content: |
+      apiVersion: 1
+      datasources:
+        - {name: Prometheus, type: prometheus, uid: prometheus, url: 'http://prometheus:9090', isDefault: true}
+        - {name: Loki, type: loki, uid: loki, url: 'http://loki:3100'}
+  grafana-dashboards:
+    content: |
+      apiVersion: 1
+      providers:
+        - {name: tfl, type: file, options: {path: /var/lib/grafana/dashboards}}
+
 volumes:
   tfl-postgres-data:

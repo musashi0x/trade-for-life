@@ -1,0 +1,82 @@
+// Grafana Alloy: ships this stack's logs and metrics to Grafana Cloud. See deploy/README.md
+// step 10. Credentials come from the alloy service's environment in compose.yml.
+
+// ---- Logs: every container in the `tfl` compose project, read through the Docker API ----
+
+discovery.docker "tfl" {
+  host = "unix:///var/run/docker.sock"
+  // Default is 60s, which hides a freshly deployed container's first minute.
+  refresh_interval = "10s"
+
+  // Only this project: the host also runs other apps' containers.
+  filter {
+    name   = "label"
+    values = ["com.docker.compose.project=tfl"]
+  }
+}
+
+discovery.relabel "tfl" {
+  targets = []
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+}
+
+loki.source.docker "tfl" {
+  host          = "unix:///var/run/docker.sock"
+  targets       = discovery.docker.tfl.targets
+  labels        = {"app" = "tfl"}
+  relabel_rules = discovery.relabel.tfl.rules
+  forward_to    = [loki.process.tfl.receiver]
+}
+
+// The Go services log single-line slog JSON. Only `level` becomes a label (a handful of
+// values); everything else stays in the line and is queried with `| json`.
+loki.process "tfl" {
+  stage.json {
+    expressions = {level = "level"}
+  }
+
+  stage.labels {
+    values = {level = ""}
+  }
+
+  forward_to = [loki.write.grafana_cloud.receiver]
+}
+
+loki.write "grafana_cloud" {
+  endpoint {
+    url = sys.env("GRAFANA_CLOUD_LOKI_URL")
+
+    basic_auth {
+      username = sys.env("GRAFANA_CLOUD_LOKI_USER")
+      password = sys.env("GRAFANA_CLOUD_API_TOKEN")
+    }
+  }
+}
+
+// ---- Metrics: the api and worker /metrics listeners (METRICS_ADDR) ----
+
+prometheus.scrape "tfl" {
+  targets = [
+    {"__address__" = "api:9100", "service" = "api"},
+    {"__address__" = "worker:9100", "service" = "worker"},
+  ]
+  job_name = "tfl"
+  // Free-tier usage is counted per sample; a faster scrape multiplies it.
+  scrape_interval = "60s"
+  forward_to      = [prometheus.remote_write.grafana_cloud.receiver]
+}
+
+prometheus.remote_write "grafana_cloud" {
+  endpoint {
+    url = sys.env("GRAFANA_CLOUD_PROM_URL")
+
+    basic_auth {
+      username = sys.env("GRAFANA_CLOUD_PROM_USER")
+      password = sys.env("GRAFANA_CLOUD_API_TOKEN")
+    }
+  }
+}

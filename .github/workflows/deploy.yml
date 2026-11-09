@@ -111,7 +111,7 @@ jobs:
         run: |
           sha=${{ steps.version.outputs.sha }}
           docker save tfl-api:latest "tfl-api:$sha" tfl-web:latest "tfl-web:$sha" | gzip | ssh vps 'gunzip | docker load'
-          scp deploy/compose.yml deploy/Caddyfile "vps:$DEPLOY_DIR/deploy/"
+          scp deploy/compose.yml deploy/Caddyfile deploy/config.alloy "vps:$DEPLOY_DIR/deploy/"
 
       # migrate runs first; a failed migration fails `up` and so the job.
       - name: Restart
