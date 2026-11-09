@@ -47,7 +47,7 @@ func (q *Queries) DeleteSignalBotDecisionsOlderThan(ctx context.Context, arg Del
 
 const getSignalBotConfig = `-- name: GetSignalBotConfig :one
 
-SELECT clerk_user_id, enabled, timeframe, margin_usdt, leverage, max_positions, stop_loss_pct, take_profit_pct, updated_at FROM signal_bot_config WHERE clerk_user_id = $1
+SELECT clerk_user_id, enabled, timeframe, margin_usdt, leverage, max_positions, stop_loss_pct, take_profit_pct, updated_at, direction, symbol_scope, on_opposite FROM signal_bot_config WHERE clerk_user_id = $1
 `
 
 // Signal bot: configuration, decisions and the worker's cursor over market_signals.
@@ -64,6 +64,9 @@ func (q *Queries) GetSignalBotConfig(ctx context.Context, clerkUserID string) (S
 		&i.StopLossPct,
 		&i.TakeProfitPct,
 		&i.UpdatedAt,
+		&i.Direction,
+		&i.SymbolScope,
+		&i.OnOpposite,
 	)
 	return i, err
 }
@@ -236,7 +239,7 @@ func (q *Queries) ListCrossoversBetween(ctx context.Context, arg ListCrossoversB
 }
 
 const listEnabledSignalBots = `-- name: ListEnabledSignalBots :many
-SELECT clerk_user_id, enabled, timeframe, margin_usdt, leverage, max_positions, stop_loss_pct, take_profit_pct, updated_at FROM signal_bot_config WHERE enabled ORDER BY clerk_user_id
+SELECT clerk_user_id, enabled, timeframe, margin_usdt, leverage, max_positions, stop_loss_pct, take_profit_pct, updated_at, direction, symbol_scope, on_opposite FROM signal_bot_config WHERE enabled ORDER BY clerk_user_id
 `
 
 // Every enabled bot, for the reconcile sweep.
@@ -259,6 +262,9 @@ func (q *Queries) ListEnabledSignalBots(ctx context.Context) ([]SignalBotConfig,
 			&i.StopLossPct,
 			&i.TakeProfitPct,
 			&i.UpdatedAt,
+			&i.Direction,
+			&i.SymbolScope,
+			&i.OnOpposite,
 		); err != nil {
 			return nil, err
 		}
@@ -538,23 +544,25 @@ func (q *Queries) ListSignalBotTrades(ctx context.Context, clerkUserID string) (
 }
 
 const listSignalBotsForSignal = `-- name: ListSignalBotsForSignal :many
-SELECT DISTINCT c.clerk_user_id, c.enabled, c.timeframe, c.margin_usdt, c.leverage, c.max_positions, c.stop_loss_pct, c.take_profit_pct, c.updated_at
+SELECT c.clerk_user_id, c.enabled, c.timeframe, c.margin_usdt, c.leverage, c.max_positions, c.stop_loss_pct, c.take_profit_pct, c.updated_at, c.direction, c.symbol_scope, c.on_opposite
 FROM signal_bot_config c
-JOIN watchlists w
-  ON w.clerk_user_id = c.clerk_user_id
- AND w.symbol        = $1
-WHERE c.enabled AND c.timeframe = $2
+WHERE c.enabled AND c.timeframe = $1
+  AND (c.symbol_scope = 'ALL' OR EXISTS (
+      SELECT 1 FROM watchlists w WHERE w.clerk_user_id = c.clerk_user_id AND w.symbol = $2
+  ))
 ORDER BY c.clerk_user_id
 `
 
 type ListSignalBotsForSignalParams struct {
-	Symbol    string
 	Timeframe string
+	Symbol    string
 }
 
-// The users one signal applies to: bot enabled, same timeframe, symbol on their watchlist.
+// The users one signal applies to: bot enabled, same timeframe, and the symbol on their
+// watchlist unless the bot follows every symbol. The direction filter is applied later: an
+// unwanted direction must still reach a bot holding the opposite position.
 func (q *Queries) ListSignalBotsForSignal(ctx context.Context, arg ListSignalBotsForSignalParams) ([]SignalBotConfig, error) {
-	rows, err := q.db.Query(ctx, listSignalBotsForSignal, arg.Symbol, arg.Timeframe)
+	rows, err := q.db.Query(ctx, listSignalBotsForSignal, arg.Timeframe, arg.Symbol)
 	if err != nil {
 		return nil, err
 	}
@@ -572,6 +580,9 @@ func (q *Queries) ListSignalBotsForSignal(ctx context.Context, arg ListSignalBot
 			&i.StopLossPct,
 			&i.TakeProfitPct,
 			&i.UpdatedAt,
+			&i.Direction,
+			&i.SymbolScope,
+			&i.OnOpposite,
 		); err != nil {
 			return nil, err
 		}
@@ -662,8 +673,9 @@ func (q *Queries) UpdateSignalBotDecisionOutcome(ctx context.Context, arg Update
 
 const upsertSignalBotConfig = `-- name: UpsertSignalBotConfig :one
 INSERT INTO signal_bot_config (
-    clerk_user_id, enabled, timeframe, margin_usdt, leverage, max_positions, stop_loss_pct, take_profit_pct
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+    clerk_user_id, enabled, timeframe, margin_usdt, leverage, max_positions, stop_loss_pct, take_profit_pct,
+    direction, symbol_scope, on_opposite
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 ON CONFLICT (clerk_user_id) DO UPDATE
     SET enabled         = EXCLUDED.enabled,
         timeframe       = EXCLUDED.timeframe,
@@ -672,8 +684,11 @@ ON CONFLICT (clerk_user_id) DO UPDATE
         max_positions   = EXCLUDED.max_positions,
         stop_loss_pct   = EXCLUDED.stop_loss_pct,
         take_profit_pct = EXCLUDED.take_profit_pct,
+        direction       = EXCLUDED.direction,
+        symbol_scope    = EXCLUDED.symbol_scope,
+        on_opposite     = EXCLUDED.on_opposite,
         updated_at      = NOW()
-RETURNING clerk_user_id, enabled, timeframe, margin_usdt, leverage, max_positions, stop_loss_pct, take_profit_pct, updated_at
+RETURNING clerk_user_id, enabled, timeframe, margin_usdt, leverage, max_positions, stop_loss_pct, take_profit_pct, updated_at, direction, symbol_scope, on_opposite
 `
 
 type UpsertSignalBotConfigParams struct {
@@ -685,6 +700,9 @@ type UpsertSignalBotConfigParams struct {
 	MaxPositions  int32
 	StopLossPct   decimal.Decimal
 	TakeProfitPct decimal.Decimal
+	Direction     string
+	SymbolScope   string
+	OnOpposite    string
 }
 
 func (q *Queries) UpsertSignalBotConfig(ctx context.Context, arg UpsertSignalBotConfigParams) (SignalBotConfig, error) {
@@ -697,6 +715,9 @@ func (q *Queries) UpsertSignalBotConfig(ctx context.Context, arg UpsertSignalBot
 		arg.MaxPositions,
 		arg.StopLossPct,
 		arg.TakeProfitPct,
+		arg.Direction,
+		arg.SymbolScope,
+		arg.OnOpposite,
 	)
 	var i SignalBotConfig
 	err := row.Scan(
@@ -709,6 +730,9 @@ func (q *Queries) UpsertSignalBotConfig(ctx context.Context, arg UpsertSignalBot
 		&i.StopLossPct,
 		&i.TakeProfitPct,
 		&i.UpdatedAt,
+		&i.Direction,
+		&i.SymbolScope,
+		&i.OnOpposite,
 	)
 	return i, err
 }

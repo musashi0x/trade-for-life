@@ -111,7 +111,7 @@ func New(opts Options) *Bot {
 
 // cycle counts one tick's work for the summary line.
 type cycle struct {
-	signals, opened, reversed, skipped, failed, orphans, repaired, closes, errors int
+	signals, opened, reversed, closed, skipped, failed, orphans, repaired, closes, errors int
 }
 
 // Run ticks until ctx is cancelled. An error inside a tick is logged and retried on the next
@@ -146,7 +146,7 @@ func (b *Bot) Tick(ctx context.Context) {
 			return
 		}
 		b.log.Info("signalbot.cycle",
-			slog.Int("signals", c.signals), slog.Int("opened", c.opened), slog.Int("reversed", c.reversed),
+			slog.Int("signals", c.signals), slog.Int("opened", c.opened), slog.Int("reversed", c.reversed), slog.Int("closed", c.closed),
 			slog.Int("skipped", c.skipped), slog.Int("failed", c.failed), slog.Int("orphans_cancelled", c.orphans),
 			slog.Int("exits_repaired", c.repaired), slog.Int("closes_notified", c.closes), slog.Int("errors", c.errors))
 	}()
@@ -230,6 +230,8 @@ func (b *Bot) handleSignal(ctx context.Context, sig store.MarketSignal, c *cycle
 			c.opened++
 		case StatusReversed:
 			c.reversed++
+		case StatusClosed:
+			c.closed++
 		case StatusSkipped:
 			c.skipped++
 		case StatusFailed:
@@ -321,6 +323,8 @@ func CloseKind(cl store.SignalBotClose) string {
 		return telegram.BotCloseTakeProfit
 	case LegClose:
 		return telegram.BotCloseReversed
+	case LegCloseOnly:
+		return telegram.BotCloseSignal
 	}
 	return telegram.BotCloseManual
 }
@@ -425,6 +429,13 @@ func (b *Bot) decide(
 		}
 		return b.afterEntry(ctx, bot, dec, prior, reversed)
 	}
+	// Likewise a close-only that was placed before a crash: the position is already gone, and
+	// deciding again would open one.
+	if _, closed, err := b.trader.Find(ctx, bot.ClerkUserID, OrderID(sig.EventID, LegCloseOnly)); err != nil {
+		return dec, nil, err
+	} else if closed {
+		return b.closedOnly(ctx, bot.ClerkUserID, dec, nil)
+	}
 
 	if sig.CatchUp || b.now().Sub(sig.DetectedAt) > b.maxAge {
 		return skip(ReasonStaleSignal, "")
@@ -436,9 +447,22 @@ func (b *Bot) decide(
 	if err != nil {
 		return dec, nil, err
 	}
-	action, reason := Decide(sig.Direction, h.symbolState(sig.Symbol))
+	action, reason := Decide(sig.Direction, h.symbolState(sig.Symbol), ConfigFromStore(bot))
 	if action == ActionSkip || action == ActionHold {
 		return skip(reason, "")
+	}
+	if action == ActionClose {
+		pos, _ := h.position(sig.Symbol)
+		if _, err := b.trader.Place(ctx, bot.ClerkUserID, paperfutures.OrderRequest{
+			Symbol: pos.Symbol, Side: paperfutures.ClosePositionSide(pos.Engine()), Type: paperfutures.TypeMarket,
+			Quantity: pos.Quantity, ReduceOnly: true,
+		}, OrderID(sig.EventID, LegCloseOnly)); err != nil {
+			if r, ok := rejection(err); ok {
+				return fail(ReasonRejected, "closing the "+string(pos.Side)+" position: "+r.Message)
+			}
+			return dec, nil, err
+		}
+		return b.closedOnly(ctx, bot.ClerkUserID, dec, h.botOrders(pos.Symbol))
 	}
 
 	symbol, rules, err := b.trader.Rules(ctx, sig.Symbol)
@@ -508,6 +532,18 @@ func (b *Bot) decide(
 		return dec, nil, err
 	}
 	return b.afterEntry(ctx, bot, dec, res, action == ActionReverse)
+}
+
+// closedOnly finishes a close-only decision: the position's remaining bot exits are cancelled
+// (any missed here are orphans the reconcile sweep cancels) and nothing is opened.
+func (b *Bot) closedOnly(
+	ctx context.Context, owner string, dec store.SignalBotDecision, leftover []store.FuturesOrder,
+) (store.SignalBotDecision, *store.FuturesPosition, error) {
+	if err := b.cancelBotOrders(ctx, owner, leftover); err != nil {
+		return dec, nil, err
+	}
+	dec.Status = StatusClosed
+	return dec, nil, nil
 }
 
 // afterEntry turns a filled entry into an OPENED or REVERSED decision with its exit prices,

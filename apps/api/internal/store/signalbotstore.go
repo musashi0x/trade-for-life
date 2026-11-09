@@ -40,6 +40,9 @@ type SignalBotConfig struct {
 	MaxPositions  int
 	StopLossPct   decimal.Decimal
 	TakeProfitPct decimal.Decimal
+	Direction     string
+	SymbolScope   string
+	OnOpposite    string
 	UpdatedAt     time.Time
 }
 
@@ -81,6 +84,7 @@ func (s *SignalBotStore) PutConfig(ctx context.Context, c SignalBotConfig) (Sign
 		ClerkUserID: c.ClerkUserID, Enabled: c.Enabled, Timeframe: c.Timeframe, MarginUsdt: c.MarginUSDT,
 		Leverage: int32(c.Leverage), MaxPositions: int32(c.MaxPositions),
 		StopLossPct: c.StopLossPct, TakeProfitPct: c.TakeProfitPct,
+		Direction: c.Direction, SymbolScope: c.SymbolScope, OnOpposite: c.OnOpposite,
 	})
 	if err != nil {
 		return SignalBotConfig{}, fmt.Errorf("upsert signal bot config: %w", err)
@@ -89,7 +93,7 @@ func (s *SignalBotStore) PutConfig(ctx context.Context, c SignalBotConfig) (Sign
 }
 
 // BotsForSignal returns the enabled bots a signal applies to: same timeframe, symbol on the
-// owner's watchlist.
+// owner's watchlist unless the bot follows every symbol.
 func (s *SignalBotStore) BotsForSignal(ctx context.Context, symbol, timeframe string) ([]SignalBotConfig, error) {
 	rows, err := s.queries.ListSignalBotsForSignal(ctx, dbgen.ListSignalBotsForSignalParams{
 		Symbol: symbol, Timeframe: timeframe,
@@ -357,6 +361,7 @@ func botConfigFromRow(r dbgen.SignalBotConfig) SignalBotConfig {
 		ClerkUserID: r.ClerkUserID, Enabled: r.Enabled, Timeframe: r.Timeframe, MarginUSDT: r.MarginUsdt,
 		Leverage: int(r.Leverage), MaxPositions: int(r.MaxPositions),
 		StopLossPct: r.StopLossPct, TakeProfitPct: r.TakeProfitPct, UpdatedAt: r.UpdatedAt.Time,
+		Direction: r.Direction, SymbolScope: r.SymbolScope, OnOpposite: r.OnOpposite,
 	}
 }
 

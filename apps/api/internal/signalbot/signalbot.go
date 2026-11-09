@@ -8,12 +8,14 @@ package signalbot
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/shopspring/decimal"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/paperfutures"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/papertrade"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
 )
 
 // Decision statuses.
@@ -22,6 +24,8 @@ const (
 	StatusReversed = "REVERSED"
 	StatusSkipped  = "SKIPPED"
 	StatusFailed   = "FAILED"
+	// StatusClosed is an opposite signal that only closed the bot's position.
+	StatusClosed = "CLOSED"
 )
 
 // Decision reasons.
@@ -37,6 +41,28 @@ const (
 	ReasonWalletUnfunded        = "WALLET_UNFUNDED"
 	ReasonExitWouldTrigger      = "EXIT_WOULD_TRIGGER"
 	ReasonRejected              = "REJECTED"
+	ReasonDirectionFiltered     = "DIRECTION_FILTERED"
+	ReasonOppositeIgnored       = "OPPOSITE_IGNORED"
+)
+
+// Which signal directions a bot opens positions for (Config.Direction).
+const (
+	TradeBoth  = "BOTH"
+	TradeLong  = "LONG"
+	TradeShort = "SHORT"
+)
+
+// Which symbols a bot follows (Config.SymbolScope).
+const (
+	ScopeWatchlist = "WATCHLIST"
+	ScopeAll       = "ALL"
+)
+
+// What a bot does when a signal opposes its open position (Config.OnOpposite).
+const (
+	OppositeReverse = "REVERSE"
+	OppositeClose   = "CLOSE"
+	OppositeIgnore  = "IGNORE"
 )
 
 // Signal directions, as market_signals stores them.
@@ -54,6 +80,8 @@ const (
 	LegStopLoss   = "sl"
 	LegTakeProfit = "tp"
 	LegClose      = "x"
+	// LegCloseOnly closes a position on an opposite signal that opens nothing in its place.
+	LegCloseOnly = "c"
 	// LegFlatten closes a position whose exit could not be placed because the price was
 	// already past it.
 	LegFlatten = "f"
@@ -78,6 +106,12 @@ type Config struct {
 	MaxPositions  int
 	StopLossPct   decimal.Decimal
 	TakeProfitPct decimal.Decimal
+	// Direction is TradeBoth, TradeLong or TradeShort.
+	Direction string
+	// SymbolScope is ScopeWatchlist or ScopeAll.
+	SymbolScope string
+	// OnOpposite is OppositeReverse, OppositeClose or OppositeIgnore.
+	OnOpposite string
 }
 
 // DefaultConfig is what a user who never saved a configuration sees.
@@ -85,7 +119,37 @@ func DefaultConfig() Config {
 	return Config{
 		Timeframe: "4h", MarginUSDT: decimal.NewFromInt(100), Leverage: 3, MaxPositions: 5,
 		StopLossPct: decimal.NewFromInt(2), TakeProfitPct: decimal.NewFromInt(4),
+		Direction: TradeBoth, SymbolScope: ScopeWatchlist, OnOpposite: OppositeReverse,
 	}
+}
+
+// ConfigFromStore is the stored configuration as the rules see it.
+func ConfigFromStore(c store.SignalBotConfig) Config {
+	return Config{
+		Enabled: c.Enabled, Timeframe: c.Timeframe, MarginUSDT: c.MarginUSDT, Leverage: c.Leverage,
+		MaxPositions: c.MaxPositions, StopLossPct: c.StopLossPct, TakeProfitPct: c.TakeProfitPct,
+		Direction: c.Direction, SymbolScope: c.SymbolScope, OnOpposite: c.OnOpposite,
+	}
+}
+
+// Store is the configuration as the store saves it for owner.
+func (c Config) Store(owner string) store.SignalBotConfig {
+	return store.SignalBotConfig{
+		ClerkUserID: owner, Enabled: c.Enabled, Timeframe: c.Timeframe, MarginUSDT: c.MarginUSDT,
+		Leverage: c.Leverage, MaxPositions: c.MaxPositions, StopLossPct: c.StopLossPct, TakeProfitPct: c.TakeProfitPct,
+		Direction: c.Direction, SymbolScope: c.SymbolScope, OnOpposite: c.OnOpposite,
+	}
+}
+
+// opens reports whether the configuration opens positions for a signal direction.
+func (c Config) opens(direction string) bool {
+	switch c.Direction {
+	case TradeLong:
+		return direction == DirectionUp
+	case TradeShort:
+		return direction == DirectionDown
+	}
+	return true
 }
 
 // ErrInvalidConfig is the rejection for a configuration out of bounds.
@@ -115,6 +179,18 @@ func ValidateConfig(c Config) error {
 	if limit := LiquidationLimitPct(c.Leverage, fallbackMaintPct); !c.StopLossPct.LessThan(limit) {
 		return invalid("stopLossPct must be below %s at %dx leverage, got %s", limit, c.Leverage, c.StopLossPct)
 	}
+	for _, f := range []struct {
+		name, value string
+		allowed     []string
+	}{
+		{"direction", c.Direction, []string{TradeBoth, TradeLong, TradeShort}},
+		{"symbolScope", c.SymbolScope, []string{ScopeWatchlist, ScopeAll}},
+		{"onOpposite", c.OnOpposite, []string{OppositeReverse, OppositeClose, OppositeIgnore}},
+	} {
+		if !slices.Contains(f.allowed, f.value) {
+			return invalid("%s must be one of %s, got %q", f.name, strings.Join(f.allowed, ", "), f.value)
+		}
+	}
 	return nil
 }
 
@@ -133,6 +209,8 @@ const (
 	ActionReverse
 	ActionHold
 	ActionSkip
+	// ActionClose closes the bot's position and opens nothing.
+	ActionClose
 )
 
 // SymbolState is what the user holds on the signal's symbol.
@@ -144,16 +222,24 @@ type SymbolState struct {
 	Manual bool
 }
 
-// Decide maps a signal direction and the symbol's state to an action. A skip or hold comes
-// with its reason.
-func Decide(direction string, st SymbolState) (Action, string) {
+// Decide maps a signal direction and the symbol's state to an action under the configuration's
+// direction filter and opposite-signal rule. A skip or hold comes with its reason. An opposite
+// signal set to reverse into a filtered direction only closes.
+func Decide(direction string, st SymbolState, c Config) (Action, string) {
 	switch {
 	case st.Manual:
 		return ActionSkip, ReasonManualExposure
 	case st.BotSide == "":
+		if !c.opens(direction) {
+			return ActionSkip, ReasonDirectionFiltered
+		}
 		return ActionOpen, ""
 	case st.BotSide == PositionSide(direction):
 		return ActionHold, ReasonSameDirection
+	case c.OnOpposite == OppositeIgnore:
+		return ActionHold, ReasonOppositeIgnored
+	case c.OnOpposite == OppositeClose || !c.opens(direction):
+		return ActionClose, ""
 	default:
 		return ActionReverse, ""
 	}

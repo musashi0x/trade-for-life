@@ -94,6 +94,7 @@ func TestSignalBotEndToEnd(t *testing.T) {
 	if _, err := botStore.PutConfig(ctx, store.SignalBotConfig{
 		ClerkUserID: user, Enabled: true, Timeframe: "4h", MarginUSDT: d("100"), Leverage: 3,
 		MaxPositions: 5, StopLossPct: d("2"), TakeProfitPct: d("4"),
+		Direction: signalbot.TradeBoth, SymbolScope: signalbot.ScopeWatchlist, OnOpposite: signalbot.OppositeReverse,
 	}); err != nil {
 		t.Fatal(err)
 	}

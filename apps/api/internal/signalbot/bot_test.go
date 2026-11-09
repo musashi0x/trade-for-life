@@ -50,12 +50,9 @@ func (w *world) PublishBotPosition(_ context.Context, ev telegram.BotPositionEve
 
 func newWorld() *world {
 	cfg := DefaultConfig()
+	cfg.Enabled = true
 	return &world{
-		bots: []store.SignalBotConfig{{
-			ClerkUserID: owner, Enabled: true, Timeframe: "4h", MarginUSDT: cfg.MarginUSDT,
-			Leverage: cfg.Leverage, MaxPositions: cfg.MaxPositions, StopLossPct: cfg.StopLossPct,
-			TakeProfitPct: cfg.TakeProfitPct,
-		}},
+		bots:          []store.SignalBotConfig{cfg.Store(owner)},
 		decisions:     map[string]store.SignalBotDecision{},
 		byID:          map[string]store.FuturesOrderResult{},
 		last:          d("2000"),
@@ -384,6 +381,70 @@ func TestOppositeSignalReverses(t *testing.T) {
 	}
 }
 
+func TestOppositeSignalClosesOnly(t *testing.T) {
+	for _, tt := range []struct {
+		name                string
+		direction, opposite string
+	}{
+		{"close mode", TradeBoth, OppositeClose},
+		{"reverse into a filtered direction", TradeLong, OppositeReverse},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newWorld()
+			w.bots[0].Direction, w.bots[0].OnOpposite = tt.direction, tt.opposite
+			w.signal(DirectionUp)
+			bot := w.newBot()
+			bot.Tick(context.Background())
+
+			down := w.signal(DirectionDown)
+			bot.Tick(context.Background())
+
+			dec := mustDecision(t, w, down, StatusClosed, "")
+			if dec.PositionID != nil {
+				t.Errorf("CLOSED decision names position %v, want none", dec.PositionID)
+			}
+			if w.positions[0].ClosedAt == nil || w.openPosition("ETHUSDT") != -1 {
+				t.Fatal("the long is not closed, or a new position was opened")
+			}
+			if n := len(w.openOrders("ETHUSDT")); n != 0 {
+				t.Errorf("%d bot exits left open, want 0", n)
+			}
+			if got := w.placed[len(w.placed)-1]; got != OrderID(down.EventID, LegCloseOnly) {
+				t.Errorf("last order = %s, want the close-only %s", got, OrderID(down.EventID, LegCloseOnly))
+			}
+		})
+	}
+}
+
+func TestOppositeSignalIgnored(t *testing.T) {
+	w := newWorld()
+	w.bots[0].OnOpposite = OppositeIgnore
+	w.signal(DirectionUp)
+	bot := w.newBot()
+	bot.Tick(context.Background())
+	placed := len(w.placed)
+
+	down := w.signal(DirectionDown)
+	bot.Tick(context.Background())
+
+	mustDecision(t, w, down, StatusSkipped, ReasonOppositeIgnored)
+	if len(w.placed) != placed || w.positions[w.openPosition("ETHUSDT")].Side != paperfutures.Long {
+		t.Error("an ignored signal placed orders or changed the long")
+	}
+}
+
+func TestFilteredDirectionDoesNotOpen(t *testing.T) {
+	w := newWorld()
+	w.bots[0].Direction = TradeShort
+	up := w.signal(DirectionUp)
+	w.newBot().Tick(context.Background())
+
+	mustDecision(t, w, up, StatusSkipped, ReasonDirectionFiltered)
+	if len(w.placed) != 0 {
+		t.Errorf("placed %v, want nothing", w.placed)
+	}
+}
+
 func TestSameDirectionHolds(t *testing.T) {
 	w := newWorld()
 	w.signal(DirectionUp)
@@ -650,6 +711,7 @@ func TestCloseKind(t *testing.T) {
 		{store.FuturesCloseClosed, id(LegStopLoss), telegram.BotCloseStopLoss},
 		{store.FuturesCloseClosed, id(LegTakeProfit), telegram.BotCloseTakeProfit},
 		{store.FuturesCloseClosed, id(LegClose), telegram.BotCloseReversed},
+		{store.FuturesCloseClosed, id(LegCloseOnly), telegram.BotCloseSignal},
 		{store.FuturesCloseClosed, "web-123", telegram.BotCloseManual},
 		{store.FuturesCloseClosed, "", telegram.BotCloseManual},
 		{store.FuturesCloseLiquidated, "", telegram.BotCloseLiquidated},

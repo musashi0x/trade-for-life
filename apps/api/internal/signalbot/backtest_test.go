@@ -304,6 +304,37 @@ func TestBacktestReversal(t *testing.T) {
 	}
 }
 
+func TestBacktestOppositeOptions(t *testing.T) {
+	f := &fakeCandles{}
+	f.flat("AAA", t0, 4, 100)
+	f.flat("AAA", t0+hourMs, 4, 101)
+	signals := []store.MarketSignal{signal("AAA", "UP", t0, 1), signal("AAA", "DOWN", t0+hourMs, 2)}
+	run := func(direction, opposite string) BacktestResult {
+		in := input(signals, f, rulesFor("AAA"))
+		in.Config.Direction, in.Config.OnOpposite = direction, opposite
+		res, err := Backtest(context.Background(), in)
+		if err != nil {
+			t.Fatalf("Backtest: %v", err)
+		}
+		return res
+	}
+
+	for _, tt := range []struct{ direction, opposite string }{{TradeBoth, OppositeClose}, {TradeLong, OppositeReverse}} {
+		res := run(tt.direction, tt.opposite)
+		if len(res.Trades) != 1 || res.Trades[0].CloseKind != CloseSignal || !res.Trades[0].ExitPrice.Equal(d("101")) {
+			t.Errorf("%s/%s trades = %+v, want only the long, closed by the signal at 101", tt.direction, tt.opposite, res.Trades)
+		}
+	}
+	if res := run(TradeBoth, OppositeIgnore); len(res.Trades) != 1 || res.Trades[0].CloseKind != CloseOpen ||
+		res.Skips[ReasonOppositeIgnored] != 1 {
+		t.Errorf("ignore: trades %+v skips %v, want the long still open and one ignored signal", res.Trades, res.Skips)
+	}
+	if res := run(TradeShort, OppositeReverse); len(res.Trades) != 1 || res.Trades[0].Direction != "DOWN" ||
+		res.Skips[ReasonDirectionFiltered] != 1 {
+		t.Errorf("short-only: trades %+v skips %v, want only the short", res.Trades, res.Skips)
+	}
+}
+
 func TestBacktestDrawdownAndSlippage(t *testing.T) {
 	f := &fakeCandles{}
 	f.flat("AAA", t0, 4, 100)

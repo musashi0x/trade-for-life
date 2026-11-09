@@ -13,7 +13,8 @@ import { decimalSign, formatPrice, formatQuantity, formatQuote } from '@/lib/pap
 import { FUTURES_ORDER_TYPE_LABEL, formatSignedPercent, futuresExpiryText } from '@/lib/futures/display';
 import { formatAtTick, formatClock } from '@/lib/trade/display';
 import type { Paged } from '@/components/trade/BottomTabs';
-import { BotPanel, useSignalBot } from './BotPanel';
+import { useSignalBot } from '@/hooks/useSignalBot';
+import { BotPanel } from './BotPanel';
 import { MarginDialog } from './MarginDialog';
 import { PnlPanel } from './PnlPanel';
 
@@ -247,12 +248,11 @@ export function FuturesTabs({
       {bot.available && bot.config && (
         <Tabs.Content value="bot" className={CONTENT}>
           <BotPanel
-            client={client}
             account={account}
+            openOrders={openOrders}
             config={bot.config}
             decisions={bot.decisions}
             trades={bot.trades}
-            onSaved={bot.setConfig}
           />
         </Tabs.Content>
       )}

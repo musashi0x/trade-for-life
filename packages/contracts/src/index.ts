@@ -1340,13 +1340,27 @@ export interface SignalBotConfig {
   maxPositions: number;
   stopLossPct: string;
   takeProfitPct: string;
+  /** Which signal directions open a position. */
+  direction: SignalBotDirection;
+  /** Watchlist symbols only, or every USDT perpetual. A backtest always replays every symbol. */
+  symbolScope: SignalBotSymbolScope;
+  /**
+   * A signal against the bot's open position: close it and open the other side, only close it,
+   * or keep it. A reverse into a direction the filter excludes only closes.
+   */
+  onOpposite: SignalBotOnOpposite;
   /** Null until the first save: the server answers with its defaults. */
   updatedAt: string | null;
 }
 
+export type SignalBotDirection = 'BOTH' | 'LONG' | 'SHORT';
+export type SignalBotSymbolScope = 'WATCHLIST' | 'ALL';
+export type SignalBotOnOpposite = 'REVERSE' | 'CLOSE' | 'IGNORE';
+
 export type SignalBotConfigRequest = Omit<SignalBotConfig, 'updatedAt'>;
 
-export type SignalBotDecisionStatus = 'OPENED' | 'REVERSED' | 'SKIPPED' | 'FAILED';
+/** `CLOSED`: an opposite signal that closed the bot's position and opened nothing. */
+export type SignalBotDecisionStatus = 'OPENED' | 'REVERSED' | 'CLOSED' | 'SKIPPED' | 'FAILED';
 
 export type SignalBotDecisionReason =
   | 'STALE_SIGNAL'
@@ -1359,7 +1373,9 @@ export type SignalBotDecisionReason =
   | 'BELOW_MIN_NOTIONAL'
   | 'WALLET_UNFUNDED'
   | 'EXIT_WOULD_TRIGGER'
-  | 'REJECTED';
+  | 'REJECTED'
+  | 'DIRECTION_FILTERED'
+  | 'OPPOSITE_IGNORED';
 
 /** What the bot did with one signal. Prices are the perpetual's, not the spot close. */
 export interface SignalBotDecision {
@@ -1382,8 +1398,18 @@ export interface SignalBotDecisionsResponse {
   nextBefore: string | null;
 }
 
-/** How a bot position closed. `MANUAL` is any close by an order that is not the bot's. */
-export type SignalBotCloseKind = 'STOP_LOSS' | 'TAKE_PROFIT' | 'REVERSED' | 'MANUAL' | 'LIQUIDATED' | 'DELISTED';
+/**
+ * How a bot position closed. `MANUAL` is any close by an order that is not the bot's;
+ * `SIGNAL_CLOSE` an opposite signal that opened nothing in its place.
+ */
+export type SignalBotCloseKind =
+  | 'STOP_LOSS'
+  | 'TAKE_PROFIT'
+  | 'REVERSED'
+  | 'SIGNAL_CLOSE'
+  | 'MANUAL'
+  | 'LIQUIDATED'
+  | 'DELISTED';
 
 /** One closed bot position. `netPnl` is realized PnL minus fees, without funding. */
 export interface SignalBotTrade {
@@ -1423,7 +1449,7 @@ export type SignalBotBacktestSkipReason = Exclude<
 >;
 
 /** `OPEN` is a position still held at the end, marked at the last candle's close. */
-export type SignalBotBacktestCloseKind = 'STOP_LOSS' | 'TAKE_PROFIT' | 'REVERSAL' | 'OPEN';
+export type SignalBotBacktestCloseKind = 'STOP_LOSS' | 'TAKE_PROFIT' | 'REVERSAL' | 'SIGNAL_CLOSE' | 'OPEN';
 
 /** One simulated position. `netPnl` is price PnL minus fees, without funding. */
 export interface SignalBotBacktestTrade {

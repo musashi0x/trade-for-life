@@ -234,10 +234,7 @@ func (s *commandSource) SetBotEnabled(ctx context.Context, owner string, enabled
 	if err := signalbot.ValidateConfig(cfg); err != nil {
 		return telegram.BotReport{}, fmt.Errorf("saved bot config no longer valid: %w", err)
 	}
-	if _, err := s.bots.PutConfig(ctx, store.SignalBotConfig{
-		ClerkUserID: owner, Enabled: cfg.Enabled, Timeframe: cfg.Timeframe, MarginUSDT: cfg.MarginUSDT,
-		Leverage: cfg.Leverage, MaxPositions: cfg.MaxPositions, StopLossPct: cfg.StopLossPct, TakeProfitPct: cfg.TakeProfitPct,
-	}); err != nil {
+	if _, err := s.bots.PutConfig(ctx, cfg.Store(owner)); err != nil {
 		return telegram.BotReport{}, err
 	}
 	return s.botReport(ctx, owner, cfg)
@@ -251,10 +248,7 @@ func (s *commandSource) botConfig(ctx context.Context, owner string) (signalbot.
 	if err != nil || !found {
 		return signalbot.DefaultConfig(), err
 	}
-	return signalbot.Config{
-		Enabled: c.Enabled, Timeframe: c.Timeframe, MarginUSDT: c.MarginUSDT, Leverage: c.Leverage,
-		MaxPositions: c.MaxPositions, StopLossPct: c.StopLossPct, TakeProfitPct: c.TakeProfitPct,
-	}, nil
+	return signalbot.ConfigFromStore(c), nil
 }
 
 func (s *commandSource) botReport(ctx context.Context, owner string, c signalbot.Config) (telegram.BotReport, error) {

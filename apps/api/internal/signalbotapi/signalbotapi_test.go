@@ -123,6 +123,27 @@ func TestPutConfigSavesForTheVerifiedOwner(t *testing.T) {
 	}
 }
 
+func TestPutConfigOptions(t *testing.T) {
+	ev := newEnv()
+	// A body without the options (a web build older than them) saves the defaults.
+	if code, body := ev.do(http.MethodPut, "/v1/paper/bot", validBody, "user_1"); code != http.StatusOK ||
+		body["direction"] != "BOTH" || body["symbolScope"] != "WATCHLIST" || body["onOpposite"] != "REVERSE" {
+		t.Fatalf("PUT without options = %d %v, want the defaults", code, body)
+	}
+	withOptions := strings.TrimSuffix(validBody, "}") + `,"direction":"LONG","symbolScope":"ALL","onOpposite":"CLOSE"}`
+	code, body := ev.do(http.MethodPut, "/v1/paper/bot", withOptions, "user_1")
+	if code != http.StatusOK || body["direction"] != "LONG" || body["symbolScope"] != "ALL" || body["onOpposite"] != "CLOSE" {
+		t.Fatalf("PUT with options = %d %v", code, body)
+	}
+	if saved := ev.store.configs["user_1"]; saved.Direction != "LONG" || saved.SymbolScope != "ALL" || saved.OnOpposite != "CLOSE" {
+		t.Errorf("stored = %+v", saved)
+	}
+	bad := strings.TrimSuffix(validBody, "}") + `,"onOpposite":"FLIP"}`
+	if code, body := ev.do(http.MethodPut, "/v1/paper/bot", bad, "user_1"); code != http.StatusBadRequest {
+		t.Errorf("PUT onOpposite FLIP = %d %v, want 400", code, body)
+	}
+}
+
 func TestPutConfigRejections(t *testing.T) {
 	tests := []struct {
 		name, body, wantText string
