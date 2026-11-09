@@ -25,11 +25,12 @@ const SERVER_MESSAGE_CODES: PaperErrorCode[] = [
   'PAPER_FUTURES_MARGIN_REDUCE_LIMIT',
   'PAPER_TRANSFER_INSUFFICIENT',
   'PAPER_INVALID_BOT_CONFIG',
+  'PAPER_BACKTEST_BUSY',
 ];
 
 describe('describePaperError', () => {
-  it('has a non-empty static message for every one of the twenty-three codes', () => {
-    expect(ALL_CODES).toHaveLength(23);
+  it('has a non-empty static message for every one of the twenty-four codes', () => {
+    expect(ALL_CODES).toHaveLength(24);
     for (const code of ALL_CODES) {
       expect(PAPER_ERROR_MESSAGES[code].length).toBeGreaterThan(20);
     }

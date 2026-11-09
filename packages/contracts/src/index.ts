@@ -814,6 +814,7 @@ export type PaperErrorCode =
   | 'PAPER_INVALID_OCO_PRICES'
   | 'PAPER_DEPOSIT_LIMIT'
   | 'PAPER_INVALID_BOT_CONFIG'
+  | 'PAPER_BACKTEST_BUSY'
   | 'PAPER_FUTURES_SYMBOL_UNAVAILABLE'
   | 'PAPER_FUTURES_INSUFFICIENT_MARGIN'
   | 'PAPER_FUTURES_REDUCE_ONLY_REJECTED'
@@ -1403,4 +1404,67 @@ export interface SignalBotTrade {
 export interface SignalBotTradesResponse {
   summary: { trades: number; wins: number; netPnl: DecimalString; fees: DecimalString };
   trades: SignalBotTrade[];
+}
+
+/**
+ * `POST /v1/paper/bot/backtest`: a bot configuration replayed over the stored crossovers of its
+ * timeframe in [from, to), every symbol. `from`/`to` are ISO times; the range is at most 90 days.
+ */
+export type SignalBotBacktestRequest = Omit<SignalBotConfigRequest, 'enabled'> & {
+  startingBalance: DecimalString;
+  from: string;
+  to: string;
+};
+
+/** Why a backtest did not open on a signal; a subset of the live bot's reasons. */
+export type SignalBotBacktestSkipReason = Exclude<
+  SignalBotDecisionReason,
+  'STALE_SIGNAL' | 'MANUAL_EXPOSURE' | 'EXIT_WOULD_TRIGGER'
+>;
+
+/** `OPEN` is a position still held at the end, marked at the last candle's close. */
+export type SignalBotBacktestCloseKind = 'STOP_LOSS' | 'TAKE_PROFIT' | 'REVERSAL' | 'OPEN';
+
+/** One simulated position. `netPnl` is price PnL minus fees, without funding. */
+export interface SignalBotBacktestTrade {
+  symbol: string;
+  direction: 'UP' | 'DOWN';
+  leverage: number;
+  quantity: DecimalString;
+  entryTime: string;
+  entryPrice: DecimalString;
+  /** Null while `closeKind` is `OPEN`. */
+  exitTime: string | null;
+  exitPrice: DecimalString;
+  closeKind: SignalBotBacktestCloseKind;
+  fees: DecimalString;
+  netPnl: DecimalString;
+}
+
+/**
+ * A finished backtest. The summary's trade counts and win rate (percent) cover closed trades;
+ * open ones are in `openPositions`, `unrealizedPnl` and `endingEquity`. At most 1000 trades are
+ * listed, the newest last.
+ */
+export interface SignalBotBacktestResult {
+  summary: {
+    signals: number;
+    trades: number;
+    wins: number;
+    losses: number;
+    winRate: DecimalString;
+    netPnl: DecimalString;
+    fees: DecimalString;
+    grossProfit: DecimalString;
+    grossLoss: DecimalString;
+    maxDrawdown: DecimalString;
+    returnPct: DecimalString;
+    endingEquity: DecimalString;
+    openPositions: number;
+    unrealizedPnl: DecimalString;
+  };
+  skips: Partial<Record<SignalBotBacktestSkipReason, number>>;
+  trades: SignalBotBacktestTrade[];
+  /** `oldestSignal` is when stored history of this timeframe starts; null when there is none. */
+  range: { from: string; to: string; oldestSignal: string | null };
 }

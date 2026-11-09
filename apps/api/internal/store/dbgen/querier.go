@@ -329,6 +329,9 @@ type Querier interface {
 	// sharded.
 	ListAlerts(ctx context.Context, arg ListAlertsParams) ([]Alert, error)
 	ListCrossoverSignalsAfter(ctx context.Context, arg ListCrossoverSignalsAfterParams) ([]MarketSignal, error)
+	// Confirmed crossovers of one timeframe whose confirmation candle opened in [from, until),
+	// in the order a backtest replays them.
+	ListCrossoversBetween(ctx context.Context, arg ListCrossoversBetweenParams) ([]MarketSignal, error)
 	// The batch kline endpoint checks every missed symbol in one round trip rather than one
 	// GetSymbol per symbol, so a batch of misses costs one query however large it is.
 	ListEligibleAmong(ctx context.Context, symbols []string) ([]string, error)
@@ -495,6 +498,8 @@ type Querier interface {
 	// Only rows still eligible are touched, so RETURNING names exactly the symbols this refresh
 	// retired rather than every pair ever delisted. Paper trading cancels open orders on those.
 	MarkSymbolsIneligible(ctx context.Context, dollar_1 []string) ([]string, error)
+	// The oldest stored confirmation candle of one timeframe's crossovers, NULL when none.
+	OldestCrossoverTime(ctx context.Context, timeframe string) (pgtype.Timestamptz, error)
 	RemoveWatchlistSymbol(ctx context.Context, arg RemoveWatchlistSymbolParams) error
 	// Replaces the user's opt-out list wholesale. The API diffs the incoming list against
 	// the existing one and runs the right INSERT/DELETE pairs in a transaction; this query

@@ -41,6 +41,8 @@ type Accounts interface {
 type Options struct {
 	Store    Store
 	Accounts Accounts
+	// Backtest is optional; nil leaves POST /paper/bot/backtest unmounted.
+	Backtest *BacktestOptions
 	Logger   *slog.Logger
 }
 
@@ -48,6 +50,7 @@ type Options struct {
 type Handlers struct {
 	store    Store
 	accounts Accounts
+	backtest *backtester
 	logger   *slog.Logger
 }
 
@@ -56,7 +59,15 @@ func New(opts Options) *Handlers {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
-	return &Handlers{store: opts.Store, accounts: opts.Accounts, logger: opts.Logger}
+	h := &Handlers{store: opts.Store, accounts: opts.Accounts, logger: opts.Logger}
+	if opts.Backtest != nil {
+		bt := *opts.Backtest
+		if bt.Now == nil {
+			bt.Now = time.Now
+		}
+		h.backtest = &backtester{BacktestOptions: bt}
+	}
+	return h
 }
 
 // Register mounts the routes on an authenticated group.
@@ -65,6 +76,9 @@ func (h *Handlers) Register(g *echo.Group) {
 	g.PUT("/paper/bot", h.PutConfig)
 	g.GET("/paper/bot/decisions", h.ListDecisions)
 	g.GET("/paper/bot/trades", h.ListTrades)
+	if h.backtest != nil {
+		g.POST("/paper/bot/backtest", h.Backtest)
+	}
 }
 
 type configDTO struct {
@@ -249,15 +263,28 @@ func summarizeTrades(rows []store.SignalBotClose) tradesResponse {
 
 func decodeConfig(c echo.Context) (signalbot.Config, error) {
 	var body configBody
+	if err := decodeBody(c, &body); err != nil {
+		return signalbot.Config{}, err
+	}
+	return configFrom(body)
+}
+
+// decodeBody reads a bounded JSON object with no unknown fields into dst.
+func decodeBody(c echo.Context, dst any) error {
 	dec := json.NewDecoder(http.MaxBytesReader(c.Response(), c.Request().Body, maxBody))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&body); err != nil {
+	if err := dec.Decode(dst); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			return signalbot.Config{}, httpx.PayloadTooLarge("request body is too large")
+			return httpx.PayloadTooLarge("request body is too large")
 		}
-		return signalbot.Config{}, invalid("request body must be a JSON object with string decimal fields")
+		return invalid("request body must be a JSON object with string decimal fields")
 	}
+	return nil
+}
+
+// configFrom checks every configuration field is present and parses the decimals.
+func configFrom(body configBody) (signalbot.Config, error) {
 	if body.Enabled == nil || body.Timeframe == nil || body.Leverage == nil || body.MaxPositions == nil {
 		return signalbot.Config{}, invalid("enabled, timeframe, marginUsdt, leverage, maxPositions, stopLossPct and takeProfitPct are all required")
 	}

@@ -408,10 +408,27 @@ func run() error {
 		// The signal bot trades in the futures wallet, so its routes need both flags; off,
 		// /v1/paper/bot is a 404 and the web hides the tab.
 		if cfg.SignalBotEnabled && cfg.PaperFuturesEnabled {
+			signalBots := store.NewSignalBotStore(db)
 			signalbotapi.New(signalbotapi.Options{
-				Store:    store.NewSignalBotStore(db),
+				Store:    signalBots,
 				Accounts: store.NewAccountStore(db),
-				Logger:   logger,
+				// Backtests price on public mark-price candles, spent from the shared futures
+				// budget (the window lives in Redis, so this client shares it).
+				Backtest: &signalbotapi.BacktestOptions{
+					Signals: signalBots,
+					Rules:   store.NewPaperFuturesStore(db),
+					Redis:   redis.Client,
+					Candles: binance.NewFuturesClient(binance.ClientOptions{
+						Budget: binance.NewBudget(redis.Client, binance.BudgetOptions{
+							KeyPrefix: binance.FuturesBudgetKeyPrefix,
+							Ceiling:   binance.FuturesWeightSafetyCeiling,
+							Logger:    logger,
+						}),
+						Logger: logger,
+					}),
+					Fees: paperapi.FuturesConfigFrom(cfg).Fees,
+				},
+				Logger: logger,
 			}).Register(authenticated)
 		}
 	} else {
