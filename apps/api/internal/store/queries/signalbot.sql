@@ -5,8 +5,9 @@ SELECT * FROM signal_bot_config WHERE clerk_user_id = $1;
 
 -- name: UpsertSignalBotConfig :one
 INSERT INTO signal_bot_config (
-    clerk_user_id, enabled, timeframe, margin_usdt, leverage, max_positions, stop_loss_pct, take_profit_pct
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+    clerk_user_id, enabled, timeframe, margin_usdt, leverage, max_positions, stop_loss_pct, take_profit_pct,
+    direction, symbol_scope, on_opposite
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 ON CONFLICT (clerk_user_id) DO UPDATE
     SET enabled         = EXCLUDED.enabled,
         timeframe       = EXCLUDED.timeframe,
@@ -15,17 +16,22 @@ ON CONFLICT (clerk_user_id) DO UPDATE
         max_positions   = EXCLUDED.max_positions,
         stop_loss_pct   = EXCLUDED.stop_loss_pct,
         take_profit_pct = EXCLUDED.take_profit_pct,
+        direction       = EXCLUDED.direction,
+        symbol_scope    = EXCLUDED.symbol_scope,
+        on_opposite     = EXCLUDED.on_opposite,
         updated_at      = NOW()
 RETURNING *;
 
--- The users one signal applies to: bot enabled, same timeframe, symbol on their watchlist.
+-- The users one signal applies to: bot enabled, same timeframe, and the symbol on their
+-- watchlist unless the bot follows every symbol. The direction filter is applied later: an
+-- unwanted direction must still reach a bot holding the opposite position.
 -- name: ListSignalBotsForSignal :many
-SELECT DISTINCT c.*
+SELECT c.*
 FROM signal_bot_config c
-JOIN watchlists w
-  ON w.clerk_user_id = c.clerk_user_id
- AND w.symbol        = sqlc.arg(symbol)
 WHERE c.enabled AND c.timeframe = sqlc.arg(timeframe)
+  AND (c.symbol_scope = 'ALL' OR EXISTS (
+      SELECT 1 FROM watchlists w WHERE w.clerk_user_id = c.clerk_user_id AND w.symbol = sqlc.arg(symbol)
+  ))
 ORDER BY c.clerk_user_id;
 
 -- Every enabled bot, for the reconcile sweep.

@@ -30,7 +30,9 @@ const (
 	CloseStopLoss   = "STOP_LOSS"
 	CloseTakeProfit = "TAKE_PROFIT"
 	CloseReversal   = "REVERSAL"
-	CloseOpen       = "OPEN"
+	// CloseSignal is a position closed by an opposite signal that opened nothing in its place.
+	CloseSignal = "SIGNAL_CLOSE"
+	CloseOpen   = "OPEN"
 )
 
 // maxBacktestTrades bounds the trade list; the summary covers every trade.
@@ -178,10 +180,22 @@ func (b *backtest) handle(ctx context.Context, sig store.MarketSignal, t int64) 
 	if held != nil {
 		st.BotSide = held.pos.Side
 	}
-	action, reason := Decide(sig.Direction, st)
+	action, reason := Decide(sig.Direction, st, cfg)
 	if action == ActionSkip || action == ActionHold {
 		b.skips[reason]++
 		return nil
+	}
+	if action == ActionClose {
+		candle, ok, err := b.candleAt(ctx, sig.Symbol, t)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			b.skips[ReasonPriceUnavailable]++
+			return nil
+		}
+		ref := decimal.NewFromFloat(candle.Open)
+		return b.close(held, paperfutures.TakerPrice(paperfutures.ClosePositionSide(held.pos), ref, held.tick, b.in.Fees), t, CloseSignal)
 	}
 	rules, err := b.rulesFor(ctx, sig.Symbol)
 	if err != nil {

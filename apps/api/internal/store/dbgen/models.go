@@ -333,6 +333,9 @@ type SignalBotConfig struct {
 	StopLossPct   decimal.Decimal
 	TakeProfitPct decimal.Decimal
 	UpdatedAt     pgtype.Timestamptz
+	Direction     string
+	SymbolScope   string
+	OnOpposite    string
 }
 
 type SignalBotCursor struct {

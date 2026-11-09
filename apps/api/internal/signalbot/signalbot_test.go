@@ -15,25 +15,43 @@ import (
 func d(s string) decimal.Decimal { return decimal.RequireFromString(s) }
 
 func TestDecide(t *testing.T) {
+	def := DefaultConfig()
+	with := func(direction, opposite string) Config {
+		c := DefaultConfig()
+		c.Direction, c.OnOpposite = direction, opposite
+		return c
+	}
+	long, short := SymbolState{BotSide: paperfutures.Long}, SymbolState{BotSide: paperfutures.Short}
 	tests := []struct {
 		name       string
 		direction  string
 		st         SymbolState
+		cfg        Config
 		want       Action
 		wantReason string
 	}{
-		{"flat opens", DirectionUp, SymbolState{}, ActionOpen, ""},
-		{"flat opens short", DirectionDown, SymbolState{}, ActionOpen, ""},
-		{"long holds on up", DirectionUp, SymbolState{BotSide: paperfutures.Long}, ActionHold, ReasonSameDirection},
-		{"short holds on down", DirectionDown, SymbolState{BotSide: paperfutures.Short}, ActionHold, ReasonSameDirection},
-		{"long reverses on down", DirectionDown, SymbolState{BotSide: paperfutures.Long}, ActionReverse, ""},
-		{"short reverses on up", DirectionUp, SymbolState{BotSide: paperfutures.Short}, ActionReverse, ""},
-		{"manual skips", DirectionUp, SymbolState{Manual: true}, ActionSkip, ReasonManualExposure},
-		{"manual beats a bot position", DirectionDown, SymbolState{BotSide: paperfutures.Long, Manual: true}, ActionSkip, ReasonManualExposure},
+		{"flat opens", DirectionUp, SymbolState{}, def, ActionOpen, ""},
+		{"flat opens short", DirectionDown, SymbolState{}, def, ActionOpen, ""},
+		{"long holds on up", DirectionUp, long, def, ActionHold, ReasonSameDirection},
+		{"short holds on down", DirectionDown, short, def, ActionHold, ReasonSameDirection},
+		{"long reverses on down", DirectionDown, long, def, ActionReverse, ""},
+		{"short reverses on up", DirectionUp, short, def, ActionReverse, ""},
+		{"manual skips", DirectionUp, SymbolState{Manual: true}, def, ActionSkip, ReasonManualExposure},
+		{"manual beats a bot position", DirectionDown, SymbolState{BotSide: paperfutures.Long, Manual: true}, def, ActionSkip, ReasonManualExposure},
+
+		{"long-only opens long", DirectionUp, SymbolState{}, with(TradeLong, OppositeReverse), ActionOpen, ""},
+		{"long-only skips a short", DirectionDown, SymbolState{}, with(TradeLong, OppositeReverse), ActionSkip, ReasonDirectionFiltered},
+		{"short-only skips a long", DirectionUp, SymbolState{}, with(TradeShort, OppositeReverse), ActionSkip, ReasonDirectionFiltered},
+		{"long-only closes instead of reversing", DirectionDown, long, with(TradeLong, OppositeReverse), ActionClose, ""},
+		{"short-only reverses a long into a short", DirectionDown, long, with(TradeShort, OppositeReverse), ActionReverse, ""},
+		{"close mode closes", DirectionUp, short, with(TradeBoth, OppositeClose), ActionClose, ""},
+		{"ignore mode holds", DirectionDown, long, with(TradeBoth, OppositeIgnore), ActionHold, ReasonOppositeIgnored},
+		{"ignore mode still holds same side", DirectionUp, long, with(TradeBoth, OppositeIgnore), ActionHold, ReasonSameDirection},
+		{"manual beats the filter", DirectionDown, SymbolState{Manual: true}, with(TradeLong, OppositeClose), ActionSkip, ReasonManualExposure},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, reason := Decide(tt.direction, tt.st)
+			got, reason := Decide(tt.direction, tt.st, tt.cfg)
 			if got != tt.want || reason != tt.wantReason {
 				t.Errorf("Decide = %v %q, want %v %q", got, reason, tt.want, tt.wantReason)
 			}
@@ -58,6 +76,9 @@ func TestValidateConfig(t *testing.T) {
 		{"take-profit too large", func(c *Config) { c.TakeProfitPct = d("501") }, "takeProfitPct"},
 		{"stop beyond liquidation", func(c *Config) { c.Leverage, c.StopLossPct = 20, d("5") }, "below 2.5 at 20x"},
 		{"stop at the limit", func(c *Config) { c.Leverage, c.StopLossPct = 20, d("2.5") }, "stopLossPct"},
+		{"bad direction", func(c *Config) { c.Direction = "UP" }, "direction"},
+		{"bad scope", func(c *Config) { c.SymbolScope = "" }, "symbolScope"},
+		{"bad opposite", func(c *Config) { c.OnOpposite = "FLIP" }, "onOpposite"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -430,7 +430,9 @@ type Querier interface {
 	// ListSignalBotClosesToNotify. A reset books no PnL, so its closes are left out. Decisions are
 	// pruned with SIGNALS_RETENTION, which bounds the result.
 	ListSignalBotTrades(ctx context.Context, clerkUserID string) ([]ListSignalBotTradesRow, error)
-	// The users one signal applies to: bot enabled, same timeframe, symbol on their watchlist.
+	// The users one signal applies to: bot enabled, same timeframe, and the symbol on their
+	// watchlist unless the bot follows every symbol. The direction filter is applied later: an
+	// unwanted direction must still reach a bot holding the opposite position.
 	ListSignalBotsForSignal(ctx context.Context, arg ListSignalBotsForSignalParams) ([]SignalBotConfig, error)
 	// The dispatcher's per-event join. For a CROSSOVER_CONFIRMED event with the given
 	// (symbol, direction), returns one row per user that should receive a Telegram

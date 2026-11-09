@@ -48,6 +48,7 @@ func TestSignalBotStore_ConfigAndTargets_Integration(t *testing.T) {
 		if _, err := s.PutConfig(ctx, SignalBotConfig{
 			ClerkUserID: owner, Enabled: true, Timeframe: "4h", MarginUSDT: decimal.NewFromInt(100),
 			Leverage: 3, MaxPositions: 5, StopLossPct: decimal.NewFromInt(2), TakeProfitPct: decimal.NewFromInt(4),
+			Direction: "BOTH", SymbolScope: "WATCHLIST", OnOpposite: "REVERSE",
 		}); err != nil {
 			t.Fatalf("PutConfig: %v", err)
 		}
@@ -70,6 +71,20 @@ func TestSignalBotStore_ConfigAndTargets_Integration(t *testing.T) {
 	}
 	if bots, _ := s.BotsForSignal(ctx, symbol, "4h"); len(bots) != 0 {
 		t.Errorf("a disabled bot matched: %v", bots)
+	}
+
+	// A bot that follows every symbol matches without a watchlist row, and its options persist.
+	all, _, err := s.GetConfig(ctx, other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all.SymbolScope, all.Direction, all.OnOpposite = "ALL", "SHORT", "IGNORE"
+	if _, err := s.PutConfig(ctx, all); err != nil {
+		t.Fatal(err)
+	}
+	bots, err = s.BotsForSignal(ctx, symbol, "4h")
+	if err != nil || len(bots) != 1 || bots[0].ClerkUserID != other || bots[0].Direction != "SHORT" || bots[0].OnOpposite != "IGNORE" {
+		t.Fatalf("BotsForSignal with scope ALL = %+v %v, want only the all-symbols bot", bots, err)
 	}
 }
 

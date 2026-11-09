@@ -22,7 +22,8 @@ describe('PaperFuturesClient', () => {
     const c = client(fetchImpl);
     const config = {
       enabled: true, timeframe: '4h' as const, marginUsdt: '100', leverage: 3, maxPositions: 5,
-      stopLossPct: '2', takeProfitPct: '4',
+      stopLossPct: '2', takeProfitPct: '4', direction: 'BOTH' as const, symbolScope: 'WATCHLIST' as const,
+      onOpposite: 'REVERSE' as const,
     };
     await c.putBotConfig(config);
     await c.listBotDecisions({ before: 'cur', limit: 20 });

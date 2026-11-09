@@ -27,6 +27,8 @@ const (
 	BotCloseStopLoss   = "STOP_LOSS"
 	BotCloseTakeProfit = "TAKE_PROFIT"
 	BotCloseReversed   = "REVERSED"
+	// BotCloseSignal is an opposite signal that closed the position and opened nothing.
+	BotCloseSignal     = "SIGNAL_CLOSE"
 	BotCloseManual     = "MANUAL"
 	BotCloseLiquidated = "LIQUIDATED"
 	BotCloseDelisted   = "DELISTED"
@@ -125,6 +127,7 @@ var closeLabels = map[string]string{
 	BotCloseStopLoss:   "🛑 CẮT LỖ",
 	BotCloseTakeProfit: "🎯 CHỐT LỜI",
 	BotCloseReversed:   "🔁 ĐẢO CHIỀU",
+	BotCloseSignal:     "🔚 TÍN HIỆU NGƯỢC",
 	BotCloseManual:     "✋ ĐÓNG THỦ CÔNG",
 	BotCloseLiquidated: "💥 BỊ THANH LÝ",
 	BotCloseDelisted:   "⛔ CẶP BỊ HỦY NIÊM YẾT",

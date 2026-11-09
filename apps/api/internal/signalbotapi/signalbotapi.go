@@ -89,10 +89,15 @@ type configDTO struct {
 	MaxPositions  int        `json:"maxPositions"`
 	StopLossPct   string     `json:"stopLossPct"`
 	TakeProfitPct string     `json:"takeProfitPct"`
+	Direction     string     `json:"direction"`
+	SymbolScope   string     `json:"symbolScope"`
+	OnOpposite    string     `json:"onOpposite"`
 	UpdatedAt     *time.Time `json:"updatedAt"`
 }
 
-// configBody is the PUT body: the whole configuration, every field required.
+// configBody is the PUT body: the whole configuration. Every field is required except the
+// three options added later, which default to the behaviour from before they existed, so a web
+// build older than the API keeps saving.
 type configBody struct {
 	Enabled       *bool   `json:"enabled"`
 	Timeframe     *string `json:"timeframe"`
@@ -101,6 +106,9 @@ type configBody struct {
 	MaxPositions  *int    `json:"maxPositions"`
 	StopLossPct   *string `json:"stopLossPct"`
 	TakeProfitPct *string `json:"takeProfitPct"`
+	Direction     *string `json:"direction"`
+	SymbolScope   *string `json:"symbolScope"`
+	OnOpposite    *string `json:"onOpposite"`
 }
 
 type decisionDTO struct {
@@ -136,7 +144,7 @@ func (h *Handlers) GetConfig(c echo.Context) error {
 	if !found {
 		return c.JSON(http.StatusOK, toConfigDTO(signalbot.DefaultConfig(), nil))
 	}
-	return c.JSON(http.StatusOK, toConfigDTO(fromStore(cfg), &cfg.UpdatedAt))
+	return c.JSON(http.StatusOK, toConfigDTO(signalbot.ConfigFromStore(cfg), &cfg.UpdatedAt))
 }
 
 // PutConfig replaces the configuration after validation.
@@ -156,14 +164,11 @@ func (h *Handlers) PutConfig(c echo.Context) error {
 	if err := h.accounts.EnsureUserSettings(ctx, owner); err != nil {
 		return httpx.Internal(err)
 	}
-	saved, err := h.store.PutConfig(ctx, store.SignalBotConfig{
-		ClerkUserID: owner, Enabled: cfg.Enabled, Timeframe: cfg.Timeframe, MarginUSDT: cfg.MarginUSDT,
-		Leverage: cfg.Leverage, MaxPositions: cfg.MaxPositions, StopLossPct: cfg.StopLossPct, TakeProfitPct: cfg.TakeProfitPct,
-	})
+	saved, err := h.store.PutConfig(ctx, cfg.Store(owner))
 	if err != nil {
 		return httpx.Internal(err)
 	}
-	return c.JSON(http.StatusOK, toConfigDTO(fromStore(saved), &saved.UpdatedAt))
+	return c.JSON(http.StatusOK, toConfigDTO(signalbot.ConfigFromStore(saved), &saved.UpdatedAt))
 }
 
 // ListDecisions returns one page of the caller's decisions, newest first.
@@ -288,7 +293,12 @@ func configFrom(body configBody) (signalbot.Config, error) {
 	if body.Enabled == nil || body.Timeframe == nil || body.Leverage == nil || body.MaxPositions == nil {
 		return signalbot.Config{}, invalid("enabled, timeframe, marginUsdt, leverage, maxPositions, stopLossPct and takeProfitPct are all required")
 	}
-	cfg := signalbot.Config{Enabled: *body.Enabled, Timeframe: *body.Timeframe, Leverage: *body.Leverage, MaxPositions: *body.MaxPositions}
+	def := signalbot.DefaultConfig()
+	cfg := signalbot.Config{
+		Enabled: *body.Enabled, Timeframe: *body.Timeframe, Leverage: *body.Leverage, MaxPositions: *body.MaxPositions,
+		Direction: orDefault(body.Direction, def.Direction), SymbolScope: orDefault(body.SymbolScope, def.SymbolScope),
+		OnOpposite: orDefault(body.OnOpposite, def.OnOpposite),
+	}
 	for _, f := range []struct {
 		name string
 		raw  *string
@@ -310,6 +320,13 @@ func configFrom(body configBody) (signalbot.Config, error) {
 	return cfg, nil
 }
 
+func orDefault(v *string, def string) string {
+	if v == nil {
+		return def
+	}
+	return *v
+}
+
 func invalid(msg string) error {
 	return httpx.NewError(http.StatusBadRequest, papertrade.ErrInvalidBotConfig.Code, msg)
 }
@@ -323,18 +340,11 @@ func rejection(err error) error {
 	return httpx.Internal(err)
 }
 
-func fromStore(c store.SignalBotConfig) signalbot.Config {
-	return signalbot.Config{
-		Enabled: c.Enabled, Timeframe: c.Timeframe, MarginUSDT: c.MarginUSDT, Leverage: c.Leverage,
-		MaxPositions: c.MaxPositions, StopLossPct: c.StopLossPct, TakeProfitPct: c.TakeProfitPct,
-	}
-}
-
 func toConfigDTO(c signalbot.Config, updated *time.Time) configDTO {
 	return configDTO{
 		Enabled: c.Enabled, Timeframe: c.Timeframe, MarginUSDT: c.MarginUSDT.String(), Leverage: c.Leverage,
 		MaxPositions: c.MaxPositions, StopLossPct: c.StopLossPct.String(), TakeProfitPct: c.TakeProfitPct.String(),
-		UpdatedAt: updated,
+		Direction: c.Direction, SymbolScope: c.SymbolScope, OnOpposite: c.OnOpposite, UpdatedAt: updated,
 	}
 }
 
