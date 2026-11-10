@@ -56,7 +56,7 @@ export const metadata: Metadata = {
 
 export const viewport: Viewport = {
   themeColor: [
-    { media: '(prefers-color-scheme: dark)', color: '#0b0e13' },
+    { media: '(prefers-color-scheme: dark)', color: '#0e0e10' },
     { media: '(prefers-color-scheme: light)', color: '#ffffff' },
   ],
   // Matches the media queries above rather than pinning one scheme, so browser UI (form

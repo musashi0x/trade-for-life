@@ -7,53 +7,64 @@
  * uses a raw hex or a `dark:` variant is a bug, not a shortcut.
  */
 @theme {
-  --color-page: #07090d;
-  --color-surface: #0b0e13;
-  --color-panel: #0e1319;
-  --color-surface-raised: #141922;
-  --color-surface-hover: #1c222d;
-  --color-row-hover: #141b24;
-  --color-row-sel: #151d27;
-  --color-border-subtle: #232b38;
-  --color-border-strong: #2b3442;
-  --color-border-focus: #3d4657;
-  --color-hairline: #12171f;
-  --color-text-primary: #e6eaf2;
-  --color-text-strong: #cfd6e4;
-  --color-text-secondary: #a7b1c2;
-  --color-text-muted: #8b95a7;
-  --color-text-dim: #6b7688;
-  --color-text-faint: #4d5768;
-  --color-text-ghost: #5c6678;
-  --color-up: #16c784;
-  --color-down: #ea3943;
-  --color-accent: #4c8dff;
-  --color-accent-hover: #7aabff;
-  --color-warn: #f0b90b;
-  --color-warn-border: #5a4a15;
-  --color-warn-bg: #241f10;
-  --color-spark-mid: #333c4a;
-  --color-chart-grid: #151c25;
-  --color-overlay: rgba(4, 6, 9, 0.72);
+  /*
+   * Apple-inspired: system font (SF on Apple devices, never bundled), softer corners, and
+   * Apple's system greys, blue, green and red. Light up/down use the accessible variants.
+   */
+  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif;
+  --radius-sm: 0.375rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.75rem;
+  --radius-xl: 1.125rem;
+  --radius-2xl: 1.5rem;
+
+  --color-page: #000000;
+  --color-surface: #0e0e10;
+  --color-panel: #161618;
+  --color-surface-raised: #1c1c1e;
+  --color-surface-hover: #2c2c2e;
+  --color-row-hover: #1c1c1e;
+  --color-row-sel: #16233a;
+  --color-border-subtle: #2c2c2e;
+  --color-border-strong: #38383a;
+  --color-border-focus: #48484a;
+  --color-hairline: #1c1c1e;
+  --color-text-primary: #f5f5f7;
+  --color-text-strong: #e5e5ea;
+  --color-text-secondary: #aeaeb2;
+  --color-text-muted: #98989d;
+  --color-text-dim: #8e8e93;
+  --color-text-faint: #636366;
+  --color-text-ghost: #6e6e73;
+  --color-up: #30d158;
+  --color-down: #ff453a;
+  --color-accent: #0a84ff;
+  --color-accent-hover: #409cff;
+  --color-warn: #ffd60a;
+  --color-warn-border: #5c4d0a;
+  --color-warn-bg: #2a2405;
+  --color-spark-mid: #3a3a3c;
+  --color-chart-grid: #1c1c1e;
+  --color-overlay: rgba(0, 0, 0, 0.6);
   --color-modal-shadow: rgba(0, 0, 0, 0.6);
 
   /*
    * Paper-trading workspace (/paper). Bid and ask are their own pair rather than up/down:
-   * the book, tape, candles and order buttons read as one Binance-style market surface, while
-   * up/down stay the scanner's trend colours. Depth and volume tints are rgba so the canvas
+   * the book, tape, candles and order buttons read as one market surface, while up/down stay
+   * the scanner's trend colours (the values match today, the names keep them separable). Depth and volume tints are rgba so the canvas
    * chart can take them verbatim from getComputedStyle.
    */
-  --color-bid: #0ecb81;
-  --color-ask: #f6465d;
-  --color-bid-depth: rgba(14, 203, 129, 0.13);
-  --color-ask-depth: rgba(246, 70, 93, 0.13);
-  --color-bid-volume: rgba(14, 203, 129, 0.38);
-  --color-ask-volume: rgba(246, 70, 93, 0.38);
+  --color-bid: #30d158;
+  --color-ask: #ff453a;
+  --color-bid-depth: rgba(48, 209, 88, 0.14);
+  --color-ask-depth: rgba(255, 69, 58, 0.14);
+  --color-bid-volume: rgba(48, 209, 88, 0.38);
+  --color-ask-volume: rgba(255, 69, 58, 0.38);
   --color-on-signal: #ffffff;
-  --color-desk: #06080b;
-  --color-desk-panel: #0d1116;
-  --color-desk-field: #161b22;
-  --color-desk-border: #1b222c;
+  --color-desk: #000000;
+  --color-desk-panel: #1c1c1e;
+  --color-desk-field: #2c2c2e;
+  --color-desk-border: #2c2c2e;
 }
 
 /*
@@ -63,51 +74,51 @@
  * The elevation order inverts rather than mirrors: in dark, the page is the darkest layer
  * and panels lift out of it; on light, the page is the tinted layer and panels are plain
  * white. Up/down and accent are darkened well past their dark-theme values — #16c784 on
- * white is roughly 2:1 against text, which is unreadable for a price column.
+ * white is roughly 2:1 against text (the light values are Apple's accessible greens and reds), which is unreadable for a price column.
  */
 :root[data-theme='light'] {
-  --color-page: #f2f4f8;
+  --color-page: #f5f5f7;
   --color-surface: #ffffff;
   --color-panel: #ffffff;
   --color-surface-raised: #ffffff;
-  --color-surface-hover: #e9edf4;
-  --color-row-hover: #eef1f7;
-  --color-row-sel: #e2ebfb;
-  --color-border-subtle: #dde2ea;
-  --color-border-strong: #c5ccd8;
-  --color-border-focus: #9aa4b4;
-  --color-hairline: #eaeef4;
-  --color-text-primary: #0f141c;
-  --color-text-strong: #232b37;
-  --color-text-secondary: #414b5b;
-  --color-text-muted: #566072;
-  --color-text-dim: #677183;
-  --color-text-faint: #808a9b;
-  --color-text-ghost: #737d8e;
-  --color-up: #0b8f5b;
-  --color-down: #c62330;
-  --color-accent: #1f5fd8;
-  --color-accent-hover: #1747a5;
+  --color-surface-hover: #e8e8ed;
+  --color-row-hover: #f5f5f7;
+  --color-row-sel: #e8f1fd;
+  --color-border-subtle: #e5e5ea;
+  --color-border-strong: #d2d2d7;
+  --color-border-focus: #a1a1a6;
+  --color-hairline: #f0f0f2;
+  --color-text-primary: #1d1d1f;
+  --color-text-strong: #333336;
+  --color-text-secondary: #424245;
+  --color-text-muted: #6e6e73;
+  --color-text-dim: #737378;
+  --color-text-faint: #86868b;
+  --color-text-ghost: #7d7d82;
+  --color-up: #248a3d;
+  --color-down: #d70015;
+  --color-accent: #0071e3;
+  --color-accent-hover: #005bbf;
   --color-warn: #8a5d00;
   --color-warn-border: #e3ca8b;
   --color-warn-bg: #fbf3de;
-  --color-spark-mid: #b9c1cf;
-  --color-chart-grid: #e4e9f1;
-  --color-overlay: rgba(23, 30, 41, 0.42);
+  --color-spark-mid: #c7c7cc;
+  --color-chart-grid: #ececf0;
+  --color-overlay: rgba(0, 0, 0, 0.32);
   /* A dark-theme drop shadow reads as smudge on white — lift is carried by the border there. */
-  --color-modal-shadow: rgba(15, 23, 42, 0.16);
+  --color-modal-shadow: rgba(0, 0, 0, 0.12);
 
-  --color-bid: #03a66d;
-  --color-ask: #cf304a;
-  --color-bid-depth: rgba(3, 166, 109, 0.11);
-  --color-ask-depth: rgba(207, 48, 74, 0.1);
-  --color-bid-volume: rgba(3, 166, 109, 0.32);
-  --color-ask-volume: rgba(207, 48, 74, 0.32);
+  --color-bid: #248a3d;
+  --color-ask: #d70015;
+  --color-bid-depth: rgba(36, 138, 61, 0.1);
+  --color-ask-depth: rgba(215, 0, 21, 0.09);
+  --color-bid-volume: rgba(36, 138, 61, 0.3);
+  --color-ask-volume: rgba(215, 0, 21, 0.3);
   --color-on-signal: #ffffff;
-  --color-desk: #eef1f5;
+  --color-desk: #f5f5f7;
   --color-desk-panel: #ffffff;
-  --color-desk-field: #f4f6f9;
-  --color-desk-border: #e3e7ee;
+  --color-desk-field: #f5f5f7;
+  --color-desk-border: #e5e5ea;
 }
 
 html {
