@@ -1,14 +1,14 @@
 'use client';
 
 import type { FuturesPremiumIndex } from '@trade-for-life/contracts';
+import { SymbolPicker } from '@/components/trade/SymbolPicker';
 import { useMarketSlice } from '@/hooks/useMarketStream';
+import type { UniverseResult } from '@/hooks/useUniverse';
 import { decimalSign, formatDecimal } from '@/lib/paper/decimal';
 import { baseOf, formatAtTick, formatCompact } from '@/lib/trade/display';
 import type { MarketStore } from '@/lib/trade/marketStore';
 import { formatCountdown, formatFundingRate } from '@/lib/futures/display';
 
-/** Futures symbols offered in the picker; any listed USDT perpetual can be typed in. */
-export const FUTURES_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT'] as const;
 
 function Stat({ label, value, tone }: { label: string; value: string; tone?: 'up' | 'down' }) {
   const color =
@@ -41,6 +41,7 @@ export function FuturesHeader({
   stale,
   now,
   onSymbol,
+  universe,
   tickSize,
   children,
 }: {
@@ -52,6 +53,8 @@ export function FuturesHeader({
   stale: boolean;
   now: number;
   onSymbol: (symbol: string) => void;
+  /** Pairs for the picker. shortcut: the spot universe, since no futures universe endpoint exists; a spot-only pair opens and its rules fetch fails with a visible error. Add `/v1/futures/universe` if that bites. */
+  universe: UniverseResult;
   children?: React.ReactNode;
 }) {
   const ticker = useMarketSlice(store, (s) => s.ticker);
@@ -61,38 +64,19 @@ export function FuturesHeader({
   const base = baseOf(symbol);
   return (
     <header className="flex flex-wrap items-center gap-x-6 gap-y-2 bg-[var(--color-desk-panel)] px-3 py-2">
-      <form
-        className="flex items-center gap-2"
-        onSubmit={(e) => {
-          e.preventDefault();
-          const value = new FormData(e.currentTarget).get('symbol');
-          if (typeof value === 'string' && value.trim()) onSymbol(value.trim().toUpperCase());
-        }}
-      >
-        <label className="sr-only" htmlFor="futures-symbol">
-          Symbol
-        </label>
-        <div className="flex flex-col leading-tight">
-          <input
-            id="futures-symbol"
-            name="symbol"
-            key={symbol}
-            defaultValue={symbol}
-            list="futures-symbols"
-            spellCheck={false}
-            autoComplete="off"
-            className="w-32 rounded bg-transparent px-1 text-[18px] font-semibold uppercase text-[var(--color-text-primary)] outline-none hover:bg-[var(--color-desk-field)] focus:bg-[var(--color-desk-field)] focus:ring-2 focus:ring-[var(--color-accent)]"
-          />
-          <span className="px-1 text-[11px] text-[var(--color-text-dim)] underline decoration-dotted underline-offset-2">
-            Perpetual
-          </span>
-        </div>
-        <datalist id="futures-symbols">
-          {FUTURES_SYMBOLS.map((s) => (
-            <option key={s} value={s} />
-          ))}
-        </datalist>
-      </form>
+      <div className="flex flex-col leading-tight">
+        <SymbolPicker
+          symbol={symbol}
+          baseAsset={base}
+          quoteAsset={symbol.slice(base.length) || 'USDT'}
+          universe={universe.symbols}
+          universeStatus={universe.status}
+          onSelect={onSymbol}
+        />
+        <span className="px-1.5 text-[11px] text-[var(--color-text-dim)] underline decoration-dotted underline-offset-2">
+          Perpetual
+        </span>
+      </div>
       <span
         aria-label="Last price"
         className={`text-[20px] font-semibold tabular-nums ${
