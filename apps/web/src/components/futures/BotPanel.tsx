@@ -35,7 +35,8 @@ export function BotPanel({
   const open = openPnl(botPositions(account?.positions ?? [], openOrders).map((b) => b.position));
   return (
     <div className="flex flex-col gap-4 p-3">
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-[var(--color-text-secondary)]">
+      {/* Sticky: the dock is short, so scrolling the decisions would otherwise hide the link. */}
+      <div className="sticky top-0 z-10 -mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 bg-[var(--color-desk-panel)] pb-1 pt-3 text-[12px] text-[var(--color-text-secondary)]">
         <span className={`font-semibold ${config.enabled ? 'text-[var(--color-bid)]' : 'text-[var(--color-text-dim)]'}`}>
           {config.enabled ? '● On' : '○ Off'}
         </span>
@@ -46,9 +47,9 @@ export function BotPanel({
         </span>
         <Link
           href="/paper/futures/bot"
-          className="ml-auto rounded bg-[var(--color-accent)] px-3 py-1.5 text-[13px] font-semibold text-[var(--color-on-signal)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+          className="ml-auto shrink-0 whitespace-nowrap rounded bg-[var(--color-accent)] px-3 py-1.5 text-[13px] font-semibold text-[var(--color-on-signal)] hover:bg-[var(--color-accent-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
         >
-          Settings & full history →
+          Settings & full history
         </Link>
       </div>
       <BotSummary open={open} trades={trades} />
