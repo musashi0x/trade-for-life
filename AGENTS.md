@@ -196,6 +196,8 @@ Also useful for this repo: `golang-code-style`, `golang-structs-interfaces`, `go
 - Correlation: `request_id` on requests; scan cycles use cycle identifiers.
 - Prefer one **cycle summary** line (numeric fields as JSON numbers) over per-symbol info spam.
 - `error` = needs a human; `warn` = handled degradation.
+- Metrics: Prometheus default registry on a separate listener, `METRICS_ADDR` (empty = off; `:9100` in `deploy/compose.yml`), served by `httpx.ServeMetrics` from `cmd/api` and `cmd/worker`. HTTP metrics are recorded in `httpx.AccessLog`, labelled by route template (`c.Path()`), never the raw URL. Never mount `/metrics` on the API's public Echo.
+- Shipping: the `alloy` compose service (profile `grafana`, `deploy/config.alloy`) sends container logs and scraped metrics to Grafana Cloud; setup in `deploy/README.md` step 10.
 
 ### Web (`apps/web`)
 

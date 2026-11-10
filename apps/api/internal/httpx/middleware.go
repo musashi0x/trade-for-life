@@ -151,20 +151,27 @@ func AccessLog() echo.MiddlewareFunc {
 			if err != nil {
 				// The error handler has not run yet, so the response status is not final.
 				var apiErr *APIError
+				var echoErr *echo.HTTPError
 				switch {
 				case ClientGone(c, err):
 					status = StatusClientClosedRequest
 				case asAPIError(err, &apiErr):
 					status = apiErr.Status
+				case errors.As(err, &echoErr):
+					// The router's own 404/405; without this an unknown path counts as a 500.
+					status = echoErr.Code
 				default:
 					status = http.StatusInternalServerError
 				}
 			}
 
+			elapsed := time.Since(start)
+			observeRequest(c.Request().Method, c.Path(), status, elapsed)
+
 			logger := LoggerFrom(c)
 			attrs := []any{
 				slog.Int("status", status),
-				slog.Int64("duration_ms", time.Since(start).Milliseconds()),
+				slog.Int64("duration_ms", elapsed.Milliseconds()),
 			}
 
 			switch {

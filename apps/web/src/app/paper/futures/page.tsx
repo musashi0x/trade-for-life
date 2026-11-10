@@ -32,6 +32,7 @@ import { MarketModeSwitch } from '@/components/trade/MarketModeSwitch';
 import { useMarketDataClient } from '@/hooks/useMarketDataClient';
 import { useMarketStream } from '@/hooks/useMarketStream';
 import { useNow } from '@/hooks/useNow';
+import { useUniverse } from '@/hooks/useUniverse';
 import { usePaperFuturesActivity } from '@/hooks/usePaperFuturesActivity';
 import { usePaperFuturesClient } from '@/hooks/usePaperFuturesClient';
 import { ApiError } from '@/lib/api/marketData';
@@ -77,6 +78,7 @@ function FuturesWorkspace() {
   const symbol = symbolFrom(useSearchParams().get('symbol'));
   const client = usePaperFuturesClient();
   const marketClient = useMarketDataClient();
+  const universe = useUniverse(marketClient);
   const now = useNow(true, 1000);
   const [chartInterval, setChartInterval] = useState<Timeframe>(DEFAULT_INTERVAL);
   const orderForm = useRef<FuturesOrderFormHandle>(null);
@@ -311,6 +313,7 @@ function FuturesWorkspace() {
           stale={stale}
           now={now}
           onSymbol={selectSymbol}
+          universe={universe}
           tickSize={tickSize}
         >
           <MarketModeSwitch

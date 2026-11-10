@@ -223,3 +223,61 @@ scp /tmp/tfl-images.tar.gz user@vps:/tmp/
 ssh -t user@vps 'gunzip -c /tmp/tfl-images.tar.gz | sudo docker load && rm /tmp/tfl-images.tar.gz'
 ssh -t user@vps 'cd /opt/trade-for-life && git pull && sudo docker compose -f deploy/compose.yml up -d --no-build'
 ```
+
+## 10. Logs and metrics (Grafana Cloud)
+
+The `alloy` service (profile `grafana`, config `deploy/config.alloy`) ships two things to a
+Grafana Cloud free stack:
+
+- **Logs** of every container in the `tfl` project, read through the Docker socket, labelled
+  `service` (compose service name) and `level`. The Go services log JSON, so any field is a
+  query away: `{service="api"} | json | status >= 500`.
+- **Metrics** scraped every 60 s from the api and worker `/metrics` listeners (`METRICS_ADDR`,
+  port 9100 on the internal network, never proxied): Go runtime and process metrics plus
+  `http_requests_total` and `http_request_duration_seconds` labelled by route template.
+
+Setup:
+
+1. Create a free stack at grafana.com. Under **Connections**, open the Loki and the Prometheus
+   data source details and note each push URL and user ID (they differ). Create one
+   access-policy token with `logs:write` and `metrics:write`.
+2. Put the five `GRAFANA_CLOUD_*` values in `deploy/.env` and add `grafana` to
+   `COMPOSE_PROFILES` (for example `telegram,grafana`).
+3. `docker compose -f deploy/compose.yml up -d`. CI copies `config.alloy` with the compose file.
+4. Check `docker compose -f deploy/compose.yml logs alloy` for push errors, then in Grafana
+   **Explore**: `{app="tfl"}` for logs, `up{job="tfl"}` for metrics.
+
+Dashboard: `deploy/grafana/tfl-overview.json` (health, request rate, 5xx ratio, p95 latency by
+route, memory, goroutines, error logs). In Grafana Cloud, **Dashboards → New → Import**, upload
+it, and pick your stack's Prometheus and Loki data sources. Local Grafana loads it on start.
+
+Useful queries:
+
+```
+# 5xx ratio per route
+sum by (route) (rate(http_requests_total{status=~"5.."}[5m])) / sum by (route) (rate(http_requests_total[5m]))
+# p99 latency per route
+histogram_quantile(0.99, sum by (le, route) (rate(http_request_duration_seconds_bucket[5m])))
+# error lines across the stack
+sum by (service) (count_over_time({app="tfl", level="ERROR"}[5m]))
+```
+
+Free-tier limits worth knowing: 10k active series at one sample per minute (this stack stays
+well under that because routes are labelled by template; keep the 60 s scrape), 50 GB of logs a month, 14 days of retention. Alloy
+mounts the Docker socket, which is root on the host; keep its image pinned.
+
+### Local Grafana
+
+The root `docker-compose.yml` has Grafana, Loki and Prometheus behind the `observability`
+profile, so the pipeline can be tried without a Grafana Cloud account:
+
+```bash
+docker compose --profile observability up -d
+```
+
+Grafana is at http://localhost:3300 with no login. Prometheus there scrapes `go run` binaries
+started with `METRICS_ADDR=:9100` (api) and `METRICS_ADDR=:9101` (worker). For logs too, run
+this stack on your machine with the `grafana` profile and point its five variables at it:
+`GRAFANA_CLOUD_LOKI_URL=http://host.docker.internal:3100/loki/api/v1/push`,
+`GRAFANA_CLOUD_PROM_URL=http://host.docker.internal:9090/api/v1/write`, and any non-empty
+value for the two users and the token.

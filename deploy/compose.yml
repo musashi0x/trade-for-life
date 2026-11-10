@@ -31,6 +31,8 @@ x-go: &go
     REDIS_URL: redis://redis:6379
     WEB_ORIGINS: https://${WEB_DOMAIN:?set WEB_DOMAIN in deploy/.env}
     CLERK_AUTHORIZED_PARTIES: https://${WEB_DOMAIN}
+    # Prometheus listener for api and worker, scraped by the alloy service. Not published.
+    METRICS_ADDR: ':9100'
   logging: *logging
 
 services:
@@ -119,6 +121,31 @@ services:
       migrate:
         condition: service_completed_successfully
 
+  # Ships logs and metrics to Grafana Cloud (deploy/config.alloy). Opt-in via
+  # COMPOSE_PROFILES=…,grafana in deploy/.env: without credentials its config fails and
+  # unless-stopped would restart it in a loop.
+  # Only the five Grafana variables are passed, not the whole .env.
+  alloy:
+    image: grafana/alloy:v1.21.3
+    profiles: [grafana]
+    restart: unless-stopped
+    environment:
+      GRAFANA_CLOUD_LOKI_URL: ${GRAFANA_CLOUD_LOKI_URL:-}
+      GRAFANA_CLOUD_LOKI_USER: ${GRAFANA_CLOUD_LOKI_USER:-}
+      GRAFANA_CLOUD_PROM_URL: ${GRAFANA_CLOUD_PROM_URL:-}
+      GRAFANA_CLOUD_PROM_USER: ${GRAFANA_CLOUD_PROM_USER:-}
+      GRAFANA_CLOUD_API_TOKEN: ${GRAFANA_CLOUD_API_TOKEN:-}
+    # Runs as root to read the Docker socket, which is root-equivalent on the host even
+    # read-only; the image is pinned for that reason.
+    volumes:
+      - ./config.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Log read positions and the metrics WAL, so a restart neither re-ships nor drops.
+      - alloy-data:/var/lib/alloy/data
+    mem_limit: 256m
+    security_opt: ['no-new-privileges:true']
+    logging: *logging
+
   web:
     build:
       context: ..
@@ -175,3 +202,4 @@ volumes:
   redis-data:
   caddy-data:
   caddy-config:
+  alloy-data:

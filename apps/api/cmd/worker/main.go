@@ -25,6 +25,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/cache"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/config"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/crossover"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/httpx"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/ingest"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
@@ -100,6 +101,10 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if cfg.MetricsAddr != "" {
+		go httpx.ServeMetrics(ctx, cfg.MetricsAddr, logger)
+	}
 
 	db, err := store.Open(ctx, cfg.DatabaseURL)
 	if err != nil {
