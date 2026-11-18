@@ -324,18 +324,21 @@ type ScanResult struct {
 }
 
 type SignalBotConfig struct {
-	ClerkUserID   string
-	Enabled       bool
-	Timeframe     string
-	MarginUsdt    decimal.Decimal
-	Leverage      int32
-	MaxPositions  int32
-	StopLossPct   decimal.Decimal
-	TakeProfitPct decimal.Decimal
-	UpdatedAt     pgtype.Timestamptz
-	Direction     string
-	SymbolScope   string
-	OnOpposite    string
+	ClerkUserID    string
+	Enabled        bool
+	Timeframe      string
+	MarginUsdt     decimal.Decimal
+	Leverage       int32
+	MaxPositions   int32
+	StopLossPct    decimal.Decimal
+	TakeProfitPct  decimal.Decimal
+	UpdatedAt      pgtype.Timestamptz
+	Direction      string
+	SymbolScope    string
+	OnOpposite     string
+	EntryBollinger bool
+	MinVolumeRatio decimal.Decimal
+	TrailingStop   string
 }
 
 type SignalBotCursor struct {

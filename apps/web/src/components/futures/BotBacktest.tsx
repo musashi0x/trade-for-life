@@ -8,6 +8,7 @@ import { describePaperError } from '@/lib/paper/errors';
 import { decimalSign, formatPrice, formatQuote } from '@/lib/paper/decimal';
 import { BOT_BACKTEST_CLOSE_TEXT, BOT_REASON_TEXT } from '@/lib/futures/bot';
 import { TradeField } from '@/components/trade/TradeField';
+import { FormNote } from '@/components/trade/formParts';
 import { Segmented } from '@/components/ui/Segmented';
 import { StatGrid, StatTile } from './BotSummary';
 import { BotRow, BotTable, TD, directionClass, formatWhen, signedClass } from './BotTables';
@@ -34,8 +35,11 @@ export function BotBacktest({ client, settings }: { client: PaperFuturesClient |
   const [error, setError] = useState<{ text: string; retry: boolean } | null>(null);
   const [result, setResult] = useState<SignalBotBacktestResult | null>(null);
 
+  // The server refuses a trailing stop: the replay has no spot EMA7 to trail on.
+  const trailing = settings.trailingStop === 'EMA7';
+
   async function run() {
-    if (!client) return;
+    if (!client || trailing) return;
     setRunning(true);
     setError(null);
     const to = new Date();
@@ -69,6 +73,11 @@ export function BotBacktest({ client, settings }: { client: PaperFuturesClient |
         settings in the form (saved or not). Entries and exits use 15-minute mark-price candles; when one candle touches
         both the stop-loss and the take-profit, the stop-loss is assumed. Funding is not included. Nothing is traded.
       </p>
+      {trailing && (
+        <FormNote>
+          The backtest replays a fixed stop-loss only. Set the stop-loss mode to Fixed to run it.
+        </FormNote>
+      )}
       <div className="flex flex-wrap items-center gap-2">
         <div className="w-44">
           <TradeField label="Start with" unit="USDT" value={balance} onChange={setBalance} />
@@ -77,7 +86,7 @@ export function BotBacktest({ client, settings }: { client: PaperFuturesClient |
         <button
           type="button"
           onClick={run}
-          disabled={running || !client}
+          disabled={running || !client || trailing}
           className="ml-auto rounded bg-[var(--color-accent)] px-3 py-1.5 text-[13px] font-semibold text-[var(--color-on-signal)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] disabled:opacity-50"
         >
           {running ? 'Running…' : error?.retry ? 'Retry' : 'Run backtest'}

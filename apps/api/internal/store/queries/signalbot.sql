@@ -6,8 +6,8 @@ SELECT * FROM signal_bot_config WHERE clerk_user_id = $1;
 -- name: UpsertSignalBotConfig :one
 INSERT INTO signal_bot_config (
     clerk_user_id, enabled, timeframe, margin_usdt, leverage, max_positions, stop_loss_pct, take_profit_pct,
-    direction, symbol_scope, on_opposite
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+    direction, symbol_scope, on_opposite, entry_bollinger, min_volume_ratio, trailing_stop
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 ON CONFLICT (clerk_user_id) DO UPDATE
     SET enabled         = EXCLUDED.enabled,
         timeframe       = EXCLUDED.timeframe,
@@ -19,6 +19,9 @@ ON CONFLICT (clerk_user_id) DO UPDATE
         direction       = EXCLUDED.direction,
         symbol_scope    = EXCLUDED.symbol_scope,
         on_opposite     = EXCLUDED.on_opposite,
+        entry_bollinger = EXCLUDED.entry_bollinger,
+        min_volume_ratio = EXCLUDED.min_volume_ratio,
+        trailing_stop   = EXCLUDED.trailing_stop,
         updated_at      = NOW()
 RETURNING *;
 

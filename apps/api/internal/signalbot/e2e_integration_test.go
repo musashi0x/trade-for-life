@@ -95,6 +95,7 @@ func TestSignalBotEndToEnd(t *testing.T) {
 		ClerkUserID: user, Enabled: true, Timeframe: "4h", MarginUSDT: d("100"), Leverage: 3,
 		MaxPositions: 5, StopLossPct: d("2"), TakeProfitPct: d("4"),
 		Direction: signalbot.TradeBoth, SymbolScope: signalbot.ScopeWatchlist, OnOpposite: signalbot.OppositeReverse,
+		TrailingStop: signalbot.TrailingOff,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -217,5 +218,65 @@ func TestSignalBotEndToEnd(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("close announced %d times, want once", n)
+	}
+}
+
+// TestEntryContextSurvivesStorage: the producer's entry context reaches the bot through the
+// same read paths the live loop and the backtest use, so a filtered bot can pass a signal.
+func TestEntryContextSurvivesStorage(t *testing.T) {
+	ctx := context.Background()
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		dsn = "postgres://tfl:tfl@localhost:55432/tfl?sslmode=disable"
+	}
+	db, err := store.Open(ctx, dsn)
+	if err != nil {
+		t.Skipf("postgres unreachable: %v", err)
+	}
+	t.Cleanup(db.Close)
+
+	open := time.Now().UTC().Truncate(time.Hour).Add(-time.Hour)
+	symbol := "ZZCTX" + uuid.NewString()[:8] + "USDT"
+	bb, vol := 99.5, 1.8
+	ev := &crossover.Event{
+		EventID: crossover.EventID(symbol, "15m", open.UnixMilli()), Symbol: symbol, Timeframe: "15m", Direction: "UP",
+		ConfirmClose: 100, ConfirmCandleOpenTime: open.Format(time.RFC3339), CrossCandleOpenTime: open.Add(-15 * time.Minute).Format(time.RFC3339),
+		Ema7AtConfirm: 99.9, Ema25AtConfirm: 99.8, DetectedAt: time.Now().UTC().Format(time.RFC3339Nano), BBMiddle: &bb, VolumeRatio: &vol,
+	}
+	t.Cleanup(func() {
+		_, _ = db.Pool.Exec(context.Background(), `DELETE FROM market_signals WHERE event_id = $1`, ev.EventID)
+	})
+	if err := store.NewSignalStore(db).Record(ctx, ev); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := signalbot.DefaultConfig()
+	cfg.EntryBollinger, cfg.MinVolumeRatio = true, d("1.5")
+	botStore := store.NewSignalBotStore(db)
+	between, err := botStore.CrossoversBetween(ctx, "15m", open, open.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := botStore.CrossoversAfter(ctx, 0, 1_000_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var live *store.MarketSignal
+	for i := range after {
+		if after[i].EventID == ev.EventID {
+			live = &after[i]
+		}
+	}
+	if len(between) != 1 || live == nil {
+		t.Fatalf("read back %d via CrossoversBetween, found in CrossoversAfter: %v", len(between), live != nil)
+	}
+	for name, sig := range map[string]store.MarketSignal{"between": between[0], "after": *live} {
+		if msg := signalbot.EntryFilter(sig, cfg); msg != "" {
+			t.Errorf("%s: EntryFilter = %q, want pass", name, msg)
+		}
+	}
+	cfg.MinVolumeRatio = d("2")
+	if msg := signalbot.EntryFilter(between[0], cfg); msg == "" {
+		t.Error("volume 1.8 passed a 2× filter")
 	}
 }

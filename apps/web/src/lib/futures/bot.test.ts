@@ -82,13 +82,27 @@ describe('withBotDefaults', () => {
       direction: 'BOTH',
       symbolScope: 'WATCHLIST',
       onOpposite: 'REVERSE',
+      entryBollinger: false,
+      minVolumeRatio: '0',
+      trailingStop: 'OFF',
     });
     expect(
-      withBotDefaults({ ...old, direction: 'SHORT', symbolScope: 'ALL', onOpposite: 'IGNORE' }),
+      withBotDefaults({
+        ...old,
+        direction: 'SHORT',
+        symbolScope: 'ALL',
+        onOpposite: 'IGNORE',
+        entryBollinger: true,
+        minVolumeRatio: '1.5',
+        trailingStop: 'EMA7',
+      }),
     ).toMatchObject({
       direction: 'SHORT',
       symbolScope: 'ALL',
       onOpposite: 'IGNORE',
+      entryBollinger: true,
+      minVolumeRatio: '1.5',
+      trailingStop: 'EMA7',
     });
   });
 });

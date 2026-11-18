@@ -84,7 +84,8 @@ type MarketSignal struct {
 	DetectedAt     time.Time
 	CatchUp        bool
 	CreatedAt      time.Time
-	// Details is the kind's own measurements as a JSON object, `{}` for a crossover. Never
+	// Details is the kind's own measurements as a JSON object. A crossover carries the entry
+	// context (bbMiddle, volumeRatio) when the producer had enough candles, else `{}`. Never
 	// empty or null, so a caller can embed it as is.
 	Details json.RawMessage
 }
@@ -151,6 +152,12 @@ func (s *SignalStore) RecordSignal(ctx context.Context, record SignalRecord) err
 	return nil
 }
 
+// Crossover detail keys: the entry context the signal bot's filters read.
+const (
+	DetailBBMiddle    = "bbMiddle"
+	DetailVolumeRatio = "volumeRatio"
+)
+
 // recordFromEvent adapts the crossover producer's payload. The detector formats times as
 // RFC 3339, so they are parsed here, once, at the store boundary.
 func recordFromEvent(event *crossover.Event) (SignalRecord, error) {
@@ -169,7 +176,19 @@ func recordFromEvent(event *crossover.Event) (SignalRecord, error) {
 	if err != nil {
 		return SignalRecord{}, fmt.Errorf("parse detected at: %w", err)
 	}
+	details := map[string]any{}
+	if event.BBMiddle != nil {
+		bb, err := finiteDecimal("bbMiddle", *event.BBMiddle)
+		if err != nil {
+			return SignalRecord{}, err
+		}
+		details[DetailBBMiddle] = bb.String()
+	}
+	if event.VolumeRatio != nil {
+		details[DetailVolumeRatio] = *event.VolumeRatio
+	}
 	return SignalRecord{
+		Details:        details,
 		EventID:        event.EventID,
 		Kind:           SignalKindCrossoverConfirmed,
 		Symbol:         event.Symbol,

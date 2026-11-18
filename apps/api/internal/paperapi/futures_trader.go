@@ -155,6 +155,29 @@ func (t *FuturesTrader) Cancel(ctx context.Context, owner string, orderID uuid.U
 	return order, nil
 }
 
+// AmendStop moves an open STOP_MARKET order's trigger price, checked against a fresh sample
+// of its working price, and re-announces the order so the matcher triggers on the new price.
+func (t *FuturesTrader) AmendStop(ctx context.Context, owner string, order store.FuturesOrder, stop decimal.Decimal) (store.FuturesOrder, error) {
+	fresh := t.FreshLast
+	if order.WorkingType == paperfutures.MarkPrice {
+		fresh = t.FreshMark
+	}
+	working, ok, err := fresh(ctx, order.Symbol)
+	if err != nil {
+		return store.FuturesOrder{}, err
+	}
+	if !ok {
+		return store.FuturesOrder{}, paperfutures.ErrPriceUnavailable
+	}
+	amended, err := t.store.AmendStopPrice(ctx, owner, order.ID, stop, working)
+	if err != nil {
+		return store.FuturesOrder{}, err
+	}
+	ref := amended.Ref()
+	t.publish(ctx, paperbus.FuturesMessage{Op: paperbus.FuturesOpAddOrder, Order: &ref})
+	return amended, nil
+}
+
 // SetLeverage sets the owner's leverage for a symbol within its bracket maximum, which it
 // returns.
 func (t *FuturesTrader) SetLeverage(ctx context.Context, owner, raw string, leverage int) (string, int, error) {

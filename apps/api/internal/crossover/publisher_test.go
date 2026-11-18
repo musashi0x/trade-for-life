@@ -399,3 +399,29 @@ func TestPublisher_PublishFailureStillRecords(t *testing.T) {
 		t.Errorf("record_failures = %d, want 0", summary.RecordFailures)
 	}
 }
+
+// TestPublisher_ShortTimeframeRecordsWithoutAlert: a 5m confirm is recorded for the signal
+// bot and the feed but never reaches the Telegram channel.
+func TestPublisher_ShortTimeframeRecordsWithoutAlert(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	rec := &fakeRecorder{}
+	p := NewPublisher(PublisherOptions{Redis: rdb, Recorder: rec})
+	sub := subscribe(t, rdb)
+
+	candles := crossSeries()
+	ctx := context.Background()
+	p.Cross(ctx, "BTCUSDT", indicators.TF5m, candles[:31])
+	p.Cross(ctx, "BTCUSDT", indicators.TF5m, candles[:32])
+
+	if len(rec.events) != 1 {
+		t.Fatalf("recorded %d events, want 1", len(rec.events))
+	}
+	if ev := rec.events[0]; ev.BBMiddle == nil || ev.VolumeRatio == nil {
+		t.Errorf("entry context missing: bbMiddle %v, volumeRatio %v", ev.BBMiddle, ev.VolumeRatio)
+	}
+	if msg, ok := receiveWithin(t, sub, 300*time.Millisecond); ok {
+		t.Fatalf("a 5m confirm reached the channel: %s", msg.Payload)
+	}
+}

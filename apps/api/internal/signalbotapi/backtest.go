@@ -146,6 +146,12 @@ func (h *Handlers) Backtest(c echo.Context) error {
 	if err := signalbot.ValidateConfig(cfg); err != nil {
 		return rejection(err)
 	}
+	// shortcut: the replay has only 15-minute mark candles, not the spot series EMA7 trails on,
+	// so it refuses rather than report a fixed stop as the trailing one. Simulate it from
+	// aggregated mark candles if users need trailing results.
+	if cfg.TrailingStop != signalbot.TrailingOff {
+		return invalid("the backtest does not simulate the EMA7 trailing stop; set the stop-loss to fixed to backtest")
+	}
 	bt := h.backtest
 	start, from, to, err := backtestBounds(body, bt.Now())
 	if err != nil {

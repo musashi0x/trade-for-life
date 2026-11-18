@@ -82,33 +82,40 @@ func (h *Handlers) Register(g *echo.Group) {
 }
 
 type configDTO struct {
-	Enabled       bool       `json:"enabled"`
-	Timeframe     string     `json:"timeframe"`
-	MarginUSDT    string     `json:"marginUsdt"`
-	Leverage      int        `json:"leverage"`
-	MaxPositions  int        `json:"maxPositions"`
-	StopLossPct   string     `json:"stopLossPct"`
-	TakeProfitPct string     `json:"takeProfitPct"`
-	Direction     string     `json:"direction"`
-	SymbolScope   string     `json:"symbolScope"`
-	OnOpposite    string     `json:"onOpposite"`
-	UpdatedAt     *time.Time `json:"updatedAt"`
+	Enabled       bool   `json:"enabled"`
+	Timeframe     string `json:"timeframe"`
+	MarginUSDT    string `json:"marginUsdt"`
+	Leverage      int    `json:"leverage"`
+	MaxPositions  int    `json:"maxPositions"`
+	StopLossPct   string `json:"stopLossPct"`
+	TakeProfitPct string `json:"takeProfitPct"`
+	Direction     string `json:"direction"`
+	SymbolScope   string `json:"symbolScope"`
+	OnOpposite    string `json:"onOpposite"`
+	// EntryBollinger, MinVolumeRatio ("0" is off) and TrailingStop (OFF or EMA7).
+	EntryBollinger bool       `json:"entryBollinger"`
+	MinVolumeRatio string     `json:"minVolumeRatio"`
+	TrailingStop   string     `json:"trailingStop"`
+	UpdatedAt      *time.Time `json:"updatedAt"`
 }
 
 // configBody is the PUT body: the whole configuration. Every field is required except the
-// three options added later, which default to the behaviour from before they existed, so a web
+// options added later, which default to the behaviour from before they existed, so a web
 // build older than the API keeps saving.
 type configBody struct {
-	Enabled       *bool   `json:"enabled"`
-	Timeframe     *string `json:"timeframe"`
-	MarginUSDT    *string `json:"marginUsdt"`
-	Leverage      *int    `json:"leverage"`
-	MaxPositions  *int    `json:"maxPositions"`
-	StopLossPct   *string `json:"stopLossPct"`
-	TakeProfitPct *string `json:"takeProfitPct"`
-	Direction     *string `json:"direction"`
-	SymbolScope   *string `json:"symbolScope"`
-	OnOpposite    *string `json:"onOpposite"`
+	Enabled        *bool   `json:"enabled"`
+	Timeframe      *string `json:"timeframe"`
+	MarginUSDT     *string `json:"marginUsdt"`
+	Leverage       *int    `json:"leverage"`
+	MaxPositions   *int    `json:"maxPositions"`
+	StopLossPct    *string `json:"stopLossPct"`
+	TakeProfitPct  *string `json:"takeProfitPct"`
+	Direction      *string `json:"direction"`
+	SymbolScope    *string `json:"symbolScope"`
+	OnOpposite     *string `json:"onOpposite"`
+	EntryBollinger *bool   `json:"entryBollinger"`
+	MinVolumeRatio *string `json:"minVolumeRatio"`
+	TrailingStop   *string `json:"trailingStop"`
 }
 
 type decisionDTO struct {
@@ -297,7 +304,15 @@ func configFrom(body configBody) (signalbot.Config, error) {
 	cfg := signalbot.Config{
 		Enabled: *body.Enabled, Timeframe: *body.Timeframe, Leverage: *body.Leverage, MaxPositions: *body.MaxPositions,
 		Direction: orDefault(body.Direction, def.Direction), SymbolScope: orDefault(body.SymbolScope, def.SymbolScope),
-		OnOpposite: orDefault(body.OnOpposite, def.OnOpposite),
+		OnOpposite: orDefault(body.OnOpposite, def.OnOpposite), TrailingStop: orDefault(body.TrailingStop, def.TrailingStop),
+		EntryBollinger: body.EntryBollinger != nil && *body.EntryBollinger,
+	}
+	if body.MinVolumeRatio != nil {
+		v, err := decimal.NewFromString(*body.MinVolumeRatio)
+		if err != nil {
+			return signalbot.Config{}, invalid("minVolumeRatio must be a decimal string")
+		}
+		cfg.MinVolumeRatio = v
 	}
 	for _, f := range []struct {
 		name string
@@ -344,7 +359,9 @@ func toConfigDTO(c signalbot.Config, updated *time.Time) configDTO {
 	return configDTO{
 		Enabled: c.Enabled, Timeframe: c.Timeframe, MarginUSDT: c.MarginUSDT.String(), Leverage: c.Leverage,
 		MaxPositions: c.MaxPositions, StopLossPct: c.StopLossPct.String(), TakeProfitPct: c.TakeProfitPct.String(),
-		Direction: c.Direction, SymbolScope: c.SymbolScope, OnOpposite: c.OnOpposite, UpdatedAt: updated,
+		Direction: c.Direction, SymbolScope: c.SymbolScope, OnOpposite: c.OnOpposite,
+		EntryBollinger: c.EntryBollinger, MinVolumeRatio: c.MinVolumeRatio.String(), TrailingStop: c.TrailingStop,
+		UpdatedAt: updated,
 	}
 }
 

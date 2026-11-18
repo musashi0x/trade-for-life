@@ -255,10 +255,9 @@ func (l *Loop) analyzeAndStore(
 		newest[timeframe] = candles[len(candles)-1].OpenTime
 
 		// The cross+confirm detector reads the same series the classifier does, so it
-		// rides along here rather than loading candles a second time. Only the three
-		// timeframes that produce crossover alerts are handed over: the detector
-		// ignores the rest anyway, and skipping them here saves a Redis round trip per
-		// symbol per cycle for series that can never emit.
+		// rides along here rather than loading candles a second time. Only the
+		// timeframes the detector records are handed over: it ignores the rest anyway,
+		// and skipping them here saves a Redis round trip per symbol per cycle.
 		if crossover.IsSupportedTimeframe(string(timeframe)) {
 			l.crossSink.Cross(ctx, symbol, timeframe, candles)
 		}

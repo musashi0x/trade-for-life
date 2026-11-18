@@ -72,6 +72,9 @@ func (f *fakeFuturesStore) PlaceOrder(_ context.Context, _ string, p store.Futur
 func (f *fakeFuturesStore) CancelOrder(context.Context, string, uuid.UUID) (store.FuturesOrder, error) {
 	return store.FuturesOrder{}, f.cancelErr
 }
+func (f *fakeFuturesStore) AmendStopPrice(context.Context, string, uuid.UUID, decimal.Decimal, paperfutures.PriceSample) (store.FuturesOrder, error) {
+	return store.FuturesOrder{}, paperfutures.ErrOrderNotOpen
+}
 func (f *fakeFuturesStore) ListOrders(context.Context, string, store.FuturesListFilter, string, int) ([]store.FuturesOrder, string, error) {
 	return nil, "", nil
 }

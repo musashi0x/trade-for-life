@@ -29,6 +29,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"time"
 
@@ -42,10 +43,19 @@ import (
 // the same way.
 const ChannelName = "tfl.alerts.cross"
 
-// SupportedTimeframes is the set of timeframes the detector emits for. Other
-// timeframes' EMAs are still produced by the scan cycle for classification
-// but do not produce crossover events.
-var SupportedTimeframes = []string{"1h", "4h", "1d"}
+// SupportedTimeframes is the set of timeframes the detector emits and records
+// confirms for. Only AlertTimeframes among them are published to Telegram.
+var SupportedTimeframes = []string{"5m", "15m", "1h", "4h", "1d"}
+
+// AlertTimeframes are the timeframes whose confirms go out on ChannelName. The
+// short ones are recorded for the signal bot and the signals feed only: on
+// 5m a watchlist would get an alert every few minutes.
+var AlertTimeframes = []string{"1h", "4h", "1d"}
+
+// EntryPeriod is the window of the entry context recorded with each confirm:
+// the Bollinger middle band (the 20-candle mean close) and the volume
+// baseline (the mean volume of the 20 candles before the confirm).
+const EntryPeriod = 20
 
 // CatchUpWindow is how far back from the latest closed candle a cold (or
 // gapped) detector will replay. Confirms older than this are not published:
@@ -53,6 +63,18 @@ var SupportedTimeframes = []string{"1h", "4h", "1d"}
 // replaying a month of 1d confirms on the first cycle after enablement
 // would flood every linked chat.
 const CatchUpWindow = 48 * time.Hour
+
+// ShortCatchUpWindow replaces CatchUpWindow on the timeframes that never alert. 48 hours of
+// 5m candles is hundreds of confirms across the market on a cold start, all catch-up rows the
+// bot skips, queued ahead of the live signals it must trade within its age limit.
+const ShortCatchUpWindow = 2 * time.Hour
+
+func catchUpWindow(timeframe string) time.Duration {
+	if IsAlertTimeframe(timeframe) {
+		return CatchUpWindow
+	}
+	return ShortCatchUpWindow
+}
 
 // Direction is the cross direction, also the direction string the dispatcher
 // logs in the Telegram message.
@@ -84,6 +106,13 @@ type Event struct {
 	// — the detector replayed it after a gap. The dispatcher labels the
 	// Telegram message as a recovered older signal.
 	CatchUp bool `json:"catchUp,omitempty"`
+	// BBMiddle is the mean close of the EntryPeriod candles ending at the
+	// confirm candle; nil when the series is shorter.
+	BBMiddle *float64 `json:"bbMiddle,omitempty"`
+	// VolumeRatio is the confirm candle's volume over the mean volume of the
+	// EntryPeriod candles before it; nil when the series is shorter or that
+	// mean is zero.
+	VolumeRatio *float64 `json:"volumeRatio,omitempty"`
 }
 
 // state is the per-(symbol, timeframe) detector state persisted in Redis.
@@ -199,7 +228,7 @@ func (d *Detector) OnClosedCandle(ctx context.Context, symbol, timeframe string,
 		return nil, err
 	}
 
-	start := catchUpStart(candles, st)
+	start := catchUpStart(candles, st, catchUpWindow(timeframe))
 	if start >= n {
 		return nil, nil
 	}
@@ -225,9 +254,9 @@ func (d *Detector) OnClosedCandle(ctx context.Context, symbol, timeframe string,
 
 // catchUpStart is the first index that still needs evaluation. Index 0 is
 // never returned: evaluateAt needs a previous candle for the sign change.
-func catchUpStart(candles []indicators.Candle, st *state) int {
+func catchUpStart(candles []indicators.Candle, st *state, window time.Duration) int {
 	n := len(candles)
-	windowStart := candles[n-1].OpenTime - CatchUpWindow.Milliseconds()
+	windowStart := candles[n-1].OpenTime - window.Milliseconds()
 
 	var lastEval, pendingCross int64
 	if st != nil {
@@ -329,6 +358,7 @@ func (d *Detector) evaluateAt(
 		}
 		if confirmed {
 			ev := buildEvent(symbol, timeframe, confirmDir, last, prev, ema7Now, ema25Now, d.now(), i < len(candles)-1)
+			ev.BBMiddle, ev.VolumeRatio = entryContext(candles, i)
 			st.LastConfirmCandleOpen = last.OpenTime
 			st.LastSign = curSign
 			st.LastEvaluatedCandleOpen = last.OpenTime
@@ -379,6 +409,32 @@ func buildEvent(symbol, timeframe string, dir Direction, last, prev indicators.C
 		CatchUp:               catchUp,
 	}
 }
+
+// entryContext is the Bollinger middle band and relative volume at candles[i].
+func entryContext(candles []indicators.Candle, i int) (bbMiddle, volumeRatio *float64) {
+	if i+1 >= EntryPeriod {
+		var sum float64
+		for _, c := range candles[i+1-EntryPeriod : i+1] {
+			sum += c.Close
+		}
+		m := sum / EntryPeriod
+		bbMiddle = &m
+	}
+	if i >= EntryPeriod {
+		var sum float64
+		for _, c := range candles[i-EntryPeriod : i] {
+			sum += c.Volume
+		}
+		if sum > 0 {
+			r := candles[i].Volume / (sum / EntryPeriod)
+			volumeRatio = &r
+		}
+	}
+	return bbMiddle, volumeRatio
+}
+
+// IsAlertTimeframe reports whether confirms on tf are published to Telegram.
+func IsAlertTimeframe(tf string) bool { return slices.Contains(AlertTimeframes, tf) }
 
 // EventID is the public form of the idempotency key.
 func EventID(symbol, timeframe string, confirmOpenMillis int64) string {

@@ -41,6 +41,10 @@ const (
 // Parameters. They are constants rather than settings on purpose: a threshold that differs
 // per deployment changes what the feed means, and the page has nowhere to show one. To tune
 // one, change it here and in openspec/specs/market-signal-kinds together.
+// Timeframes are the timeframes the detectors evaluate. The crossover producer also covers
+// 5m and 15m; these detectors stay on the slower ones, where their thresholds were tuned.
+var Timeframes = []string{"1h", "4h", "1d"}
+
 const (
 	// VolumePeriod is how many candles before the evaluated one form the volume baseline.
 	// Twenty is a month of trading days on 1d and about a day on 1h, long enough that one

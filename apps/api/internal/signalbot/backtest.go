@@ -163,13 +163,18 @@ func Backtest(ctx context.Context, in BacktestInput) (BacktestResult, error) {
 	return b.result(), nil
 }
 
-// confirmClose is when the signal's confirmation candle closed: the time the bot trades it.
+// confirmClose is when the backtest trades a signal: the close of its confirmation candle,
+// rounded up to the next mark candle open.
+//
+// shortcut: a 5m confirm that closes inside a 15-minute mark candle waits up to 10 minutes for
+// the next one; fetch 5m mark candles for 5m backtests if that delay skews results.
 func confirmClose(sig store.MarketSignal) (int64, error) {
 	meta, err := indicators.Meta(sig.Timeframe)
 	if err != nil {
 		return 0, fmt.Errorf("signal %s: %w", sig.EventID, err)
 	}
-	return sig.CandleOpenTime.UnixMilli() + meta.DurationMs, nil
+	t := sig.CandleOpenTime.UnixMilli() + meta.DurationMs
+	return (t + BacktestCandleMs - 1) / BacktestCandleMs * BacktestCandleMs, nil
 }
 
 // handle decides one signal, in the live executor's order of checks.
@@ -180,7 +185,7 @@ func (b *backtest) handle(ctx context.Context, sig store.MarketSignal, t int64) 
 	if held != nil {
 		st.BotSide = held.pos.Side
 	}
-	action, reason := Decide(sig.Direction, st, cfg)
+	action, reason := Decide(sig.Direction, EntryFilter(sig, cfg) != "", st, cfg)
 	if action == ActionSkip || action == ActionHold {
 		b.skips[reason]++
 		return nil

@@ -11,6 +11,7 @@ import type {
   SignalBotDirection,
   SignalBotOnOpposite,
   SignalBotSymbolScope,
+  SignalBotTrailingStop,
 } from '@trade-for-life/contracts';
 import {
   add,
@@ -33,6 +34,8 @@ export interface BotOption<T extends string> {
 }
 
 export const BOT_TIMEFRAMES: readonly BotOption<SignalBotConfig['timeframe']>[] = [
+  { value: '5m', label: '5m', hint: 'Scalping: many signals and the most noise. Pair it with the filters.' },
+  { value: '15m', label: '15m', hint: 'Intraday: frequent signals; works well with the EMA7 trailing stop.' },
   { value: '1h', label: '1h', hint: 'More signals, shorter holds, more noise.' },
   { value: '4h', label: '4h', hint: 'A balance of signal count and reliability.' },
   { value: '1d', label: '1d', hint: 'Few signals; positions can stay open for days.' },
@@ -63,6 +66,24 @@ export const BOT_OPPOSITES: readonly BotOption<SignalBotOnOpposite>[] = [
   { value: 'IGNORE', label: 'Keep', hint: 'Leave the position to its stop-loss and take-profit.' },
 ];
 
+export const BOT_TRAILING: readonly BotOption<SignalBotTrailingStop>[] = [
+  { value: 'OFF', label: 'Fixed', hint: 'The stop-loss stays at its entry distance.' },
+  {
+    value: 'EMA7',
+    label: 'Trail EMA7',
+    hint: 'At each candle close the stop moves to EMA7 if that locks in more; a close beyond EMA7 exits at market.',
+  },
+];
+
+export const BOT_BOLLINGER: readonly BotOption<'OFF' | 'ON'>[] = [
+  { value: 'OFF', label: 'Off', hint: 'Every confirmed crossover may open a position.' },
+  {
+    value: 'ON',
+    label: 'Middle band',
+    hint: 'Long only when the confirm close is at or above the Bollinger middle band (20), short at or below it.',
+  },
+];
+
 export const BOT_STATUS_TEXT: Record<SignalBotDecisionStatus, string> = {
   OPENED: 'Opened',
   REVERSED: 'Reversed',
@@ -85,6 +106,7 @@ export const BOT_REASON_TEXT: Record<SignalBotDecisionReason, string> = {
   REJECTED: 'Order refused',
   DIRECTION_FILTERED: 'Direction turned off in the settings',
   OPPOSITE_IGNORED: 'Opposite signal kept the position (setting)',
+  ENTRY_FILTERED: 'Entry filter not met (Bollinger or volume)',
 };
 
 export const BOT_CLOSE_KIND_TEXT: Record<SignalBotCloseKind, string> = {
@@ -95,6 +117,7 @@ export const BOT_CLOSE_KIND_TEXT: Record<SignalBotCloseKind, string> = {
   MANUAL: 'Closed by you',
   LIQUIDATED: 'Liquidated',
   DELISTED: 'Delisted',
+  TRAILING_STOP: 'Trailing stop',
 };
 
 export const BOT_BACKTEST_CLOSE_TEXT: Record<SignalBotBacktestCloseKind, string> = {
@@ -107,7 +130,7 @@ export const BOT_BACKTEST_CLOSE_TEXT: Record<SignalBotBacktestCloseKind, string>
 
 /**
  * The configuration with the options an API older than them does not send filled in with the
- * behaviour it has: both directions, the watchlist, reverse.
+ * behaviour it has: both directions, the watchlist, reverse, no entry filter, a fixed stop.
  */
 export function withBotDefaults(c: SignalBotConfig): SignalBotConfig {
   return {
@@ -115,6 +138,9 @@ export function withBotDefaults(c: SignalBotConfig): SignalBotConfig {
     direction: c.direction ?? 'BOTH',
     symbolScope: c.symbolScope ?? 'WATCHLIST',
     onOpposite: c.onOpposite ?? 'REVERSE',
+    entryBollinger: c.entryBollinger ?? false,
+    minVolumeRatio: c.minVolumeRatio ?? '0',
+    trailingStop: c.trailingStop ?? 'OFF',
   };
 }
 
@@ -136,6 +162,9 @@ export function toBotDraft(c: SignalBotConfig): BotDraft {
     direction: c.direction,
     symbolScope: c.symbolScope,
     onOpposite: c.onOpposite,
+    entryBollinger: c.entryBollinger,
+    minVolumeRatio: c.minVolumeRatio,
+    trailingStop: c.trailingStop,
   };
 }
 

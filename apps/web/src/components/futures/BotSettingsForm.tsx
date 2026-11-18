@@ -6,10 +6,12 @@ import type { PaperFuturesClient } from '@/lib/api/paperFuturesClient';
 import { describePaperError } from '@/lib/paper/errors';
 import { formatQuote } from '@/lib/paper/decimal';
 import {
+  BOT_BOLLINGER,
   BOT_DIRECTIONS,
   BOT_OPPOSITES,
   BOT_SCOPES,
   BOT_TIMEFRAMES,
+  BOT_TRAILING,
   botRisk,
   toBotDraft,
   toBotRequest,
@@ -164,6 +166,29 @@ export function BotSettingsForm({
         />
       </Section>
 
+      <Section title="Entry filters">
+        <FormNote>
+          A crossover already confirms only when the next candle closes beyond EMA7. These add to
+          that.
+        </FormNote>
+        <OptionField
+          label="Bollinger Bands"
+          options={BOT_BOLLINGER}
+          value={draft.entryBollinger ? 'ON' : 'OFF'}
+          onChange={(v) => set({ entryBollinger: v === 'ON' })}
+        />
+        <TradeField
+          label="Minimum volume"
+          unit="× avg"
+          value={draft.minVolumeRatio}
+          onChange={(v) => set({ minVolumeRatio: v })}
+        />
+        <FormNote>
+          The confirm candle&apos;s volume must beat this multiple of the 20-candle average, for
+          example 1.2. 0 turns it off; otherwise 1–10.
+        </FormNote>
+      </Section>
+
       <Section title="Position size">
         <TradeField
           label="Margin per position"
@@ -210,6 +235,12 @@ export function BotSettingsForm({
             must be below it.
           </FormNote>
         )}
+        <OptionField
+          label="Stop-loss mode"
+          options={BOT_TRAILING}
+          value={draft.trailingStop}
+          onChange={(trailingStop) => set({ trailingStop })}
+        />
         <FormNote>
           Both close the whole position at the mark price, from the average entry. Stops are checked
           on 1-second samples, so a fast wick can pass one.
