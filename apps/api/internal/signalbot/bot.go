@@ -60,6 +60,7 @@ type Trader interface {
 	Place(ctx context.Context, owner string, req paperfutures.OrderRequest, clientOrderID string) (store.FuturesOrderResult, error)
 	Cancel(ctx context.Context, owner string, orderID uuid.UUID) (store.FuturesOrder, error)
 	SetLeverage(ctx context.Context, owner, symbol string, leverage int) (string, int, error)
+	AmendStop(ctx context.Context, owner string, order store.FuturesOrder, stop decimal.Decimal) (store.FuturesOrder, error)
 }
 
 // Notifier announces a position the bot opened (telegram.BotPublisher).
@@ -73,7 +74,9 @@ type Options struct {
 	Accounts Accounts
 	Trader   Trader
 	// Notifier is optional; nil announces nothing.
-	Notifier     Notifier
+	Notifier Notifier
+	// Candles is optional; nil leaves EMA7 trailing stops where they are.
+	Candles      Candles
 	PollInterval time.Duration
 	MaxSignalAge time.Duration
 	Retention    time.Duration
@@ -94,6 +97,13 @@ type Bot struct {
 	now      func() time.Time
 	// deadExits holds the exits already reported as not live, so each is logged once.
 	deadExits map[string]bool
+	candles   Candles
+	// trailed is the open time of the last candle each position's trailing stop was checked
+	// against, so a candle is applied once.
+	//
+	// shortcut: entries for closed positions are never removed; a long-lived worker holds one
+	// int64 per bot position it ever trailed. Prune against held positions if that grows.
+	trailed map[uuid.UUID]int64
 }
 
 // New builds a Bot.
@@ -106,12 +116,13 @@ func New(opts Options) *Bot {
 	}
 	return &Bot{store: opts.Store, accounts: opts.Accounts, trader: opts.Trader, notifier: opts.Notifier, poll: opts.PollInterval,
 		maxAge: opts.MaxSignalAge, keep: opts.Retention, log: opts.Logger, now: opts.Now,
-		deadExits: map[string]bool{}}
+		deadExits: map[string]bool{}, candles: opts.Candles, trailed: map[uuid.UUID]int64{}}
 }
 
 // cycle counts one tick's work for the summary line.
 type cycle struct {
 	signals, opened, reversed, closed, skipped, failed, orphans, repaired, closes, errors int
+	trailed, trailClosed                                                                  int
 }
 
 // Run ticks until ctx is cancelled. An error inside a tick is logged and retried on the next
@@ -148,7 +159,8 @@ func (b *Bot) Tick(ctx context.Context) {
 		b.log.Info("signalbot.cycle",
 			slog.Int("signals", c.signals), slog.Int("opened", c.opened), slog.Int("reversed", c.reversed), slog.Int("closed", c.closed),
 			slog.Int("skipped", c.skipped), slog.Int("failed", c.failed), slog.Int("orphans_cancelled", c.orphans),
-			slog.Int("exits_repaired", c.repaired), slog.Int("closes_notified", c.closes), slog.Int("errors", c.errors))
+			slog.Int("exits_repaired", c.repaired), slog.Int("closes_notified", c.closes),
+			slog.Int("stops_trailed", c.trailed), slog.Int("trailing_closes", c.trailClosed), slog.Int("errors", c.errors))
 	}()
 	// Closes are announced whatever happens below, and for disabled bots too: their positions
 	// still close.
@@ -318,6 +330,12 @@ func CloseKind(cl store.SignalBotClose) string {
 	}
 	switch cl.ExitClientOrderID[strings.LastIndexByte(cl.ExitClientOrderID, '-')+1:] {
 	case LegStopLoss:
+		// A stop-loss starts on the losing side of the entry; one that closed in profit was
+		// moved there by the EMA7 trailing stop.
+		up := cl.ExitPrice.GreaterThan(cl.EntryPrice)
+		if (cl.Direction == DirectionUp && up) || (cl.Direction == DirectionDown && cl.ExitPrice.LessThan(cl.EntryPrice)) {
+			return telegram.BotCloseTrailing
+		}
 		return telegram.BotCloseStopLoss
 	case LegTakeProfit:
 		return telegram.BotCloseTakeProfit
@@ -325,6 +343,8 @@ func CloseKind(cl store.SignalBotClose) string {
 		return telegram.BotCloseReversed
 	case LegCloseOnly:
 		return telegram.BotCloseSignal
+	case LegTrailClose:
+		return telegram.BotCloseTrailing
 	}
 	return telegram.BotCloseManual
 }
@@ -447,8 +467,13 @@ func (b *Bot) decide(
 	if err != nil {
 		return dec, nil, err
 	}
-	action, reason := Decide(sig.Direction, h.symbolState(sig.Symbol), ConfigFromStore(bot))
+	cfg := ConfigFromStore(bot)
+	filtered := EntryFilter(sig, cfg)
+	action, reason := Decide(sig.Direction, filtered != "", h.symbolState(sig.Symbol), cfg)
 	if action == ActionSkip || action == ActionHold {
+		if reason == ReasonEntryFiltered {
+			return skip(reason, filtered)
+		}
 		return skip(reason, "")
 	}
 	if action == ActionClose {
@@ -708,6 +733,15 @@ func (b *Bot) reconcile(ctx context.Context, bot store.SignalBotConfig, c *cycle
 	for symbol, pos := range held {
 		dec := h.bot[pos.ID]
 		open := h.botOrders(symbol)
+		if bot.TrailingStop == TrailingEMA7 {
+			closed, err := b.trail(ctx, bot, pos, dec, open, c)
+			if err != nil {
+				return err
+			}
+			if closed {
+				continue
+			}
+		}
 		if len(open) >= 2 || !dec.StopPrice.Valid || !dec.TakeProfitPrice.Valid {
 			continue
 		}

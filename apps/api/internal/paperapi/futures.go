@@ -56,6 +56,7 @@ type FuturesStore interface {
 	FindOrder(ctx context.Context, owner, clientOrderID string) (store.FuturesOrderResult, bool, error)
 	PlaceOrder(ctx context.Context, owner string, p store.FuturesPlaceParams) (store.FuturesOrderResult, error)
 	CancelOrder(ctx context.Context, owner string, orderID uuid.UUID) (store.FuturesOrder, error)
+	AmendStopPrice(ctx context.Context, owner string, orderID uuid.UUID, stop decimal.Decimal, working paperfutures.PriceSample) (store.FuturesOrder, error)
 	ListOrders(ctx context.Context, owner string, f store.FuturesListFilter, cursor string, limit int) ([]store.FuturesOrder, string, error)
 	ListFills(ctx context.Context, owner string, f store.FuturesListFilter, cursor string, limit int) ([]store.FuturesFill, string, error)
 	ListPositions(ctx context.Context, owner string, cursor string, limit int) ([]store.FuturesPosition, string, error)

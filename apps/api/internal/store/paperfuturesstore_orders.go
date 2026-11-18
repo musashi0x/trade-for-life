@@ -468,6 +468,56 @@ func (s *PaperFuturesStore) CancelOrder(ctx context.Context, clerkUserID string,
 	return out, err
 }
 
+// AmendStopPrice moves the trigger price of the owner's open STOP_MARKET order, the signal
+// bot's trailing stop. working is a fresh sample of the order's working price: a stop that
+// would trigger against it at once is ErrWouldTriggerImmediately and nothing changes. A
+// non-open order is ErrOrderNotOpen; another user's is ErrPaperOrderNotFound.
+//
+// shortcut: no activity entry records the move; the order keeps its id, so the activity feed
+// shows the stop's current price only. Add an ORDER_AMENDED entry if users ask for the trail.
+func (s *PaperFuturesStore) AmendStopPrice(
+	ctx context.Context, clerkUserID string, orderID uuid.UUID, stop decimal.Decimal, working paperfutures.PriceSample,
+) (FuturesOrder, error) {
+	var out FuturesOrder
+	err := s.paper.inTx(ctx, func(q *dbgen.Queries) error {
+		if _, _, err := lockWallets(ctx, q, clerkUserID); err != nil {
+			return err
+		}
+		row, err := q.GetPaperFuturesOrderForUser(ctx, dbgen.GetPaperFuturesOrderForUserParams{
+			ClerkUserID: clerkUserID, ID: pgUUID(orderID),
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrPaperOrderNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("read futures order: %w", err)
+		}
+		typ := paperfutures.OrderType(row.Type)
+		if row.Status != FuturesStatusNew || typ != paperfutures.TypeStopMarket {
+			return paperfutures.ErrOrderNotOpen
+		}
+		if !stop.IsPositive() {
+			return &papertrade.Error{Code: paperfutures.ErrInvalidOrder.Code, Message: fmt.Sprintf("stop price %s must be positive", stop)}
+		}
+		if paperfutures.StopConditionMet(typ, paperfutures.Side(row.Side), stop, working.Price) {
+			return &papertrade.Error{Code: paperfutures.ErrWouldTriggerImmediately.Code,
+				Message: fmt.Sprintf("stop price %s would trigger at once against %s", stop, working.Price)}
+		}
+		updated, err := q.SetPaperFuturesOrderStopPrice(ctx, dbgen.SetPaperFuturesOrderStopPriceParams{
+			ID: row.ID, StopPrice: decimal.NullDecimal{Decimal: stop, Valid: true},
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return paperfutures.ErrOrderNotOpen
+		}
+		if err != nil {
+			return fmt.Errorf("amend futures stop price: %w", err)
+		}
+		out = futuresOrderFromRow(updated)
+		return nil
+	})
+	return out, err
+}
+
 // cancelFuturesLocked cancels one open order under the locks and releases its reservation.
 func cancelFuturesLocked(
 	ctx context.Context, q *dbgen.Queries, acct dbgen.PaperAccount, balance decimal.Decimal,

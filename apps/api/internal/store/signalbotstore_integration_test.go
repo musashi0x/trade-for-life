@@ -48,7 +48,7 @@ func TestSignalBotStore_ConfigAndTargets_Integration(t *testing.T) {
 		if _, err := s.PutConfig(ctx, SignalBotConfig{
 			ClerkUserID: owner, Enabled: true, Timeframe: "4h", MarginUSDT: decimal.NewFromInt(100),
 			Leverage: 3, MaxPositions: 5, StopLossPct: decimal.NewFromInt(2), TakeProfitPct: decimal.NewFromInt(4),
-			Direction: "BOTH", SymbolScope: "WATCHLIST", OnOpposite: "REVERSE",
+			Direction: "BOTH", SymbolScope: "WATCHLIST", OnOpposite: "REVERSE", TrailingStop: "OFF",
 		}); err != nil {
 			t.Fatalf("PutConfig: %v", err)
 		}

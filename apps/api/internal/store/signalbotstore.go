@@ -43,7 +43,12 @@ type SignalBotConfig struct {
 	Direction     string
 	SymbolScope   string
 	OnOpposite    string
-	UpdatedAt     time.Time
+	// EntryBollinger, MinVolumeRatio (0 is off) and TrailingStop ('OFF' or 'EMA7') are
+	// migration 00015's options.
+	EntryBollinger bool
+	MinVolumeRatio decimal.Decimal
+	TrailingStop   string
+	UpdatedAt      time.Time
 }
 
 // SignalBotDecision is what the bot did with one signal for one user. PositionID is set
@@ -85,6 +90,7 @@ func (s *SignalBotStore) PutConfig(ctx context.Context, c SignalBotConfig) (Sign
 		Leverage: int32(c.Leverage), MaxPositions: int32(c.MaxPositions),
 		StopLossPct: c.StopLossPct, TakeProfitPct: c.TakeProfitPct,
 		Direction: c.Direction, SymbolScope: c.SymbolScope, OnOpposite: c.OnOpposite,
+		EntryBollinger: c.EntryBollinger, MinVolumeRatio: c.MinVolumeRatio, TrailingStop: c.TrailingStop,
 	})
 	if err != nil {
 		return SignalBotConfig{}, fmt.Errorf("upsert signal bot config: %w", err)
@@ -362,6 +368,7 @@ func botConfigFromRow(r dbgen.SignalBotConfig) SignalBotConfig {
 		Leverage: int(r.Leverage), MaxPositions: int(r.MaxPositions),
 		StopLossPct: r.StopLossPct, TakeProfitPct: r.TakeProfitPct, UpdatedAt: r.UpdatedAt.Time,
 		Direction: r.Direction, SymbolScope: r.SymbolScope, OnOpposite: r.OnOpposite,
+		EntryBollinger: r.EntryBollinger, MinVolumeRatio: r.MinVolumeRatio, TrailingStop: r.TrailingStop,
 	}
 }
 

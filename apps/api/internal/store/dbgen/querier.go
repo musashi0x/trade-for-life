@@ -525,6 +525,8 @@ type Querier interface {
 	// Written whole: the engine returns the post-trade balance, so a retried statement cannot
 	// double-apply.
 	SetPaperFuturesBalance(ctx context.Context, arg SetPaperFuturesBalanceParams) (PaperFuturesAccount, error)
+	// Moves an open stop order's trigger price; the signal bot's trailing stop.
+	SetPaperFuturesOrderStopPrice(ctx context.Context, arg SetPaperFuturesOrderStopPriceParams) (PaperFuturesOrder, error)
 	SetPaperFuturesWallet(ctx context.Context, arg SetPaperFuturesWalletParams) (PaperFuturesAccount, error)
 	SignalBotDecisionExists(ctx context.Context, arg SignalBotDecisionExistsParams) (bool, error)
 	SumOpenPaperFuturesOrderLocks(ctx context.Context, accountIds []pgtype.UUID) ([]SumOpenPaperFuturesOrderLocksRow, error)

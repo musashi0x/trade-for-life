@@ -7,6 +7,7 @@
 package signalbot
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -43,6 +44,16 @@ const (
 	ReasonRejected              = "REJECTED"
 	ReasonDirectionFiltered     = "DIRECTION_FILTERED"
 	ReasonOppositeIgnored       = "OPPOSITE_IGNORED"
+	// ReasonEntryFiltered is a signal that failed the Bollinger or volume entry filter.
+	ReasonEntryFiltered = "ENTRY_FILTERED"
+)
+
+// Stop-loss modes (Config.TrailingStop).
+const (
+	TrailingOff = "OFF"
+	// TrailingEMA7 moves the stop to EMA7 at each candle close of the bot's timeframe, only
+	// ever toward the price.
+	TrailingEMA7 = "EMA7"
 )
 
 // Which signal directions a bot opens positions for (Config.Direction).
@@ -85,10 +96,15 @@ const (
 	// LegFlatten closes a position whose exit could not be placed because the price was
 	// already past it.
 	LegFlatten = "f"
+	// LegTrailClose closes a position whose candle closed beyond its EMA7 trailing stop.
+	LegTrailClose = "ts"
 )
 
 // Timeframes a bot can follow: the ones the crossover producer confirms.
-var Timeframes = []string{"1h", "4h", "1d"}
+var Timeframes = []string{"5m", "15m", "1h", "4h", "1d"}
+
+// maxVolumeRatio bounds Config.MinVolumeRatio.
+var maxVolumeRatio = decimal.NewFromInt(10)
 
 // fallbackMaintPct is the first-tier maintenance rate of the conservative fallback bracket,
 // in percent. Config save checks the liquidation guard against it; the executor checks again
@@ -112,6 +128,14 @@ type Config struct {
 	SymbolScope string
 	// OnOpposite is OppositeReverse, OppositeClose or OppositeIgnore.
 	OnOpposite string
+	// EntryBollinger opens only when the confirm close is on the trade's side of the
+	// Bollinger middle band: at or above it for a long, at or below it for a short.
+	EntryBollinger bool
+	// MinVolumeRatio opens only when the confirm candle's volume is above this multiple of
+	// the 20-candle mean before it. Zero is off.
+	MinVolumeRatio decimal.Decimal
+	// TrailingStop is TrailingOff or TrailingEMA7.
+	TrailingStop string
 }
 
 // DefaultConfig is what a user who never saved a configuration sees.
@@ -120,6 +144,7 @@ func DefaultConfig() Config {
 		Timeframe: "4h", MarginUSDT: decimal.NewFromInt(100), Leverage: 3, MaxPositions: 5,
 		StopLossPct: decimal.NewFromInt(2), TakeProfitPct: decimal.NewFromInt(4),
 		Direction: TradeBoth, SymbolScope: ScopeWatchlist, OnOpposite: OppositeReverse,
+		TrailingStop: TrailingOff,
 	}
 }
 
@@ -129,6 +154,7 @@ func ConfigFromStore(c store.SignalBotConfig) Config {
 		Enabled: c.Enabled, Timeframe: c.Timeframe, MarginUSDT: c.MarginUSDT, Leverage: c.Leverage,
 		MaxPositions: c.MaxPositions, StopLossPct: c.StopLossPct, TakeProfitPct: c.TakeProfitPct,
 		Direction: c.Direction, SymbolScope: c.SymbolScope, OnOpposite: c.OnOpposite,
+		EntryBollinger: c.EntryBollinger, MinVolumeRatio: c.MinVolumeRatio, TrailingStop: c.TrailingStop,
 	}
 }
 
@@ -138,7 +164,46 @@ func (c Config) Store(owner string) store.SignalBotConfig {
 		ClerkUserID: owner, Enabled: c.Enabled, Timeframe: c.Timeframe, MarginUSDT: c.MarginUSDT,
 		Leverage: c.Leverage, MaxPositions: c.MaxPositions, StopLossPct: c.StopLossPct, TakeProfitPct: c.TakeProfitPct,
 		Direction: c.Direction, SymbolScope: c.SymbolScope, OnOpposite: c.OnOpposite,
+		EntryBollinger: c.EntryBollinger, MinVolumeRatio: c.MinVolumeRatio, TrailingStop: c.TrailingStop,
 	}
+}
+
+// EntryFilter checks a signal against the configuration's entry filters. It returns "" when
+// the signal may open a position, else what failed. A signal recorded without the entry
+// context (before it existed, or on too short a series) fails any filter that needs it.
+func EntryFilter(sig store.MarketSignal, c Config) string {
+	if !c.EntryBollinger && !c.MinVolumeRatio.IsPositive() {
+		return ""
+	}
+	var d struct {
+		BBMiddle    *decimal.Decimal `json:"bbMiddle"`
+		VolumeRatio *float64         `json:"volumeRatio"`
+	}
+	if len(sig.Details) > 0 {
+		if err := json.Unmarshal(sig.Details, &d); err != nil {
+			return "the signal's entry context is unreadable"
+		}
+	}
+	if c.EntryBollinger {
+		switch {
+		case d.BBMiddle == nil:
+			return "the signal has no Bollinger middle band"
+		case sig.Direction == DirectionUp && sig.Price.LessThan(*d.BBMiddle):
+			return fmt.Sprintf("close %s is below the Bollinger middle band %s", sig.Price, d.BBMiddle.Round(8))
+		case sig.Direction == DirectionDown && sig.Price.GreaterThan(*d.BBMiddle):
+			return fmt.Sprintf("close %s is above the Bollinger middle band %s", sig.Price, d.BBMiddle.Round(8))
+		}
+	}
+	if c.MinVolumeRatio.IsPositive() {
+		switch {
+		case d.VolumeRatio == nil:
+			return "the signal has no volume baseline"
+		case !decimal.NewFromFloat(*d.VolumeRatio).GreaterThan(c.MinVolumeRatio):
+			return fmt.Sprintf("volume is %s× the 20-candle mean, not above %s×",
+				decimal.NewFromFloat(*d.VolumeRatio).Round(2), c.MinVolumeRatio)
+		}
+	}
+	return ""
 }
 
 // opens reports whether the configuration opens positions for a signal direction.
@@ -176,6 +241,11 @@ func ValidateConfig(c Config) error {
 	if err := decimalIn("takeProfitPct", c.TakeProfitPct, decimal.RequireFromString("0.1"), decimal.NewFromInt(500)); err != nil {
 		return err
 	}
+	if !c.MinVolumeRatio.IsZero() {
+		if err := decimalIn("minVolumeRatio", c.MinVolumeRatio, decimal.NewFromInt(1), maxVolumeRatio); err != nil {
+			return invalid("minVolumeRatio must be 0 (off) or between 1 and %s, got %s", maxVolumeRatio, c.MinVolumeRatio)
+		}
+	}
 	if limit := LiquidationLimitPct(c.Leverage, fallbackMaintPct); !c.StopLossPct.LessThan(limit) {
 		return invalid("stopLossPct must be below %s at %dx leverage, got %s", limit, c.Leverage, c.StopLossPct)
 	}
@@ -186,6 +256,7 @@ func ValidateConfig(c Config) error {
 		{"direction", c.Direction, []string{TradeBoth, TradeLong, TradeShort}},
 		{"symbolScope", c.SymbolScope, []string{ScopeWatchlist, ScopeAll}},
 		{"onOpposite", c.OnOpposite, []string{OppositeReverse, OppositeClose, OppositeIgnore}},
+		{"trailingStop", c.TrailingStop, []string{TrailingOff, TrailingEMA7}},
 	} {
 		if !slices.Contains(f.allowed, f.value) {
 			return invalid("%s must be one of %s, got %q", f.name, strings.Join(f.allowed, ", "), f.value)
@@ -223,9 +294,10 @@ type SymbolState struct {
 }
 
 // Decide maps a signal direction and the symbol's state to an action under the configuration's
-// direction filter and opposite-signal rule. A skip or hold comes with its reason. An opposite
-// signal set to reverse into a filtered direction only closes.
-func Decide(direction string, st SymbolState, c Config) (Action, string) {
+// direction filter and opposite-signal rule. filtered is true when the signal failed an entry
+// filter (EntryFilter). A skip or hold comes with its reason. An opposite signal set to
+// reverse into a filtered direction, or with a filtered entry, only closes.
+func Decide(direction string, filtered bool, st SymbolState, c Config) (Action, string) {
 	switch {
 	case st.Manual:
 		return ActionSkip, ReasonManualExposure
@@ -233,12 +305,15 @@ func Decide(direction string, st SymbolState, c Config) (Action, string) {
 		if !c.opens(direction) {
 			return ActionSkip, ReasonDirectionFiltered
 		}
+		if filtered {
+			return ActionSkip, ReasonEntryFiltered
+		}
 		return ActionOpen, ""
 	case st.BotSide == PositionSide(direction):
 		return ActionHold, ReasonSameDirection
 	case c.OnOpposite == OppositeIgnore:
 		return ActionHold, ReasonOppositeIgnored
-	case c.OnOpposite == OppositeClose || !c.opens(direction):
+	case c.OnOpposite == OppositeClose || !c.opens(direction) || filtered:
 		return ActionClose, ""
 	default:
 		return ActionReverse, ""

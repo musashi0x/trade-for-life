@@ -385,15 +385,48 @@ func jsonMarshalState(s *state) ([]byte, error) {
 
 // TestIsSupportedTimeframe asserts the public whitelist.
 func TestIsSupportedTimeframe(t *testing.T) {
-	for _, tf := range []string{"1h", "4h", "1d"} {
+	for _, tf := range []string{"5m", "15m", "1h", "4h", "1d"} {
 		if !IsSupportedTimeframe(tf) {
 			t.Errorf("expected %q to be supported", tf)
 		}
 	}
-	for _, tf := range []string{"5m", "15m", "2h", "1w"} {
+	for _, tf := range []string{"2h", "1w"} {
 		if IsSupportedTimeframe(tf) {
 			t.Errorf("expected %q to be unsupported", tf)
 		}
+	}
+	for tf, want := range map[string]bool{"5m": false, "15m": false, "1h": true, "4h": true, "1d": true} {
+		if got := IsAlertTimeframe(tf); got != want {
+			t.Errorf("IsAlertTimeframe(%q) = %v, want %v", tf, got, want)
+		}
+	}
+}
+
+func TestEntryContext(t *testing.T) {
+	candles := make([]indicators.Candle, 21)
+	for i := range candles {
+		candles[i] = indicators.Candle{OpenTime: int64(i), Close: float64(i + 1), Volume: 10}
+	}
+	candles[20].Volume = 30
+
+	bb, vol := entryContext(candles, 20)
+	// Closes 2..21 average 11.5; the 20 volumes before the last are all 10.
+	if bb == nil || *bb != 11.5 {
+		t.Errorf("bbMiddle = %v, want 11.5", bb)
+	}
+	if vol == nil || *vol != 3 {
+		t.Errorf("volumeRatio = %v, want 3", vol)
+	}
+
+	bb, vol = entryContext(candles, 19)
+	if bb == nil || *bb != 10.5 {
+		t.Errorf("bbMiddle at 19 = %v, want 10.5", bb)
+	}
+	if vol != nil {
+		t.Errorf("volumeRatio at 19 = %v, want nil (only 19 candles before it)", *vol)
+	}
+	if bb, _ := entryContext(candles, 18); bb != nil {
+		t.Errorf("bbMiddle at 18 = %v, want nil", *bb)
 	}
 }
 
@@ -651,5 +684,30 @@ func TestDetector_CatchUpSkipsOlderThanWindow(t *testing.T) {
 	}
 	if len(events) != 0 {
 		t.Fatalf("stale confirm leaked through catch-up: %+v", events[0])
+	}
+}
+
+// TestDetector_ShortTimeframeCatchUpWindow: a cold 15m detector replays only
+// ShortCatchUpWindow, while an alerting timeframe still replays CatchUpWindow.
+func TestDetector_ShortTimeframeCatchUpWindow(t *testing.T) {
+	d, _, cleanup := newTestDetector(t)
+	defer cleanup()
+
+	candles := appendCloses(crossSeries(), []float64{125, 125.1, 125.2})
+	gap := candles[len(candles)-1].OpenTime - crossSeries()[31].OpenTime
+	if gap <= ShortCatchUpWindow.Milliseconds() || gap > CatchUpWindow.Milliseconds() {
+		t.Fatalf("test setup: confirm %d ms behind the latest candle", gap)
+	}
+
+	short, err := d.OnClosedCandle(context.Background(), "WINUSDT", "15m", candles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	long, err := d.OnClosedCandle(context.Background(), "WINUSDT", "1h", candles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(short) != 0 || len(long) != 1 {
+		t.Fatalf("15m replayed %d confirms, 1h %d; want 0 and 1", len(short), len(long))
 	}
 }

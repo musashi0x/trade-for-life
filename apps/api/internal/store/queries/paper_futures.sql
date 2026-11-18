@@ -486,3 +486,10 @@ WHERE p.account_id = a.id AND p.epoch < a.epoch AND p.updated_at < $1;
 DELETE FROM paper_transfers t
 USING paper_accounts a
 WHERE t.account_id = a.id AND t.epoch < a.epoch AND t.created_at < $1;
+
+-- Moves an open stop order's trigger price; the signal bot's trailing stop.
+-- name: SetPaperFuturesOrderStopPrice :one
+UPDATE paper_futures_orders
+SET stop_price = sqlc.arg(stop_price), updated_at = NOW()
+WHERE id = sqlc.arg(id) AND status = 'NEW'
+RETURNING *;

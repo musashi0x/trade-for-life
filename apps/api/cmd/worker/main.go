@@ -368,6 +368,8 @@ func run() error {
 			signalBot = signalbot.New(signalbot.Options{
 				Store:    store.NewSignalBotStore(db),
 				Accounts: futuresStore,
+				// The scan loop keeps every timeframe's series fresh; the trailing stop only reads it.
+				Candles: klineCache,
 				Trader: paperapi.NewFuturesTrader(paperapi.FuturesOptions{
 					Store:     futuresStore,
 					Prices:    futuresPrices,

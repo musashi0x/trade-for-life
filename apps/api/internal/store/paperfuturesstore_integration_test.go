@@ -425,3 +425,51 @@ func TestPaperFutures_OtherUsersOrderIsNotFound(t *testing.T) {
 		t.Errorf("cancelling a missing order = %v, want ErrPaperOrderNotFound", err)
 	}
 }
+
+func TestPaperFutures_AmendStopPrice(t *testing.T) {
+	s := newFuturesStore(t)
+	user := newFuturesUser(t, s)
+	fund(t, s, user, "1000")
+	ctx := t.Context()
+
+	if _, err := s.PlaceOrder(ctx, user, marketOrder(paperfutures.SideBuy, "0.1", "60000", 100)); err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	stopParams := marketOrder(paperfutures.SideSell, "0", "60000", 200)
+	stopParams.Request = paperfutures.OrderRequest{
+		Symbol: futuresTestSymbol, Side: paperfutures.SideSell, Type: paperfutures.TypeStopMarket,
+		StopPrice: dec("58000"), WorkingType: paperfutures.MarkPrice, ClosePosition: true,
+	}
+	placed, err := s.PlaceOrder(ctx, user, stopParams)
+	if err != nil {
+		t.Fatalf("place stop: %v", err)
+	}
+	id := placed.Order.ID
+
+	amended, err := s.AmendStopPrice(ctx, user, id, dec("59000"), fsample("60000", 300))
+	if err != nil || !amended.StopPrice.Decimal.Equal(dec("59000")) || amended.Status != FuturesStatusNew {
+		t.Fatalf("amend to 59000 = %+v, %v", amended, err)
+	}
+	if state := mustFuturesState(t, s, user); len(state.OpenOrders) != 1 || !state.OpenOrders[0].StopPrice.Decimal.Equal(dec("59000")) {
+		t.Fatalf("open orders after amend = %+v", state.OpenOrders)
+	}
+
+	if _, err := s.AmendStopPrice(ctx, user, id, dec("60500"), fsample("60000", 400)); !errors.Is(err, paperfutures.ErrWouldTriggerImmediately) {
+		t.Errorf("amend past the mark = %v, want would-trigger", err)
+	}
+	if state := mustFuturesState(t, s, user); !state.OpenOrders[0].StopPrice.Decimal.Equal(dec("59000")) {
+		t.Errorf("a refused amend changed the stop to %s", state.OpenOrders[0].StopPrice.Decimal)
+	}
+
+	other := newFuturesUser(t, s)
+	if _, err := s.AmendStopPrice(ctx, other, id, dec("59500"), fsample("60000", 500)); !errors.Is(err, ErrPaperOrderNotFound) {
+		t.Errorf("another user's amend = %v, want not found", err)
+	}
+
+	if _, err := s.CancelOrder(ctx, user, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AmendStopPrice(ctx, user, id, dec("59500"), fsample("60000", 600)); !errors.Is(err, paperfutures.ErrOrderNotOpen) {
+		t.Errorf("amend of a cancelled stop = %v, want not open", err)
+	}
+}

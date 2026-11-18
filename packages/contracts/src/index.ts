@@ -1105,8 +1105,11 @@ export type SignalKind =
   | 'DONCHIAN_BREAKOUT'
   | 'SQUEEZE_BREAKOUT';
 export type SignalDirection = 'UP' | 'DOWN';
-/** The timeframes the crossover producer evaluates; the only ones the filter accepts. */
-export type SignalTimeframe = '1h' | '4h' | '1d';
+/**
+ * The timeframes the crossover producer evaluates; the only ones the filter accepts. 5m and 15m
+ * are recorded for the feed and the bot but never sent to Telegram.
+ */
+export type SignalTimeframe = '5m' | '15m' | '1h' | '4h' | '1d';
 
 export interface MarketSignal {
   /** The producer's idempotency key; stable across polls, so it is the merge key. */
@@ -1127,9 +1130,9 @@ export interface MarketSignal {
   crossOpenTime: string | null;
   detectedAt: string;
   /**
-   * The kind's own measurements, empty for a crossover. Typed loosely on purpose: a newer API
-   * can serve a kind this build has never seen, and a reader checks the keys it needs. The
-   * shapes per kind are `RvolSpikeDetails`, `DonchianBreakoutDetails` and
+   * The kind's own measurements. Typed loosely on purpose: a newer API can serve a kind this
+   * build has never seen, and a reader checks the keys it needs. The shapes per kind are
+   * `CrossoverDetails` (possibly empty), `RvolSpikeDetails`, `DonchianBreakoutDetails` and
    * `SqueezeBreakoutDetails`.
    */
   details: SignalDetails;
@@ -1138,6 +1141,17 @@ export interface MarketSignal {
 }
 
 export type SignalDetails = Record<string, unknown>;
+
+/**
+ * `details` of `CROSSOVER_CONFIRMED`: the signal bot's entry context at the confirm candle.
+ * Absent on rows recorded before it existed or on too short a series.
+ */
+export interface CrossoverDetails {
+  /** Mean close of the 20 candles ending at the confirm candle (Bollinger middle band). */
+  bbMiddle?: DecimalString;
+  /** The confirm candle's volume over the mean volume of the 20 candles before it. */
+  volumeRatio?: number;
+}
 
 /** `details` of `RVOL_SPIKE`: the candle's volume against the prior 20 candles' mean. */
 export interface RvolSpikeDetails {
@@ -1334,7 +1348,7 @@ export type MarketStreamEventType = MarketStreamEvent['type'];
  */
 export interface SignalBotConfig {
   enabled: boolean;
-  timeframe: '1h' | '4h' | '1d';
+  timeframe: SignalTimeframe;
   marginUsdt: string;
   leverage: number;
   maxPositions: number;
@@ -1349,6 +1363,15 @@ export interface SignalBotConfig {
    * or keep it. A reverse into a direction the filter excludes only closes.
    */
   onOpposite: SignalBotOnOpposite;
+  /** Open only when the confirm close is on the trade's side of the Bollinger middle band (20). */
+  entryBollinger: boolean;
+  /**
+   * Open only when the confirm candle's volume is above this multiple of the 20-candle mean.
+   * `"0"` is off; otherwise 1–10.
+   */
+  minVolumeRatio: string;
+  /** `EMA7` moves the stop to EMA7 at each candle close, only toward the price. */
+  trailingStop: SignalBotTrailingStop;
   /** Null until the first save: the server answers with its defaults. */
   updatedAt: string | null;
 }
@@ -1356,6 +1379,7 @@ export interface SignalBotConfig {
 export type SignalBotDirection = 'BOTH' | 'LONG' | 'SHORT';
 export type SignalBotSymbolScope = 'WATCHLIST' | 'ALL';
 export type SignalBotOnOpposite = 'REVERSE' | 'CLOSE' | 'IGNORE';
+export type SignalBotTrailingStop = 'OFF' | 'EMA7';
 
 export type SignalBotConfigRequest = Omit<SignalBotConfig, 'updatedAt'>;
 
@@ -1375,7 +1399,8 @@ export type SignalBotDecisionReason =
   | 'EXIT_WOULD_TRIGGER'
   | 'REJECTED'
   | 'DIRECTION_FILTERED'
-  | 'OPPOSITE_IGNORED';
+  | 'OPPOSITE_IGNORED'
+  | 'ENTRY_FILTERED';
 
 /** What the bot did with one signal. Prices are the perpetual's, not the spot close. */
 export interface SignalBotDecision {
@@ -1409,7 +1434,9 @@ export type SignalBotCloseKind =
   | 'SIGNAL_CLOSE'
   | 'MANUAL'
   | 'LIQUIDATED'
-  | 'DELISTED';
+  | 'DELISTED'
+  /** A candle closed beyond the EMA7 trailing stop, or the trailed stop itself filled. */
+  | 'TRAILING_STOP';
 
 /** One closed bot position. `netPnl` is realized PnL minus fees, without funding. */
 export interface SignalBotTrade {

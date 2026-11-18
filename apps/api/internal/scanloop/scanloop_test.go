@@ -745,10 +745,9 @@ func (s *recordingCrossSink) snapshot() []crossCall {
 	return append([]crossCall(nil), s.calls...)
 }
 
-// TestCrossSinkReceivesOnlySupportedTimeframes pins the filter at the call site: 5m and 15m
-// are scanned for classification but can never produce a crossover alert, and handing them
-// over would cost a Redis round trip per symbol per cycle for nothing.
-func TestCrossSinkReceivesOnlySupportedTimeframes(t *testing.T) {
+// TestCrossSinkReceivesSupportedTimeframes pins the filter at the call site: every timeframe
+// the crossover detector records, 15m included, reaches the sink once per cycle.
+func TestCrossSinkReceivesSupportedTimeframes(t *testing.T) {
 	store := newFakeStore("BTCUSDT", "ETHUSDT")
 	sink := &recordingCrossSink{}
 	loop, _ := testLoop(t, store, &fakeCandles{}, Options{
@@ -775,8 +774,8 @@ func TestCrossSinkReceivesOnlySupportedTimeframes(t *testing.T) {
 
 	for _, symbol := range []string{"BTCUSDT", "ETHUSDT"} {
 		per := got[symbol]
-		if per[indicators.TF15m] != 0 {
-			t.Errorf("%s: 15m was handed to the cross sink %d times, want 0", symbol, per[indicators.TF15m])
+		if per[indicators.TF15m] != 1 {
+			t.Errorf("%s: 15m reached the cross sink %d times, want 1", symbol, per[indicators.TF15m])
 		}
 		if per[indicators.TF1h] != 1 {
 			t.Errorf("%s: 1h reached the cross sink %d times, want 1", symbol, per[indicators.TF1h])

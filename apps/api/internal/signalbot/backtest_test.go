@@ -384,3 +384,40 @@ func TestBacktestEmptyAndErrors(t *testing.T) {
 		t.Errorf("err = %v, want ErrBacktestBudget", err)
 	}
 }
+
+// A 5m confirm closes inside a 15-minute mark candle and is traded at the next one's open.
+func TestBacktestShortTimeframeEntersAtNextMarkCandle(t *testing.T) {
+	f := &fakeCandles{}
+	f.flat("AAA", t0, 8, 100)
+	sig := store.MarketSignal{
+		Seq: 1, EventID: "AAA5m", Kind: "CROSSOVER_CONFIRMED", Symbol: "AAA", Timeframe: "5m",
+		Direction: DirectionUp, CandleOpenTime: time.UnixMilli(t0), // closes at t0+5m
+	}
+	in := input([]store.MarketSignal{sig}, f, rulesFor("AAA"))
+	in.Config.Timeframe = "5m"
+	res, err := Backtest(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Trades) != 1 || res.Trades[0].EntryTime.UnixMilli() != t0+quarter {
+		t.Fatalf("trades = %+v, want one entered at t0+15m", res.Trades)
+	}
+}
+
+// Entry filters apply to the backtest as they do live.
+func TestBacktestEntryFilter(t *testing.T) {
+	f := &fakeCandles{}
+	f.flat("AAA", t0, 8, 100)
+	sig := signal("AAA", DirectionUp, t0, 1)
+	sig.Price = d("99")
+	sig.Details = []byte(`{"bbMiddle":"100"}`)
+	in := input([]store.MarketSignal{sig}, f, rulesFor("AAA"))
+	in.Config.EntryBollinger = true
+	res, err := Backtest(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Trades) != 0 || res.Skips[ReasonEntryFiltered] != 1 {
+		t.Fatalf("trades %d, skips %v; want none traded and one ENTRY_FILTERED", len(res.Trades), res.Skips)
+	}
+}

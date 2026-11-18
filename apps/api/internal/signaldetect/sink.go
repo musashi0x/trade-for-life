@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
-	"github.com/musashi0x/trade-for-life/apps/api/internal/crossover"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
@@ -106,7 +106,7 @@ func (s *Sink) Cross(
 	ctx context.Context, symbol string, timeframe indicators.Timeframe, candles []indicators.Candle,
 ) {
 	tf := string(timeframe)
-	if !crossover.IsSupportedTimeframe(tf) {
+	if !slices.Contains(Timeframes, tf) {
 		return
 	}
 	s.tally(tf, func(c *cycleCounters) { c.evaluated++ })
@@ -216,7 +216,7 @@ func (s *Sink) Snapshot() []CycleSummary {
 	s.mu.Unlock()
 
 	out := make([]CycleSummary, 0, len(counters))
-	for _, tf := range crossover.SupportedTimeframes {
+	for _, tf := range Timeframes {
 		c, ok := counters[tf]
 		if !ok {
 			continue

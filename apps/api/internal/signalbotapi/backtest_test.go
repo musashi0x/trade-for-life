@@ -222,6 +222,7 @@ func TestBacktestRejections(t *testing.T) {
 		{"from after to", btBody(`"from":"`+time.UnixMilli(btClose-24*3_600_000).UTC().Format(time.RFC3339), `"from":"`+btNow.Format(time.RFC3339)), "before"},
 		{"balance too small", btBody(`"startingBalance":"1000"`, `"startingBalance":"5"`), "startingBalance"},
 		{"missing range", btBody(`,"to":"`+btNow.Format(time.RFC3339)+`"`, ``), "required"},
+		{"trailing stop", btBody(`"takeProfitPct":"4"`, `"takeProfitPct":"4","trailingStop":"EMA7"`), "trailing stop"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

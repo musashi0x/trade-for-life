@@ -47,7 +47,7 @@ func init() {
 
 // supportedTimeframes are the timeframes the crossover producer evaluates. A filter for any
 // other one can never match, so it is refused rather than answered with a silent empty page.
-var supportedTimeframes = map[string]bool{"1h": true, "4h": true, "1d": true}
+var supportedTimeframes = map[string]bool{"5m": true, "15m": true, "1h": true, "4h": true, "1d": true}
 
 var supportedDirections = map[string]bool{"UP": true, "DOWN": true}
 
@@ -191,7 +191,7 @@ func parseFilter(c echo.Context) (store.SignalFilter, error) {
 
 	if raw := c.QueryParam("timeframe"); raw != "" {
 		if !supportedTimeframes[raw] {
-			return filter, httpx.BadRequest("timeframe must be one of 1h, 4h, 1d").
+			return filter, httpx.BadRequest("timeframe must be one of 5m, 15m, 1h, 4h, 1d").
 				WithDetail("field", "timeframe")
 		}
 		filter.Timeframe = raw

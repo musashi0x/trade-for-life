@@ -110,7 +110,7 @@ func TestList_RejectsBadInput(t *testing.T) {
 		wantField string
 	}{
 		{name: "unknown kind", query: "?kind=MOON_SHOT", wantField: "kind"},
-		{name: "unsupported timeframe", query: "?timeframe=15m", wantField: "timeframe"},
+		{name: "unsupported timeframe", query: "?timeframe=30m", wantField: "timeframe"},
 		{name: "unknown direction", query: "?direction=SIDEWAYS", wantField: "direction"},
 		{name: "non-USDT symbol", query: "?symbol=BTCEUR", wantField: "symbol"},
 		{name: "bare quote asset", query: "?symbol=USDT", wantField: "symbol"},

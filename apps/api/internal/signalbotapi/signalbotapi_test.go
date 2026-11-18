@@ -138,10 +138,31 @@ func TestPutConfigOptions(t *testing.T) {
 	if saved := ev.store.configs["user_1"]; saved.Direction != "LONG" || saved.SymbolScope != "ALL" || saved.OnOpposite != "CLOSE" {
 		t.Errorf("stored = %+v", saved)
 	}
+	if body := ev.mustGet(t); body["entryBollinger"] != false || body["minVolumeRatio"] != "0" || body["trailingStop"] != "OFF" {
+		t.Errorf("entry and trailing defaults = %v", body)
+	}
+	entry := strings.TrimSuffix(validBody, "}") + `,"timeframe":"15m","entryBollinger":true,"minVolumeRatio":"1.2","trailingStop":"EMA7"}`
+	entry = strings.Replace(entry, `"timeframe":"1h",`, ``, 1)
+	if code, body := ev.do(http.MethodPut, "/v1/paper/bot", entry, "user_1"); code != http.StatusOK ||
+		body["timeframe"] != "15m" || body["entryBollinger"] != true || body["minVolumeRatio"] != "1.2" || body["trailingStop"] != "EMA7" {
+		t.Fatalf("PUT with entry options = %d %v", code, body)
+	}
+	if saved := ev.store.configs["user_1"]; !saved.EntryBollinger || !saved.MinVolumeRatio.Equal(decimal.RequireFromString("1.2")) || saved.TrailingStop != "EMA7" {
+		t.Errorf("stored = %+v", saved)
+	}
 	bad := strings.TrimSuffix(validBody, "}") + `,"onOpposite":"FLIP"}`
 	if code, body := ev.do(http.MethodPut, "/v1/paper/bot", bad, "user_1"); code != http.StatusBadRequest {
 		t.Errorf("PUT onOpposite FLIP = %d %v, want 400", code, body)
 	}
+}
+
+func (ev *env) mustGet(t *testing.T) map[string]any {
+	t.Helper()
+	code, body := ev.do(http.MethodGet, "/v1/paper/bot", "", "user_1")
+	if code != http.StatusOK {
+		t.Fatalf("GET = %d %v", code, body)
+	}
+	return body
 }
 
 func TestPutConfigRejections(t *testing.T) {
@@ -149,7 +170,10 @@ func TestPutConfigRejections(t *testing.T) {
 		name, body, wantText string
 	}{
 		{"stop beyond liquidation", strings.NewReplacer(`"leverage":5`, `"leverage":20`, `"1.5"`, `"3"`).Replace(validBody), "stopLossPct must be below 2.5"},
-		{"bad timeframe", strings.Replace(validBody, `"1h"`, `"15m"`, 1), "timeframe"},
+		{"bad timeframe", strings.Replace(validBody, `"1h"`, `"30m"`, 1), "timeframe"},
+		{"volume ratio below 1", strings.Replace(validBody, `}`, `,"minVolumeRatio":"0.5"}`, 1), "minVolumeRatio"},
+		{"volume ratio not a decimal", strings.Replace(validBody, `}`, `,"minVolumeRatio":"x"}`, 1), "minVolumeRatio"},
+		{"bad trailing stop", strings.Replace(validBody, `}`, `,"trailingStop":"SWING"}`, 1), "trailingStop"},
 		{"missing field", `{"enabled":true,"timeframe":"1h"}`, "required"},
 		{"number for a decimal", strings.Replace(validBody, `"50"`, `50`, 1), "JSON object"},
 		{"unknown field", strings.Replace(validBody, `}`, `,"owner":"user_2"}`, 1), "JSON object"},

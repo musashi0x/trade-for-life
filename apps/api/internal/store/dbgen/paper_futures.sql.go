@@ -2384,6 +2384,49 @@ func (q *Queries) SetPaperFuturesBalance(ctx context.Context, arg SetPaperFuture
 	return i, err
 }
 
+const setPaperFuturesOrderStopPrice = `-- name: SetPaperFuturesOrderStopPrice :one
+UPDATE paper_futures_orders
+SET stop_price = $1, updated_at = NOW()
+WHERE id = $2 AND status = 'NEW'
+RETURNING id, account_id, epoch, client_order_id, symbol, side, type, quantity, price, stop_price, working_type, reduce_only, close_position, leverage, status, cancel_reason, expiry_reason, locked_amount, accepted_at, accepted_price_time, working_time, updated_at
+`
+
+type SetPaperFuturesOrderStopPriceParams struct {
+	StopPrice decimal.NullDecimal
+	ID        pgtype.UUID
+}
+
+// Moves an open stop order's trigger price; the signal bot's trailing stop.
+func (q *Queries) SetPaperFuturesOrderStopPrice(ctx context.Context, arg SetPaperFuturesOrderStopPriceParams) (PaperFuturesOrder, error) {
+	row := q.db.QueryRow(ctx, setPaperFuturesOrderStopPrice, arg.StopPrice, arg.ID)
+	var i PaperFuturesOrder
+	err := row.Scan(
+		&i.ID,
+		&i.AccountID,
+		&i.Epoch,
+		&i.ClientOrderID,
+		&i.Symbol,
+		&i.Side,
+		&i.Type,
+		&i.Quantity,
+		&i.Price,
+		&i.StopPrice,
+		&i.WorkingType,
+		&i.ReduceOnly,
+		&i.ClosePosition,
+		&i.Leverage,
+		&i.Status,
+		&i.CancelReason,
+		&i.ExpiryReason,
+		&i.LockedAmount,
+		&i.AcceptedAt,
+		&i.AcceptedPriceTime,
+		&i.WorkingTime,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const setPaperFuturesWallet = `-- name: SetPaperFuturesWallet :one
 UPDATE paper_futures_accounts
 SET balance = $2, net_transfers = $3, updated_at = NOW()

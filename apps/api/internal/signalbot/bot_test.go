@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 
+	"github.com/musashi0x/trade-for-life/apps/api/internal/indicators"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/paperfutures"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/papertrade"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
@@ -41,6 +42,31 @@ type world struct {
 	notified      []telegram.BotPositionEvent
 	closedBy      map[uuid.UUID]string // position → clientOrderId of its closing fill
 	closeNotified map[string]bool      // event id → close announced
+	candles       []indicators.Candle  // the cached series GetStored serves
+	amended       []decimal.Decimal    // stop prices AmendStop accepted, in order
+}
+
+func (w *world) GetStored(context.Context, string, indicators.Timeframe) ([]indicators.Candle, bool) {
+	return w.candles, len(w.candles) > 0
+}
+
+// AmendStop refuses a stop the last price is already past, as the engine does.
+func (w *world) AmendStop(_ context.Context, _ string, order store.FuturesOrder, stop decimal.Decimal) (store.FuturesOrder, error) {
+	for i, o := range w.orders {
+		if o.ID != order.ID {
+			continue
+		}
+		if o.Status != store.FuturesStatusNew {
+			return o, papertrade.ErrOrderNotOpen
+		}
+		if paperfutures.StopConditionMet(o.Type, o.Side, stop, w.last) {
+			return o, paperfutures.ErrWouldTriggerImmediately
+		}
+		w.orders[i].StopPrice = decimal.NewNullDecimal(stop)
+		w.amended = append(w.amended, stop)
+		return w.orders[i], nil
+	}
+	return store.FuturesOrder{}, store.ErrPaperOrderNotFound
 }
 
 func (w *world) PublishBotPosition(_ context.Context, ev telegram.BotPositionEvent) error {
@@ -97,8 +123,14 @@ func (w *world) BotsForSignal(_ context.Context, _, tf string) ([]store.SignalBo
 	}
 	return out, nil
 }
-func (w *world) EnabledBots(ctx context.Context) ([]store.SignalBotConfig, error) {
-	return w.BotsForSignal(ctx, "", "4h")
+func (w *world) EnabledBots(context.Context) ([]store.SignalBotConfig, error) {
+	var out []store.SignalBotConfig
+	for _, b := range w.bots {
+		if b.Enabled {
+			out = append(out, b)
+		}
+	}
+	return out, nil
 }
 func (w *world) DecisionExists(_ context.Context, _, eventID string) (bool, error) {
 	_, ok := w.decisions[eventID]
@@ -290,7 +322,7 @@ func (w *world) SetLeverage(_ context.Context, _, symbol string, leverage int) (
 
 func (w *world) newBot() *Bot {
 	return New(Options{
-		Store: w, Accounts: w, Trader: w, Notifier: w, PollInterval: time.Second, MaxSignalAge: 5 * time.Minute,
+		Store: w, Accounts: w, Trader: w, Notifier: w, Candles: w, PollInterval: time.Second, MaxSignalAge: 5 * time.Minute,
 		Retention: time.Hour, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Now: func() time.Time { return botNow },
 	})
 }
@@ -716,9 +748,25 @@ func TestCloseKind(t *testing.T) {
 		{store.FuturesCloseClosed, "", telegram.BotCloseManual},
 		{store.FuturesCloseLiquidated, "", telegram.BotCloseLiquidated},
 		{store.FuturesCloseDelisted, "", telegram.BotCloseDelisted},
+		{store.FuturesCloseClosed, id(LegTrailClose), telegram.BotCloseTrailing},
 	} {
 		if got := CloseKind(store.SignalBotClose{CloseReason: tt.reason, ExitClientOrderID: tt.order}); got != tt.want {
 			t.Errorf("CloseKind(%s, %q) = %s, want %s", tt.reason, tt.order, got, tt.want)
+		}
+	}
+	// A stop-loss that closed in profit was trailed there.
+	for _, tt := range []struct {
+		direction, exit, want string
+	}{
+		{DirectionUp, "105", telegram.BotCloseTrailing},
+		{DirectionUp, "98", telegram.BotCloseStopLoss},
+		{DirectionDown, "95", telegram.BotCloseTrailing},
+		{DirectionDown, "102", telegram.BotCloseStopLoss},
+	} {
+		cl := store.SignalBotClose{CloseReason: store.FuturesCloseClosed, ExitClientOrderID: id(LegStopLoss),
+			Direction: tt.direction, EntryPrice: d("100"), ExitPrice: d(tt.exit)}
+		if got := CloseKind(cl); got != tt.want {
+			t.Errorf("CloseKind(stop-loss, %s, exit %s) = %s, want %s", tt.direction, tt.exit, got, tt.want)
 		}
 	}
 }
@@ -733,5 +781,138 @@ func TestReplayedSignalPlacesNothingTwice(t *testing.T) {
 	bot.Tick(context.Background())
 	if len(w.placed) != placed {
 		t.Fatalf("replay placed %d more orders", len(w.placed)-placed)
+	}
+}
+
+// flatCandles is n 4h candles closing at price, the last one opening at lastOpen.
+func flatCandles(n int, lastOpen int64, price float64) []indicators.Candle {
+	out := make([]indicators.Candle, n)
+	for i := range out {
+		out[i] = indicators.Candle{OpenTime: lastOpen - int64(n-1-i)*4*3_600_000, Close: price}
+	}
+	return out
+}
+
+func TestTrailingStopFollowsEMA7(t *testing.T) {
+	w := newWorld()
+	w.bots[0].TrailingStop = TrailingEMA7
+	w.signal(DirectionUp)
+	bot := w.newBot()
+	ctx := context.Background()
+	bot.Tick(ctx) // opens a long at 2000, stop 1960
+
+	stopPrice := func() string { return w.openOrders("ETHUSDT")[paperfutures.TypeStopMarket].StopPrice.Decimal.String() }
+	if got := stopPrice(); got != "1960" {
+		t.Fatalf("initial stop %s, want 1960", got)
+	}
+
+	// The candle closes with EMA7 at 2100 and the price above it: the stop rises to EMA7.
+	open := botNow.UnixMilli()
+	w.candles, w.last = flatCandles(10, open, 2100), d("2150")
+	bot.Tick(ctx)
+	if got := stopPrice(); got != "2100" {
+		t.Fatalf("stop after the first close %s, want 2100", got)
+	}
+	// The same candle is applied once.
+	bot.Tick(ctx)
+	if len(w.amended) != 1 {
+		t.Fatalf("amended %d times, want 1", len(w.amended))
+	}
+
+	// EMA7 falls: the stop stays.
+	open += 4 * 3_600_000
+	w.candles = append(w.candles, indicators.Candle{OpenTime: open, Close: 2000})
+	bot.Tick(ctx)
+	if got := stopPrice(); got != "2100" {
+		t.Fatalf("stop after a falling EMA %s, want 2100", got)
+	}
+
+	// EMA7 rises above the price: the stop cannot move there, so the position closes.
+	open += 4 * 3_600_000
+	w.candles = append(w.candles, indicators.Candle{OpenTime: open, Close: 2600})
+	w.last = d("2120")
+	bot.Tick(ctx)
+	if i := w.openPosition("ETHUSDT"); i != -1 {
+		t.Fatal("position still open after the close beyond the trailing stop")
+	}
+	if len(w.openOrders("ETHUSDT")) != 0 {
+		t.Errorf("bot orders left open: %v", w.openOrders("ETHUSDT"))
+	}
+	if got := w.placed[len(w.placed)-1]; !strings.HasSuffix(got, "-"+LegTrailClose) {
+		t.Errorf("closing order %s, want the %s leg", got, LegTrailClose)
+	}
+}
+
+// A candle that closed before the entry does not trail: the first move waits for the next close.
+func TestTrailingStopWaitsForACandleAfterEntry(t *testing.T) {
+	w := newWorld()
+	w.bots[0].TrailingStop = TrailingEMA7
+	w.signal(DirectionUp)
+	bot := w.newBot()
+	bot.Tick(context.Background())
+	i := w.openPosition("ETHUSDT")
+	w.positions[i].OpenedAt = botNow
+	// The newest cached 4h candle closes exactly at the entry.
+	w.candles, w.last = flatCandles(10, botNow.Add(-4*time.Hour).UnixMilli(), 2100), d("2150")
+	bot.Tick(context.Background())
+	if len(w.amended) != 0 {
+		t.Fatalf("trailed on a candle that closed at the entry: %v", w.amended)
+	}
+	w.candles = append(w.candles, indicators.Candle{OpenTime: botNow.UnixMilli(), Close: 2100})
+	bot.Tick(context.Background())
+	if len(w.amended) != 1 {
+		t.Fatalf("amended %d times after the first candle closed past the entry, want 1", len(w.amended))
+	}
+}
+
+// The trail follows the timeframe of the signal that opened the position, not a later setting.
+func TestTrailingStopUsesTheDecisionTimeframe(t *testing.T) {
+	w := newWorld()
+	w.bots[0].TrailingStop = TrailingEMA7
+	w.signal(DirectionUp)
+	bot := w.newBot()
+	bot.Tick(context.Background())
+	w.bots[0].Timeframe = "1d"
+	// A 4h candle that opened at the entry and has closed: past the entry on 4h, not on 1d.
+	i := w.openPosition("ETHUSDT")
+	w.positions[i].OpenedAt = botNow.Add(-time.Hour)
+	w.candles, w.last = flatCandles(10, botNow.Add(-time.Hour).UnixMilli(), 2100), d("2150")
+	bot.Tick(context.Background())
+	if len(w.amended) != 1 {
+		t.Fatalf("amended %d times, want 1 (trailing on the 4h decision)", len(w.amended))
+	}
+}
+
+func TestTrailingStopOffLeavesStop(t *testing.T) {
+	w := newWorld()
+	w.signal(DirectionUp)
+	bot := w.newBot()
+	bot.Tick(context.Background())
+	w.candles, w.last = flatCandles(10, botNow.UnixMilli(), 2100), d("2150")
+	bot.Tick(context.Background())
+	if len(w.amended) != 0 {
+		t.Fatalf("a bot without trailing amended its stop: %v", w.amended)
+	}
+}
+
+func TestTrailStop(t *testing.T) {
+	tick := d("0.01")
+	tests := []struct {
+		side          paperfutures.PositionSide
+		current, ema7 string
+		want          string
+		move          bool
+	}{
+		{paperfutures.Long, "98", "99.004", "99", true},
+		{paperfutures.Long, "98", "97", "97", false},
+		{paperfutures.Long, "98", "98", "98", false},
+		{paperfutures.Short, "102", "101.006", "101.01", true},
+		{paperfutures.Short, "102", "103", "103", false},
+	}
+	for _, tt := range tests {
+		got, move := TrailStop(tt.side, d(tt.current), d(tt.ema7), tick)
+		if move != tt.move || (move && got.String() != tt.want) {
+			t.Errorf("TrailStop(%s, %s, %s) = %s %v, want %s %v", tt.side, tt.current, tt.ema7, got, move, tt.want, tt.move)
+		}
 	}
 }

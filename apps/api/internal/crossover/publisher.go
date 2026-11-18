@@ -118,6 +118,9 @@ func (p *Publisher) publishOne(ctx context.Context, symbol, tf string, event *Ev
 	// Recorded before publishing so the durable write never queues behind a slow Redis. The
 	// result does not gate the publish: a database outage must not cost a Telegram alert.
 	p.recordOne(ctx, symbol, tf, event)
+	if !IsAlertTimeframe(tf) {
+		return
+	}
 
 	if err := Publish(ctx, p.rdb, event); err != nil {
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
