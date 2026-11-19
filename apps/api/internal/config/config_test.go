@@ -905,3 +905,38 @@ func TestSignalBotConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestAdminUserIDs(t *testing.T) {
+	cases := []struct {
+		name    string
+		ids     string
+		secret  string
+		wantErr string
+		want    int
+	}{
+		{name: "unset is off", ids: "", secret: "", want: 0},
+		{name: "valid list", ids: "user_a, user_b", secret: "sk_test_key", want: 2},
+		{name: "not a clerk id", ids: "alice", secret: "sk_test_key", wantErr: "ADMIN_USER_IDS"},
+		{name: "needs clerk", ids: "user_a", secret: "", wantErr: "CLERK_SECRET_KEY"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setValid(t)
+			t.Setenv("ADMIN_USER_IDS", tc.ids)
+			t.Setenv("CLERK_SECRET_KEY", tc.secret)
+			cfg, err := config.Load("api")
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Load() error = %v, want one mentioning %s", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() = %v", err)
+			}
+			if len(cfg.AdminUserIDs) != tc.want {
+				t.Errorf("AdminUserIDs = %v, want %d entries", cfg.AdminUserIDs, tc.want)
+			}
+		})
+	}
+}

@@ -212,8 +212,8 @@ func TestPaperRoutesAreAbsentWhenDisabled(t *testing.T) {
 		built = true
 		return nil
 	})
-	if mounted || built {
-		t.Fatalf("mounted = %v, built = %v, want neither with the flag off", mounted, built)
+	if mounted != nil || built {
+		t.Fatalf("mounted = %v, built = %v, want neither with the flag off", mounted != nil, built)
 	}
 
 	for _, route := range []struct{ method, path string }{
@@ -254,7 +254,7 @@ func TestPaperRoutesAreMountedWhenEnabled(t *testing.T) {
 			Config: paperapi.Config{StartingBalance: decimal.NewFromInt(10000), PriceStaleAfter: 10 * time.Second},
 		})
 	})
-	if !mounted {
+	if mounted == nil {
 		t.Fatal("mountPaperTrading reported not mounted with the flag on")
 	}
 

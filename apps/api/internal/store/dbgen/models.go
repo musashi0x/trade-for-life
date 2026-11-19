@@ -9,6 +9,17 @@ import (
 	"github.com/shopspring/decimal"
 )
 
+type AdminAuditLog struct {
+	ID        int64
+	Actor     string
+	Target    string
+	Action    string
+	Method    string
+	Path      string
+	Request   []byte
+	CreatedAt pgtype.Timestamptz
+}
+
 type Alert struct {
 	ID               pgtype.UUID
 	Seq              *int64
