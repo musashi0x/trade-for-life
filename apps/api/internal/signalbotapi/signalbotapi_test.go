@@ -206,7 +206,7 @@ func TestListDecisionsPages(t *testing.T) {
 	ev := newEnv()
 	pos := uuid.New()
 	ev.store.decisions = []store.SignalBotDecision{{
-		ID: uuid.New(), Symbol: "ETHUSDT", Timeframe: "4h", Direction: "UP", Status: "OPENED", PositionID: &pos,
+		ID: uuid.New(), EventID: "cross-eth-4h-1", Symbol: "ETHUSDT", Timeframe: "4h", Direction: "UP", Status: "OPENED", PositionID: &pos,
 		EntryPrice: decimal.NewNullDecimal(decimal.RequireFromString("2000")), CreatedAt: time.Now(),
 	}, {ID: uuid.New(), Symbol: "BTCUSDT", Status: "SKIPPED", Reason: "MANUAL_EXPOSURE", CreatedAt: time.Now()}}
 	ev.store.next = "cursor-2"
@@ -218,7 +218,7 @@ func TestListDecisionsPages(t *testing.T) {
 		t.Fatalf("GET decisions = %d %v (cursor %q limit %d)", code, body, ev.store.gotCursor, ev.store.gotLimit)
 	}
 	first, second := rows[0].(map[string]any), rows[1].(map[string]any)
-	if first["positionId"] != pos.String() || first["entryPrice"] != "2000" || first["reason"] != nil ||
+	if first["eventId"] != "cross-eth-4h-1" || first["positionId"] != pos.String() || first["entryPrice"] != "2000" || first["reason"] != nil ||
 		second["reason"] != "MANUAL_EXPOSURE" || second["positionId"] != nil {
 		t.Errorf("rows = %v", rows)
 	}

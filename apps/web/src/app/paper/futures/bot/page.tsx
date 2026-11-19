@@ -11,21 +11,15 @@ import type {
   PaperFuturesAccount,
   PaperFuturesOrder,
   SignalBotConfig,
-  SignalBotDecision,
-  SignalBotDecisionStatus,
 } from '@trade-for-life/contracts';
 import { BotBacktest } from '@/components/futures/BotBacktest';
+import { BotDecisionLog } from '@/components/futures/BotDecisionLog';
 import { BotSettingsForm } from '@/components/futures/BotSettingsForm';
 import { BotSummary } from '@/components/futures/BotSummary';
-import {
-  BotDecisionsTable,
-  BotPositionsTable,
-  BotTradesTable,
-} from '@/components/futures/BotTables';
+import { BotPositionsTable, BotTradesTable } from '@/components/futures/BotTables';
 import { Notice } from '@/components/signals/Notice';
 import { PANEL, PanelHeader } from '@/components/trade/Panel';
 import { SkeletonRegion, Skeleton } from '@/components/ui/Skeleton';
-import { Segmented } from '@/components/ui/Segmented';
 import { usePaperFuturesClient } from '@/hooks/usePaperFuturesClient';
 import { useSignalBot } from '@/hooks/useSignalBot';
 import type { PaperFuturesClient } from '@/lib/api/paperFuturesClient';
@@ -34,20 +28,6 @@ import { formatQuote } from '@/lib/paper/decimal';
 
 /** How often open positions are re-marked while the tab is visible; the server computes the PnL. */
 const ACCOUNT_REFRESH_MS = 5_000;
-
-type LogFilter = 'ALL' | 'OPENED' | 'CLOSED' | 'SKIPPED' | 'FAILED';
-
-/** Which statuses each log filter shows; a reversal opened a position, so it counts as opened. */
-const FILTER_STATUSES: Record<Exclude<LogFilter, 'ALL'>, readonly SignalBotDecisionStatus[]> = {
-  OPENED: ['OPENED', 'REVERSED'],
-  CLOSED: ['CLOSED'],
-  SKIPPED: ['SKIPPED'],
-  FAILED: ['FAILED'],
-};
-
-function matches(d: SignalBotDecision, filter: LogFilter): boolean {
-  return filter === 'ALL' || FILTER_STATUSES[filter].includes(d.status);
-}
 
 /**
  * The signal bot's own page: every setting with a risk preview on the left; performance, open
@@ -151,7 +131,6 @@ function BotWorkspace({
   const [draft, setDraft] = useState<BotDraft>(() => toBotDraft(config));
   const [account, setAccount] = useState<PaperFuturesAccount | null>(null);
   const [openOrders, setOpenOrders] = useState<PaperFuturesOrder[]>([]);
-  const [filter, setFilter] = useState<LogFilter>('ALL');
   const [refreshing, setRefreshing] = useState(false);
 
   const refreshAccount = useCallback(async () => {
@@ -183,14 +162,6 @@ function BotWorkspace({
   }
 
   const held = botPositions(account?.positions ?? [], openOrders);
-  const shown = bot.decisions.filter((d) => matches(d, filter));
-  const count = (f: LogFilter) => bot.decisions.filter((d) => matches(d, f)).length;
-  const filters: { value: LogFilter; label: string }[] = (
-    ['ALL', 'OPENED', 'CLOSED', 'SKIPPED', 'FAILED'] as const
-  ).map((f) => ({
-    value: f,
-    label: `${f === 'ALL' ? 'All' : f[0] + f.slice(1).toLowerCase()} (${count(f)})`,
-  }));
 
   return (
     <Shell
@@ -266,27 +237,7 @@ function BotWorkspace({
           </Section>
 
           <Section title="Decision log">
-            <div className="overflow-x-auto px-3 pt-2">
-              <Segmented
-                label="Show decisions"
-                value={filter}
-                options={filters}
-                onChange={setFilter}
-              />
-            </div>
-            <BotDecisionsTable decisions={shown} />
-            {bot.hasMore && (
-              <div className="flex justify-center border-t border-[var(--color-desk-border)] p-2">
-                <button
-                  type="button"
-                  onClick={() => void bot.loadMore()}
-                  disabled={bot.loadingMore}
-                  className="rounded px-3 py-1 text-[12px] text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] disabled:opacity-50"
-                >
-                  {bot.loadingMore ? 'Loading…' : 'Load older decisions'}
-                </button>
-              </div>
-            )}
+            <BotDecisionLog bot={bot} />
           </Section>
 
           <Section title={`Closed trades${bot.trades ? ` (${bot.trades.summary.trades})` : ''}`}>

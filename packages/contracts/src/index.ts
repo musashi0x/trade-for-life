@@ -1405,6 +1405,8 @@ export type SignalBotDecisionReason =
 /** What the bot did with one signal. Prices are the perpetual's, not the spot close. */
 export interface SignalBotDecision {
   id: string;
+  /** The signal's `eventId`, as `GET /v1/signals` serves it. Absent from an API older than this field. */
+  eventId: string;
   symbol: string;
   timeframe: string;
   direction: 'UP' | 'DOWN';
