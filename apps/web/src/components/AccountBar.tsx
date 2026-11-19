@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { Show, SignInButton, UserButton } from '@clerk/nextjs';
 import { DropdownMenu } from 'radix-ui';
 import { useTheme } from '@/hooks/useTheme';
+import { useIsAdmin } from '@/hooks/useAdminClient';
 import { THEME_CYCLE, themeLabel, type ThemePreference } from '@/lib/theme';
 
 const itemClass =
@@ -23,6 +24,8 @@ const labelClass = 'px-2 py-1 text-[10px] uppercase tracking-[0.06em] text-[var(
  */
 export function AccountBar({ onOpenSettings }: { onOpenSettings: () => void }) {
   const { preference, setPreference } = useTheme();
+  // Only decides whether the link shows; the API answers 404 to a non-admin regardless.
+  const isAdmin = useIsAdmin();
 
   return (
     <div className="ml-auto flex items-center gap-2 text-sm">
@@ -79,6 +82,11 @@ export function AccountBar({ onOpenSettings }: { onOpenSettings: () => void }) {
               <DropdownMenu.Item asChild className={itemClass}>
                 <Link href="/settings/telegram">Telegram</Link>
               </DropdownMenu.Item>
+              {isAdmin && (
+                <DropdownMenu.Item asChild className={itemClass}>
+                  <Link href="/admin">Admin</Link>
+                </DropdownMenu.Item>
+              )}
             </Show>
 
             <DropdownMenu.Separator className={separatorClass} />

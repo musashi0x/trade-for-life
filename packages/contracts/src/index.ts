@@ -1521,3 +1521,72 @@ export interface SignalBotBacktestResult {
   /** `oldestSignal` is when stored history of this timeframe starts; null when there is none. */
   range: { from: string; to: string; oldestSignal: string | null };
 }
+
+// ---------------------------------------------------------------------------------------------
+// Admin dashboard (`/v1/admin`). Mounted only when the API has ADMIN_USER_IDS; a non-admin gets
+// 404. Per-user views under `/v1/admin/users/:userId/...` return the same shapes as the user's
+// own endpoints.
+// ---------------------------------------------------------------------------------------------
+
+export type AdminErrorCode =
+  | 'ADMIN_USER_NOT_FOUND'
+  | 'ADMIN_CANNOT_BAN_ADMIN'
+  | 'ADMIN_UPSTREAM_FAILED'
+  | 'ADMIN_NO_PAPER_ACCOUNT';
+
+/** A user's Clerk profile. */
+export interface AdminProfile {
+  id: string;
+  email: string;
+  name: string;
+  imageUrl?: string;
+  createdAt: string;
+  lastSignInAt: string | null;
+  banned: boolean;
+}
+
+/** `GET /v1/admin/users/:userId`. */
+export interface AdminUser extends AdminProfile {
+  isAdmin: boolean;
+}
+
+/** One row of `GET /v1/admin/users`: the profile plus what is stored for the user. */
+export interface AdminUserRow extends AdminUser {
+  hasSettings: boolean;
+  watchlistCount: number;
+  hasPaperAccount: boolean;
+  futuresBalance: DecimalString | null;
+  openFuturesPositions: number;
+  botEnabled: boolean;
+  botTimeframe: string | null;
+  telegramLinked: boolean;
+}
+
+export interface AdminUserListResponse {
+  users: AdminUserRow[];
+  totalCount: number;
+}
+
+/** `POST /v1/admin/users/:userId/ban`. `botStopped` is true when the ban turned a running bot off. */
+export interface AdminBanResponse {
+  user: AdminUser;
+  botStopped: boolean;
+}
+
+/** One admin write, recorded before it ran. `request` is the JSON body, null when there was none. */
+export interface AdminAuditEntry {
+  id: number;
+  actor: string;
+  target: string;
+  action: string;
+  method: string;
+  path: string;
+  request: unknown;
+  createdAt: string;
+}
+
+export interface AdminAuditResponse {
+  entries: AdminAuditEntry[];
+  /** Pass as `before` for the next page; null on the last page. */
+  nextBefore: number | null;
+}

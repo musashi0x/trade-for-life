@@ -21,6 +21,11 @@ type Querier interface {
 	// itself are unchanged either way; only the timestamp moves, which is why the add stays a
 	// no-op from the caller's point of view.
 	AddWatchlistSymbol(ctx context.Context, arg AddWatchlistSymbolParams) error
+	// Whether the owner has a spot paper account and a futures wallet. The admin reads check
+	// this first, because the paper handlers create both on first use.
+	AdminPaperPresence(ctx context.Context, clerkUserID string) (AdminPaperPresenceRow, error)
+	// One row per id that has a user_settings row; ids with no stored data are absent.
+	AdminUserSummaries(ctx context.Context, ids []string) ([]AdminUserSummariesRow, error)
 	AdvanceSignalBotCursor(ctx context.Context, lastSeq int64) error
 	// A reset zeroes net_deposits and net_transfers along with the epoch: top-ups and transfers
 	// belong to the epoch they were made in, so the deposit cap and the PnL baseline both start over.
@@ -128,6 +133,7 @@ type Querier interface {
 	// The row-value IN keeps the batch limit meaningful: watchlists is keyed by
 	// (clerk_user_id, symbol) and has no surrogate id, so the subquery selects the pair.
 	DeleteWatchlistRowsOlderThan(ctx context.Context, arg DeleteWatchlistRowsOlderThanParams) (int64, error)
+	DisableSignalBot(ctx context.Context, clerkUserID string) (int64, error)
 	// The other leg of a list ends EXPIRED when one leg fills or the stop leg triggers. Only legs
 	// still NEW change; the caller writes their ORDER_EXPIRED entries.
 	ExpirePaperOrderListSiblings(ctx context.Context, arg ExpirePaperOrderListSiblingsParams) ([]PaperOrder, error)
@@ -220,6 +226,8 @@ type Querier interface {
 	// Creates the cursor at the newest stored signal, so a first start trades nothing from
 	// before it. A no-op when the cursor exists.
 	InitSignalBotCursor(ctx context.Context) error
+	// Admin dashboard: audit log and per-user summaries.
+	InsertAdminAudit(ctx context.Context, arg InsertAdminAuditParams) (int64, error)
 	// Queries backing persisted alert history, per-user read state, and the retention sweep.
 	//
 	// Every account-scoped statement filters on clerk_user_id in the statement itself rather
@@ -315,6 +323,8 @@ type Querier interface {
 	// Wallets the hourly job should value: holding money or a position. A wallet emptied and
 	// closed out stops producing points, which is the same as its curve going flat.
 	ListActivePaperFuturesAccounts(ctx context.Context, arg ListActivePaperFuturesAccountsParams) ([]ListActivePaperFuturesAccountsRow, error)
+	// target '' means every target; before 0 means from the newest.
+	ListAdminAudit(ctx context.Context, arg ListAdminAuditParams) ([]AdminAuditLog, error)
 	// One page of history, newest first.
 	//
 	// The keyset is (fired_at, id) — the sort key itself, compared as a row. Paginating on a

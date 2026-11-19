@@ -46,6 +46,10 @@ const (
 	DefaultAccountRateLimitBurst     = 40
 )
 
+// DefaultAdminUserIDs is the admin allowlist when ADMIN_USER_IDS is unset: the principal's
+// Clerk account. Set ADMIN_USER_IDS to replace it, or to an empty value to turn admin off.
+var DefaultAdminUserIDs = []string{"user_3J8zbGXeRA5to6WkNjv8iKVF8SM"}
+
 // DefaultAlertRetentionDays is how long a raised alert stays in history.
 //
 // Thirty days is set by what the feed is for rather than by what storage costs. The feed
@@ -176,6 +180,11 @@ type Config struct {
 	// ClerkAuthorizedParties is the `azp` allowlist. A token minted for another Clerk
 	// application is a valid token and would otherwise be accepted here.
 	ClerkAuthorizedParties []string
+
+	// AdminUserIDs are the Clerk subjects allowed to use /v1/admin: DefaultAdminUserIDs when
+	// ADMIN_USER_IDS is unset, the listed ids when set, none when set to empty. Empty leaves the admin
+	// group unmounted. Read by the API only.
+	AdminUserIDs []string
 
 	// RequireAuth extends the session requirement from the account endpoints to every
 	// resource endpoint, including market data and the shared screener.
@@ -393,6 +402,7 @@ func (c *Config) LogValue() slog.Value {
 		slog.Bool("auth_enabled", c.AuthEnabled()),
 		slog.Bool("require_auth", c.RequireAuth),
 		slog.Int("clerk_authorized_parties", len(c.ClerkAuthorizedParties)),
+		slog.Int("admin_user_ids", len(c.AdminUserIDs)),
 		slog.Int("account_rate_limit_per_minute", c.AccountRateLimitPerMinute),
 		slog.Int64("alert_retention_hours", int64(c.AlertRetention/time.Hour)),
 		slog.Int64("watchlist_retention_hours", int64(c.WatchlistRetention/time.Hour)),
@@ -735,6 +745,21 @@ func Load(service string) (*Config, error) {
 
 	cfg.ClerkSecretKey = os.Getenv("CLERK_SECRET_KEY")
 	cfg.ClerkAuthorizedParties = csvList("CLERK_AUTHORIZED_PARTIES")
+
+	_, adminsSet := os.LookupEnv("ADMIN_USER_IDS")
+	cfg.AdminUserIDs = csvList("ADMIN_USER_IDS")
+	if !adminsSet && cfg.ClerkSecretKey != "" {
+		// The default needs Clerk; a build without it simply has no admin group.
+		cfg.AdminUserIDs = append([]string(nil), DefaultAdminUserIDs...)
+	}
+	for _, id := range cfg.AdminUserIDs {
+		if !strings.HasPrefix(id, "user_") {
+			problems = append(problems, fmt.Sprintf("ADMIN_USER_IDS entries must be Clerk user ids (user_…), got %q", id))
+		}
+	}
+	if len(cfg.AdminUserIDs) > 0 && cfg.ClerkSecretKey == "" {
+		problems = append(problems, "ADMIN_USER_IDS needs CLERK_SECRET_KEY: the admin API verifies sessions and calls Clerk")
+	}
 
 	// Required in production only. A developer running the API to work on market data
 	// should not have to hold Clerk credentials, and leaving the authenticated endpoints

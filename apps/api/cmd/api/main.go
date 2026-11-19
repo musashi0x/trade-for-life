@@ -21,6 +21,7 @@ import (
 	redisclient "github.com/redis/go-redis/v9"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/accountapi"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/adminapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/alertapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/auth"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/binance"
@@ -348,13 +349,17 @@ func run() error {
 			),
 		)
 
-		accountapi.New(accountapi.Options{
+		// Handlers the admin API reuses under a swapped owner are kept, not just registered.
+		var reused adminapi.Reused
+
+		reused.Account = accountapi.New(accountapi.Options{
 			Store:  store.NewAccountStore(db),
 			Logger: logger,
 			// The same window the sweeper runs on, so the expiry a row reports is the one
 			// that will actually delete it.
 			Retention: cfg.WatchlistRetention,
-		}).Register(authenticated)
+		})
+		reused.Account.Register(authenticated)
 
 		alertapi.New(alertapi.Options{
 			Store:  alertStore,
@@ -385,17 +390,18 @@ func run() error {
 		// lives in cmd/telegram-dispatcher. The handler's BotNamer
 		// interface does not require the long-poll machinery.
 		apiBot := &apiBotNameOnly{name: cfg.TelegramBotUsername}
-		telegramapi.New(telegramapi.Options{
+		reused.Telegram = telegramapi.New(telegramapi.Options{
 			Store:   &telegramStoreAdapter{tg: store.NewTelegramStore(dbgen.New(db.Pool)), account: tgAccountStore},
 			Tokens:  tgTokens,
 			Bot:     apiBot,
 			Enabled: cfg.TelegramEnabled,
 			Logger:  logger,
-		}).Register(authenticated)
+		})
+		reused.Telegram.Register(authenticated)
 
 		// Paper trading. Mounted on the same authenticated group, so it inherits Clerk
 		// verification and the per-account rate limiter, and only when the flag is on.
-		mountPaperTrading(authenticated, cfg.PaperTradingEnabled, func() *paperapi.Handlers {
+		reused.Paper = mountPaperTrading(authenticated, cfg.PaperTradingEnabled, func() *paperapi.Handlers {
 			return paperapi.New(paperapi.Options{
 				Store:     store.NewPaperStore(db),
 				Symbols:   dbgen.New(db.Pool),
@@ -408,12 +414,13 @@ func run() error {
 		// Paper futures, on the same group and terms, only with its own flag on.
 		if futuresHandlers != nil {
 			futuresHandlers.Register(authenticated)
+			reused.Futures = futuresHandlers
 		}
 		// The signal bot trades in the futures wallet, so its routes need both flags; off,
 		// /v1/paper/bot is a 404 and the web hides the tab.
 		if cfg.SignalBotEnabled && cfg.PaperFuturesEnabled {
 			signalBots := store.NewSignalBotStore(db)
-			signalbotapi.New(signalbotapi.Options{
+			reused.Bot = signalbotapi.New(signalbotapi.Options{
 				Store:    signalBots,
 				Accounts: store.NewAccountStore(db),
 				// Backtests price on public mark-price candles, spent from the shared futures
@@ -433,6 +440,19 @@ func run() error {
 					Fees: paperapi.FuturesConfigFrom(cfg).Fees,
 				},
 				Logger: logger,
+			})
+			reused.Bot.Register(authenticated)
+		}
+
+		// The admin dashboard. Unmounted without an allowlist, so /v1/admin is a 404 for
+		// everyone, the same as an unknown route.
+		if len(cfg.AdminUserIDs) > 0 {
+			adminapi.New(adminapi.Options{
+				AdminIDs: cfg.AdminUserIDs,
+				Store:    store.NewAdminStore(db),
+				Clerk:    adminapi.ClerkDirectory{},
+				Reused:   reused,
+				Logger:   logger,
 			}).Register(authenticated)
 		}
 	} else {
@@ -593,12 +613,13 @@ func (a *telegramStoreAdapter) EnsureUserSettings(ctx context.Context, userID st
 // With the flag off nothing is registered and build is never called, so the paths fall
 // through to Echo's router and answer 404 in the standard error envelope, and no paper
 // dependency is constructed. It reports whether it mounted, for the startup log and tests.
-func mountPaperTrading(g *echo.Group, enabled bool, build func() *paperapi.Handlers) bool {
+func mountPaperTrading(g *echo.Group, enabled bool, build func() *paperapi.Handlers) *paperapi.Handlers {
 	if !enabled {
-		return false
+		return nil
 	}
-	build().Register(g)
-	return true
+	h := build()
+	h.Register(g)
+	return h
 }
 
 // rateLimitByAddressExceptAccount applies the per-address limit only to a caller that has
