@@ -120,6 +120,7 @@ type configBody struct {
 
 type decisionDTO struct {
 	ID              string    `json:"id"`
+	EventID         string    `json:"eventId"`
 	Symbol          string    `json:"symbol"`
 	Timeframe       string    `json:"timeframe"`
 	Direction       string    `json:"direction"`
@@ -367,7 +368,7 @@ func toConfigDTO(c signalbot.Config, updated *time.Time) configDTO {
 
 func toDecisionDTO(d store.SignalBotDecision) decisionDTO {
 	out := decisionDTO{
-		ID: d.ID.String(), Symbol: d.Symbol, Timeframe: d.Timeframe, Direction: d.Direction, Status: d.Status,
+		ID: d.ID.String(), EventID: d.EventID, Symbol: d.Symbol, Timeframe: d.Timeframe, Direction: d.Direction, Status: d.Status,
 		Reason: optional(d.Reason), Message: optional(d.Message), CreatedAt: d.CreatedAt,
 		EntryPrice: nullDecimal(d.EntryPrice), StopPrice: nullDecimal(d.StopPrice), TakeProfitPrice: nullDecimal(d.TakeProfitPrice),
 	}

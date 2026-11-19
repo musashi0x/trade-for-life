@@ -383,7 +383,13 @@ Per-user view and admin actions at `/admin` (web) and `/v1/admin` (API). Spec an
 - **Writes.** The `write(action)` middleware first checks that the target exists in Clerk (`404 ADMIN_USER_NOT_FOUND` otherwise, so a typo creates no rows). It then inserts an `admin_audit_log` row (migration `00016`: actor, target, action, method, path and the JSON body) before the handler runs. A failed insert is a `503`, and nothing changes. The log holds Clerk ids only, never emails or tokens.
 - **Ban.** Admins (the caller included) cannot be banned (`400 ADMIN_CANNOT_BAN_ADMIN`). Otherwise the ban turns the signal bot off (`AdminStore.DisableSignalBot`), then calls Clerk `user.Ban`. Bot first, because the worker never asks Clerk. If Clerk fails, the bot stays off and the API answers `502 ADMIN_UPSTREAM_FAILED`. A session token issued before the ban stays valid until it expires (Clerk, about 60 s). Telegram stays linked; unlinking it is a separate action. Unban does not re-enable the bot.
 - **User list.** `GET /v1/admin/users?offset=&limit=&query=` pages Clerk (`user.List`, newest first, limit ≤ 100) and joins `AdminStore.UserSummaries` for the page's ids. A user with no `user_settings` row still appears, with empty flags. `GET /v1/admin/audit?target=&before=&limit=` pages the log.
-- **Web.** `/admin` and `/admin/users/[userId]` (`components/admin`). `lib/api/adminClient.ts` holds the admin-only calls. `adminScopedFetch(userId)` rewrites `/v1/...` to `/v1/admin/users/:userId/...`, so the existing Account, Paper, PaperFutures and Telegram clients and `BotSettingsForm` work on the target unchanged. The header link shows when `GET /v1/admin/me` is 200 (`useIsAdmin`); the API is the only authorization.
+- **Web.** `/admin` and `/admin/users/[userId]` (`components/admin`). `lib/api/adminClient.ts` holds the admin-only calls. `adminScopedFetch(userId)` rewrites `/v1/...` to `/v1/admin/users/:userId/...`, so the existing Account, Paper, PaperFutures and Telegram clients and `BotSettingsForm` work on the target unchanged. The user page is laid out for debugging one user (OpenSpec change `admin-user-debug-view`):
+  - a stat strip (account, bot, futures available and bot positions, Telegram) and the destructive actions in the header;
+  - tabs in `?tab=` (`bot`, `trading`, `trace`, `settings`, `audit`), each a component in `components/admin/user/`;
+  - the Bot tab reuses the user's bot page parts (`useSignalBot`, `BotSummary`, `BotPositionsTable`, `BotDecisionLog` shared with `/paper/futures/bot`, `BotTradesTable`), with no backtest;
+  - the Signal trace tab joins `GET /v1/signals` crossovers to the user's decisions on `eventId` (served on every bot decision) and labels the unmatched ones with `lib/admin/trace.ts` `traceSignals`.
+
+  The header link shows when `GET /v1/admin/me` is 200 (`useIsAdmin`); the API is the only authorization.
 
 ### Indicator / scan parity (critical)
 
@@ -516,6 +522,8 @@ Before finishing a non-trivial change:
 | Signal bot web page / tab | `apps/web/src/app/paper/futures/bot/page.tsx`, `apps/web/src/components/futures/Bot*.tsx`, `apps/web/src/hooks/useSignalBot.ts`, `apps/web/src/lib/futures/bot.ts`, bot methods in `apps/web/src/lib/api/paperFuturesClient.ts` |
 | Signal bot backtest (simulator / API / web) | `apps/api/internal/signalbot/backtest.go`, `apps/api/internal/signalbotapi/backtest.go`, `markpages.go`, `apps/web/src/components/futures/BotBacktest.tsx` |
 | Admin API (allowlist, owner swap, audit, ban) | `apps/api/internal/adminapi`, `apps/api/internal/store/adminstore.go`, `migrations/00016_admin_audit_log.sql` |
-| Admin web pages / client | `apps/web/src/app/admin`, `apps/web/src/components/admin`, `apps/web/src/lib/api/adminClient.ts`, `apps/web/src/hooks/useAdminClient.ts` |
+| Admin web pages / client | `apps/web/src/app/admin`, `apps/web/src/components/admin` (user tabs in `components/admin/user`), `apps/web/src/lib/api/adminClient.ts`, `apps/web/src/hooks/useAdminClient.ts` |
+| Admin signal trace (pure) | `apps/web/src/lib/admin/trace.ts` |
+| Bot decision log (shared) | `apps/web/src/components/futures/BotDecisionLog.tsx` |
 
 When unsure, read `apps/api/README.md` and the active OpenSpec design before inventing new patterns.
