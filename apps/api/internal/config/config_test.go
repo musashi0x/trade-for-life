@@ -914,7 +914,7 @@ func TestAdminUserIDs(t *testing.T) {
 		wantErr string
 		want    int
 	}{
-		{name: "unset is off", ids: "", secret: "", want: 0},
+		{name: "empty is off", ids: "", secret: "sk_test_key", want: 0},
 		{name: "valid list", ids: "user_a, user_b", secret: "sk_test_key", want: 2},
 		{name: "not a clerk id", ids: "alice", secret: "sk_test_key", wantErr: "ADMIN_USER_IDS"},
 		{name: "needs clerk", ids: "user_a", secret: "", wantErr: "CLERK_SECRET_KEY"},
@@ -938,5 +938,31 @@ func TestAdminUserIDs(t *testing.T) {
 				t.Errorf("AdminUserIDs = %v, want %d entries", cfg.AdminUserIDs, tc.want)
 			}
 		})
+	}
+}
+
+// Unset means the default admin, but only where Clerk is configured to verify them.
+func TestAdminUserIDsDefault(t *testing.T) {
+	setValid(t)
+	t.Setenv("CLERK_SECRET_KEY", "sk_test_key")
+	t.Setenv("ADMIN_USER_IDS", "")
+	if err := os.Unsetenv("ADMIN_USER_IDS"); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load("api")
+	if err != nil {
+		t.Fatalf("Load() = %v", err)
+	}
+	if len(cfg.AdminUserIDs) != 1 || cfg.AdminUserIDs[0] != config.DefaultAdminUserIDs[0] {
+		t.Errorf("AdminUserIDs = %v, want the default %v", cfg.AdminUserIDs, config.DefaultAdminUserIDs)
+	}
+
+	t.Setenv("CLERK_SECRET_KEY", "")
+	cfg, err = config.Load("api")
+	if err != nil {
+		t.Fatalf("Load() without Clerk = %v, want the default dropped, not an error", err)
+	}
+	if len(cfg.AdminUserIDs) != 0 {
+		t.Errorf("AdminUserIDs without Clerk = %v, want none", cfg.AdminUserIDs)
 	}
 }

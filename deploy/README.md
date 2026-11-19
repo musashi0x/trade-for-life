@@ -124,11 +124,11 @@ A flag flip is the same without the build and migrate steps: edit `deploy/.env`,
 `dc up -d --no-deps worker`, check, then `dc up -d --no-deps api`. Roll back in reverse order:
 API first, then worker.
 
-**Admin dashboard.** API only, no worker step. Deploy with `ADMIN_USER_IDS` empty (migration
-`00016` runs as usual), then set it in `deploy/.env` to your Clerk user id (`user_…`, from the
-Clerk dashboard) and run `dc up -d --no-deps api`. Check that `GET /v1/admin/me` answers 200 for
-you and 404 for another account, then ship the web build. Clearing the variable and recreating
-the API turns it off; the audit table can stay.
+**Admin dashboard.** API only, no worker step; migration `00016` runs as usual. With
+`ADMIN_USER_IDS` unset the default admin (`config.DefaultAdminUserIDs`) applies; set it in
+`deploy/.env` to other Clerk user ids (`user_…`) to replace that, or to an empty value to turn
+`/v1/admin` off, then `dc up -d --no-deps api`. Check that `GET /v1/admin/me` answers 200 for an
+admin and 404 for another account. The audit table can stay when it is off.
 
 ## 7. Backups
 

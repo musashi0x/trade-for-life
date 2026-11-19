@@ -46,6 +46,10 @@ const (
 	DefaultAccountRateLimitBurst     = 40
 )
 
+// DefaultAdminUserIDs is the admin allowlist when ADMIN_USER_IDS is unset: the principal's
+// Clerk account. Set ADMIN_USER_IDS to replace it, or to an empty value to turn admin off.
+var DefaultAdminUserIDs = []string{"user_3J8zbGXeRA5to6WkNjv8iKVF8SM"}
+
 // DefaultAlertRetentionDays is how long a raised alert stays in history.
 //
 // Thirty days is set by what the feed is for rather than by what storage costs. The feed
@@ -177,7 +181,8 @@ type Config struct {
 	// application is a valid token and would otherwise be accepted here.
 	ClerkAuthorizedParties []string
 
-	// AdminUserIDs are the Clerk subjects allowed to use /v1/admin. Empty leaves the admin
+	// AdminUserIDs are the Clerk subjects allowed to use /v1/admin: DefaultAdminUserIDs when
+	// ADMIN_USER_IDS is unset, the listed ids when set, none when set to empty. Empty leaves the admin
 	// group unmounted. Read by the API only.
 	AdminUserIDs []string
 
@@ -741,7 +746,12 @@ func Load(service string) (*Config, error) {
 	cfg.ClerkSecretKey = os.Getenv("CLERK_SECRET_KEY")
 	cfg.ClerkAuthorizedParties = csvList("CLERK_AUTHORIZED_PARTIES")
 
+	_, adminsSet := os.LookupEnv("ADMIN_USER_IDS")
 	cfg.AdminUserIDs = csvList("ADMIN_USER_IDS")
+	if !adminsSet && cfg.ClerkSecretKey != "" {
+		// The default needs Clerk; a build without it simply has no admin group.
+		cfg.AdminUserIDs = append([]string(nil), DefaultAdminUserIDs...)
+	}
 	for _, id := range cfg.AdminUserIDs {
 		if !strings.HasPrefix(id, "user_") {
 			problems = append(problems, fmt.Sprintf("ADMIN_USER_IDS entries must be Clerk user ids (user_…), got %q", id))

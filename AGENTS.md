@@ -371,7 +371,7 @@ A per-user bot that trades confirmed EMA7×EMA25 crossovers in the user's paper 
 
 Per-user view and admin actions at `/admin` (web) and `/v1/admin` (API). Spec and design: OpenSpec change `admin-dashboard`.
 
-- **Who.** `ADMIN_USER_IDS` (API only; comma list of Clerk ids, each `user_…`; needs `CLERK_SECRET_KEY`). Empty means `/v1/admin` is not mounted. Admin is the verified subject being on the list, nothing else. A signed-in non-admin gets the router's `404`; a caller with no session gets the usual `401`.
+- **Who.** `ADMIN_USER_IDS` (API only; comma list of Clerk ids, each `user_…`; needs `CLERK_SECRET_KEY`). Unset uses `config.DefaultAdminUserIDs` (the principal's account) when Clerk is configured; set to empty, `/v1/admin` is not mounted. Admin is the verified subject being on the list, nothing else. A signed-in non-admin gets the router's `404`; a caller with no session gets the usual `401`.
 - **Owner swap.** Under `/v1/admin/users/:userId/...`, the `targetUser` middleware validates the id, keeps the admin in `adminapi.ActorFromContext`, adds `admin_actor` and `target_user` to the request logger, and puts the target on the context with `auth.ContextWithOwner`. The existing user handler then runs unchanged, with the user's own DTOs and validation. This is the only place where an owner comes from the request.
 - **Route table.** `adminapi.Register` mounts named handlers only, each behind the feature flag that mounts it for users:
   - reads: settings, watchlist, Telegram status, spot account/orders/fills, futures account/positions/orders, bot config/decisions/trades;
