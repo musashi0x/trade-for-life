@@ -1562,11 +1562,39 @@ export interface AdminUserRow extends AdminUser {
   botEnabled: boolean;
   botTimeframe: string | null;
   telegramLinked: boolean;
+  /** Open positions a bot decision names. */
+  openBotPositions: number;
+  /** Closed bot trades within SIGNALS_RETENTION, as in `GET /v1/paper/bot/trades`. */
+  botTradeCount: number;
+  /** Realized PnL minus fees over those trades; null when there are none. */
+  botNetPnl: DecimalString | null;
+  /** Set when a Postgres filter matched a user Clerk no longer has; only `id` and stored data are filled. */
+  clerkMissing?: boolean;
 }
+
+/**
+ * `filter` of `GET /v1/admin/users`. `banned` is Clerk's and combines with search; the others
+ * are Postgres filters, paged by first activity, and refuse a search with 400.
+ */
+export type AdminUserFilter = 'bot_on' | 'bot_open' | 'telegram' | 'banned';
 
 export interface AdminUserListResponse {
   users: AdminUserRow[];
   totalCount: number;
+  /** The filter the API applied; null when none. An API older than filters omits it. */
+  filter?: AdminUserFilter | null;
+}
+
+/** `GET /v1/admin/overview`. `users` and `banned` come from Clerk and are null when it failed. */
+export interface AdminOverview {
+  users: number | null;
+  banned: number | null;
+  withSettings: number;
+  botsEnabled: number;
+  openBotPositions: number;
+  telegramLinked: number;
+  botTrades: number;
+  botNetPnl: DecimalString;
 }
 
 /** `POST /v1/admin/users/:userId/ban`. `botStopped` is true when the ban turned a running bot off. */

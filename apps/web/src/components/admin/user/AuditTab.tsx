@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
+import Link from 'next/link';
 import type { AdminAuditEntry } from '@trade-for-life/contracts';
 import type { AdminClient } from '@/lib/api/adminClient';
 import { Section, errorMessage, formatDate } from '@/components/admin/AdminShell';
@@ -10,8 +11,9 @@ import { ErrorLine, LoadOlder, Placeholder } from './parts';
 const PAGE = 25;
 
 /**
- * Admin writes on this user, newest first. Actors show by email once resolved (once per actor),
- * and each entry opens to its method, path and request body.
+ * Admin writes on this user, newest first, or on every user when `userId` is omitted (the
+ * overview), where each entry also links its target. Actor and target ids show by email once
+ * resolved (once per id), and each entry opens to its method, path and request body.
  */
 export function AuditTab({
   admin,
@@ -19,15 +21,15 @@ export function AuditTab({
   refreshKey,
 }: {
   admin: AdminClient | null;
-  userId: string;
+  userId?: string;
   /** Changes after every admin write, so the newest entry appears. */
-  refreshKey: number;
+  refreshKey?: number;
 }) {
   const [entries, setEntries] = useState<AdminAuditEntry[] | undefined>(undefined);
   const [next, setNext] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [actors, setActors] = useState<Record<string, string>>({});
+  const [names, setNames] = useState<Record<string, string>>({});
 
   useEffect(() => {
     if (!admin) return;
@@ -45,10 +47,12 @@ export function AuditTab({
     };
   }, [admin, userId, refreshKey]);
 
-  // Resolve each actor id we have not looked up yet; a failed lookup keeps showing the id.
+  // Resolve each actor (and, across users, target) id not looked up yet; a failed lookup keeps
+  // showing the id.
   useEffect(() => {
     if (!admin || !entries) return;
-    const missing = [...new Set(entries.map((e) => e.actor))].filter((id) => !(id in actors));
+    const ids = entries.flatMap((e) => (userId ? [e.actor] : [e.actor, e.target]));
+    const missing = [...new Set(ids)].filter((id) => !(id in names));
     if (missing.length === 0) return;
     void Promise.all(
       missing.map((id) =>
@@ -57,8 +61,8 @@ export function AuditTab({
           .then((u) => [id, u.email || id] as const)
           .catch(() => [id, id] as const),
       ),
-    ).then((pairs) => setActors((a) => ({ ...a, ...Object.fromEntries(pairs) })));
-  }, [admin, entries, actors]);
+    ).then((pairs) => setNames((a) => ({ ...a, ...Object.fromEntries(pairs) })));
+  }, [admin, entries, names, userId]);
 
   const loadOlder = useCallback(async () => {
     if (!admin || next === null) return;
@@ -75,12 +79,16 @@ export function AuditTab({
   }, [admin, userId, next]);
 
   return (
-    <Section title="Admin changes">
+    <Section title={userId ? 'Admin changes' : 'Recent admin activity'}>
       <ErrorLine message={error} />
       {entries === undefined ? (
         <Placeholder />
       ) : entries.length === 0 ? (
-        <Empty>No admin has changed anything for this user.</Empty>
+        <Empty>
+          {userId
+            ? 'No admin has changed anything for this user.'
+            : 'No admin has changed anything yet.'}
+        </Empty>
       ) : (
         <ul className="divide-y divide-[var(--color-desk-border)] text-[13px]">
           {entries.map((e) => (
@@ -97,8 +105,16 @@ export function AuditTab({
                     {formatDate(e.createdAt)}
                   </span>
                   <span className="font-medium text-[var(--color-text-primary)]">{e.action}</span>
+                  {!userId && (
+                    <Link
+                      href={`/admin/users/${encodeURIComponent(e.target)}`}
+                      className="min-w-0 truncate text-[var(--color-text-primary)] hover:underline"
+                    >
+                      {names[e.target] ?? e.target}
+                    </Link>
+                  )}
                   <span className="text-[var(--color-text-dim)]">
-                    by {actors[e.actor] ?? e.actor}
+                    by {names[e.actor] ?? e.actor}
                   </span>
                 </summary>
                 <div className="mt-2 pl-5">

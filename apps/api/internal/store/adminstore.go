@@ -45,6 +45,26 @@ type AdminUserSummary struct {
 	BotEnabled           bool
 	BotTimeframe         string
 	TelegramLinked       bool
+	OpenBotPositions     int
+	BotTradeCount        int
+	BotNetPnl            decimal.Decimal // realized PnL minus fees over BotTradeCount trades
+}
+
+// Admin user filters served from Postgres. FilterBanned is Clerk's and never reaches the store.
+const (
+	FilterBotOn    = "bot_on"
+	FilterBotOpen  = "bot_open"
+	FilterTelegram = "telegram"
+)
+
+// AdminOverviewTotals is what Postgres holds across all users, for the overview strip.
+type AdminOverviewTotals struct {
+	WithSettings     int
+	BotsEnabled      int
+	OpenBotPositions int
+	TelegramLinked   int
+	BotTrades        int
+	BotNetPnl        decimal.Decimal
 }
 
 // RecordAudit inserts one audit row and returns its id. A request that is not valid JSON is
@@ -106,6 +126,7 @@ func (s *AdminStore) UserSummaries(ctx context.Context, ids []string) (map[strin
 			ClerkUserID: r.ClerkUserID, WatchlistCount: int(r.WatchlistCount), HasPaperAccount: r.HasPaperAccount,
 			FuturesBalance: r.FuturesBalance, OpenFuturesPositions: int(r.OpenFuturesPositions),
 			BotEnabled: r.BotEnabled, TelegramLinked: r.TelegramLinked,
+			OpenBotPositions: int(r.OpenBotPositions), BotTradeCount: int(r.BotTradeCount), BotNetPnl: r.BotNetPnl,
 		}
 		if r.BotTimeframe != nil {
 			sum.BotTimeframe = *r.BotTimeframe
@@ -113,6 +134,34 @@ func (s *AdminStore) UserSummaries(ctx context.Context, ids []string) (map[strin
 		out[r.ClerkUserID] = sum
 	}
 	return out, nil
+}
+
+// FilteredUserIDs returns one page of the users filter matches, newest settings row first,
+// and how many match in all.
+func (s *AdminStore) FilteredUserIDs(ctx context.Context, filter string, offset, limit int) ([]string, int, error) {
+	ids, err := s.queries.AdminFilteredUserIDs(ctx, dbgen.AdminFilteredUserIDsParams{
+		Filter: filter, RowOffset: int32(offset), RowLimit: int32(limit),
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("admin filtered user ids: %w", err)
+	}
+	total, err := s.queries.AdminFilteredUserCount(ctx, filter)
+	if err != nil {
+		return nil, 0, fmt.Errorf("admin filtered user count: %w", err)
+	}
+	return ids, int(total), nil
+}
+
+// OverviewTotals returns the totals across every user with stored data.
+func (s *AdminStore) OverviewTotals(ctx context.Context) (AdminOverviewTotals, error) {
+	r, err := s.queries.AdminOverviewTotals(ctx)
+	if err != nil {
+		return AdminOverviewTotals{}, fmt.Errorf("admin overview totals: %w", err)
+	}
+	return AdminOverviewTotals{
+		WithSettings: int(r.WithSettings), BotsEnabled: int(r.BotsEnabled), OpenBotPositions: int(r.OpenBotPositions),
+		TelegramLinked: int(r.TelegramLinked), BotTrades: int(r.BotTrades), BotNetPnl: r.BotNetPnl,
+	}, nil
 }
 
 // DisableSignalBot turns the owner's bot off and reports whether it was on. An owner with

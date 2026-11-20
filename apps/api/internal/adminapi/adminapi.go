@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/labstack/echo/v4"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/accountapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/auth"
@@ -40,6 +41,8 @@ const (
 	maxQueryLength     = 200
 	defaultAuditLimit  = 50
 	maxAuditLimit      = 100
+	// FilterBanned is the one user filter Clerk applies; the others are store.Filter*.
+	FilterBanned = "banned"
 )
 
 // Store is the admin store's surface.
@@ -47,6 +50,8 @@ type Store interface {
 	RecordAudit(ctx context.Context, e store.AdminAuditEntry) (int64, error)
 	ListAudit(ctx context.Context, target string, before int64, limit int) ([]store.AdminAuditEntry, error)
 	UserSummaries(ctx context.Context, ids []string) (map[string]store.AdminUserSummary, error)
+	FilteredUserIDs(ctx context.Context, filter string, offset, limit int) ([]string, int, error)
+	OverviewTotals(ctx context.Context) (store.AdminOverviewTotals, error)
 	DisableSignalBot(ctx context.Context, owner string) (bool, error)
 	PaperPresence(ctx context.Context, owner string) (spot, futures bool, err error)
 }
@@ -96,6 +101,7 @@ func New(opts Options) *Handlers {
 func (h *Handlers) Register(g *echo.Group) {
 	a := g.Group("/admin", h.requireAdmin)
 	a.GET("/me", h.Me)
+	a.GET("/overview", h.Overview)
 	a.GET("/users", h.ListUsers)
 	a.GET("/audit", h.ListAudit)
 
@@ -143,8 +149,10 @@ func (h *Handlers) Me(c echo.Context) error {
 }
 
 // UserRow is one entry of the user list: the Clerk profile plus what Postgres holds.
+// ClerkMissing marks a user a Postgres filter matched whom Clerk no longer has.
 type UserRow struct {
 	Profile
+	ClerkMissing         bool    `json:"clerkMissing,omitempty"`
 	HasSettings          bool    `json:"hasSettings"`
 	WatchlistCount       int     `json:"watchlistCount"`
 	HasPaperAccount      bool    `json:"hasPaperAccount"`
@@ -153,10 +161,15 @@ type UserRow struct {
 	BotEnabled           bool    `json:"botEnabled"`
 	BotTimeframe         *string `json:"botTimeframe"`
 	TelegramLinked       bool    `json:"telegramLinked"`
+	OpenBotPositions     int     `json:"openBotPositions"`
+	BotTradeCount        int     `json:"botTradeCount"`
+	BotNetPnl            *string `json:"botNetPnl"`
 	IsAdmin              bool    `json:"isAdmin"`
 }
 
-// ListUsers pages Clerk's users, newest first, and joins each to its stored data.
+// ListUsers pages users newest first and joins each to its stored data. With no filter or
+// filter=banned, Clerk pages and counts. With a Postgres filter, Postgres pages and counts the
+// matching ids and Clerk is asked only for that page's profiles; search cannot combine with it.
 func (h *Handlers) ListUsers(c echo.Context) error {
 	offset, err := intParam(c, "offset", 0, 0, 1<<30)
 	if err != nil {
@@ -170,12 +183,50 @@ func (h *Handlers) ListUsers(c echo.Context) error {
 	if len(query) > maxQueryLength {
 		return httpx.BadRequest("query is too long")
 	}
+	filter := c.QueryParam("filter")
+	switch filter {
+	case "", FilterBanned:
+	case store.FilterBotOn, store.FilterBotOpen, store.FilterTelegram:
+		if query != "" {
+			return httpx.BadRequest("search cannot be combined with the " + filter + " filter")
+		}
+	default:
+		return httpx.BadRequest("filter must be one of bot_on, bot_open, telegram, banned")
+	}
 
 	ctx := c.Request().Context()
-	profiles, total, err := h.clerk.List(ctx, query, offset, limit)
-	if err != nil {
-		return upstreamFailed(err)
+	var profiles []Profile
+	var total int
+	missing := map[string]bool{}
+	if filter == "" || filter == FilterBanned {
+		profiles, total, err = h.clerk.List(ctx, query, filter == FilterBanned, offset, limit)
+		if err != nil {
+			return upstreamFailed(err)
+		}
+	} else {
+		var ids []string
+		ids, total, err = h.store.FilteredUserIDs(ctx, filter, offset, limit)
+		if err != nil {
+			return httpx.Internal(err)
+		}
+		found, err := h.clerk.ListByIDs(ctx, ids)
+		if err != nil {
+			return upstreamFailed(err)
+		}
+		byID := make(map[string]Profile, len(found))
+		for _, p := range found {
+			byID[p.ID] = p
+		}
+		profiles = make([]Profile, 0, len(ids))
+		for _, id := range ids {
+			p, ok := byID[id]
+			if !ok {
+				p, missing[id] = Profile{ID: id}, true
+			}
+			profiles = append(profiles, p)
+		}
 	}
+
 	ids := make([]string, 0, len(profiles))
 	for _, p := range profiles {
 		ids = append(ids, p.ID)
@@ -187,7 +238,7 @@ func (h *Handlers) ListUsers(c echo.Context) error {
 
 	rows := make([]UserRow, 0, len(profiles))
 	for _, p := range profiles {
-		row := UserRow{Profile: p, IsAdmin: h.isAdmin(p.ID)}
+		row := UserRow{Profile: p, ClerkMissing: missing[p.ID], IsAdmin: h.isAdmin(p.ID)}
 		if s, ok := sums[p.ID]; ok {
 			row.HasSettings = true
 			row.WatchlistCount = s.WatchlistCount
@@ -203,10 +254,61 @@ func (h *Handlers) ListUsers(c echo.Context) error {
 				row.BotTimeframe = &tf
 			}
 			row.TelegramLinked = s.TelegramLinked
+			row.OpenBotPositions = s.OpenBotPositions
+			row.BotTradeCount = s.BotTradeCount
+			if s.BotTradeCount > 0 {
+				v := s.BotNetPnl.String()
+				row.BotNetPnl = &v
+			}
 		}
 		rows = append(rows, row)
 	}
-	return c.JSON(http.StatusOK, map[string]any{"users": rows, "totalCount": total})
+	var applied *string
+	if filter != "" {
+		applied = &filter
+	}
+	return c.JSON(http.StatusOK, map[string]any{"users": rows, "totalCount": total, "filter": applied})
+}
+
+// OverviewResponse is the overview strip. Users and Banned come from Clerk and are null when
+// Clerk could not be reached; the rest come from Postgres.
+type OverviewResponse struct {
+	Users            *int   `json:"users"`
+	Banned           *int   `json:"banned"`
+	WithSettings     int    `json:"withSettings"`
+	BotsEnabled      int    `json:"botsEnabled"`
+	OpenBotPositions int    `json:"openBotPositions"`
+	TelegramLinked   int    `json:"telegramLinked"`
+	BotTrades        int    `json:"botTrades"`
+	BotNetPnl        string `json:"botNetPnl"`
+}
+
+// Overview returns the totals across all users. A Clerk failure blanks only the two Clerk
+// counts, so an outage there does not hide the Postgres figures.
+func (h *Handlers) Overview(c echo.Context) error {
+	ctx := c.Request().Context()
+	var (
+		totals          store.AdminOverviewTotals
+		users, banned   int
+		usersE, bannedE error
+		g               errgroup.Group
+	)
+	g.Go(func() (err error) { totals, err = h.store.OverviewTotals(ctx); return err })
+	g.Go(func() error { users, usersE = h.clerk.Count(ctx, false); return nil })
+	g.Go(func() error { banned, bannedE = h.clerk.Count(ctx, true); return nil })
+	if err := g.Wait(); err != nil {
+		return httpx.Internal(err)
+	}
+	out := OverviewResponse{
+		WithSettings: totals.WithSettings, BotsEnabled: totals.BotsEnabled, OpenBotPositions: totals.OpenBotPositions,
+		TelegramLinked: totals.TelegramLinked, BotTrades: totals.BotTrades, BotNetPnl: totals.BotNetPnl.String(),
+	}
+	if err := errors.Join(usersE, bannedE); err != nil {
+		logging.FromContext(ctx).Warn("admin overview: clerk counts unavailable", slog.Any("error", err))
+	} else {
+		out.Users, out.Banned = &users, &banned
+	}
+	return c.JSON(http.StatusOK, out)
 }
 
 // UserResponse is the per-user profile.

@@ -4,16 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/labstack/echo/v4"
+	"github.com/shopspring/decimal"
 
 	"github.com/musashi0x/trade-for-life/apps/api/internal/account"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/accountapi"
@@ -56,6 +59,17 @@ type fakeAdminStore struct {
 	audits   []store.AdminAuditEntry
 	sums     map[string]store.AdminUserSummary
 	botWasOn bool
+	filtered []string // ids FilteredUserIDs returns, in order
+	totals   store.AdminOverviewTotals
+}
+
+func (s *fakeAdminStore) FilteredUserIDs(_ context.Context, filter string, _, _ int) ([]string, int, error) {
+	s.calls.add("filter:" + filter)
+	return s.filtered, len(s.filtered), nil
+}
+
+func (s *fakeAdminStore) OverviewTotals(context.Context) (store.AdminOverviewTotals, error) {
+	return s.totals, nil
 }
 
 func (s *fakeAdminStore) PaperPresence(context.Context, string) (bool, bool, error) {
@@ -97,11 +111,36 @@ type fakeClerk struct {
 	listErr error
 }
 
-func (f *fakeClerk) List(context.Context, string, int, int) ([]Profile, int, error) {
+func (f *fakeClerk) List(_ context.Context, query string, banned bool, _, _ int) ([]Profile, int, error) {
+	f.calls.add(fmt.Sprintf("clerk-list:%s:%t", query, banned))
 	if f.listErr != nil {
 		return nil, 0, f.listErr
 	}
 	return []Profile{{ID: targetID, Email: "t@example.com"}, {ID: "user_fresh"}}, 2, nil
+}
+
+// ListByIDs knows the ids in known and returns them in reverse, since Clerk's order is not ours.
+func (f *fakeClerk) ListByIDs(_ context.Context, ids []string) ([]Profile, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	var out []Profile
+	for i := len(ids) - 1; i >= 0; i-- {
+		if f.known[ids[i]] {
+			out = append(out, Profile{ID: ids[i], Email: ids[i] + "@example.com"})
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeClerk) Count(_ context.Context, banned bool) (int, error) {
+	if f.listErr != nil {
+		return 0, f.listErr
+	}
+	if banned {
+		return 1, nil
+	}
+	return 7, nil
 }
 
 func (f *fakeClerk) Get(_ context.Context, id string) (Profile, error) {
@@ -232,6 +271,7 @@ func TestRegisteredRoutesAreExactlyTheTable(t *testing.T) {
 		"DELETE /v1/admin/users/:userId/telegram/link",
 		"GET /v1/admin/audit",
 		"GET /v1/admin/me",
+		"GET /v1/admin/overview",
 		"GET /v1/admin/users",
 		"GET /v1/admin/users/:userId",
 		"GET /v1/admin/users/:userId/paper/account",
@@ -476,5 +516,111 @@ func TestPaperReadsNeedAnExistingAccount(t *testing.T) {
 		if rec.Code != http.StatusNotFound || errorCode(t, rec) != CodeNoPaperAccount {
 			t.Errorf("GET %s without an account = %d %s, want 404 %s", path, rec.Code, rec.Body.String(), CodeNoPaperAccount)
 		}
+	}
+}
+
+func TestListUsersBotFigures(t *testing.T) {
+	h := newHarness(t, adminID, false)
+	h.store.sums[targetID] = store.AdminUserSummary{ClerkUserID: targetID, OpenBotPositions: 2, BotTradeCount: 3,
+		BotNetPnl: decimal.RequireFromString("-12.5")}
+	h.store.sums["user_fresh"] = store.AdminUserSummary{ClerkUserID: "user_fresh"}
+	var body struct {
+		Users  []UserRow `json:"users"`
+		Filter *string   `json:"filter"`
+	}
+	decodeOK(t, h.do(http.MethodGet, "/v1/admin/users", ""), &body)
+	if u := body.Users[0]; u.OpenBotPositions != 2 || u.BotTradeCount != 3 || u.BotNetPnl == nil || *u.BotNetPnl != "-12.5" {
+		t.Errorf("target row = %+v", u)
+	}
+	if u := body.Users[1]; u.BotTradeCount != 0 || u.BotNetPnl != nil {
+		t.Errorf("no-trades row = %+v, want null PnL", u)
+	}
+	if body.Filter != nil {
+		t.Errorf("filter echo = %q, want null", *body.Filter)
+	}
+}
+
+func TestListUsersFilterValidation(t *testing.T) {
+	h := newHarness(t, adminID, false)
+	for _, q := range []string{"filter=rich", "filter=bot_on&query=alice", "filter=bot_open&query=a", "filter=telegram&query=a"} {
+		if rec := h.do(http.MethodGet, "/v1/admin/users?"+q, ""); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s = %d, want 400", q, rec.Code)
+		}
+	}
+}
+
+func TestListUsersBannedFilterIsClerks(t *testing.T) {
+	h := newHarness(t, adminID, false)
+	var body struct {
+		Filter *string `json:"filter"`
+	}
+	decodeOK(t, h.do(http.MethodGet, "/v1/admin/users?filter=banned&query=alice", ""), &body)
+	if body.Filter == nil || *body.Filter != FilterBanned {
+		t.Errorf("filter echo = %v, want banned", body.Filter)
+	}
+	if got := h.calls.all(); !slices.Contains(got, "clerk-list:alice:true") || slices.Contains(got, "filter:banned") {
+		t.Errorf("calls = %v, want a banned Clerk search and no store filter", got)
+	}
+}
+
+// Postgres pages a filter: its order and count win, and a user Clerk lost still shows.
+func TestListUsersPostgresFilter(t *testing.T) {
+	h := newHarness(t, adminID, false)
+	h.store.filtered = []string{targetID, "user_gone", adminID}
+	h.store.sums["user_gone"] = store.AdminUserSummary{ClerkUserID: "user_gone", BotEnabled: true}
+	var body struct {
+		Users      []UserRow `json:"users"`
+		TotalCount int       `json:"totalCount"`
+		Filter     *string   `json:"filter"`
+	}
+	decodeOK(t, h.do(http.MethodGet, "/v1/admin/users?filter=bot_on", ""), &body)
+	var ids []string
+	for _, u := range body.Users {
+		ids = append(ids, u.ID)
+	}
+	if !slices.Equal(ids, h.store.filtered) || body.TotalCount != 3 {
+		t.Fatalf("ids = %v total %d, want %v total 3", ids, body.TotalCount, h.store.filtered)
+	}
+	if u := body.Users[1]; !u.ClerkMissing || u.Email != "" || !u.BotEnabled {
+		t.Errorf("missing user row = %+v, want clerkMissing with stored data", u)
+	}
+	if u := body.Users[0]; u.ClerkMissing || u.Email == "" {
+		t.Errorf("known user row = %+v", u)
+	}
+	if body.Filter == nil || *body.Filter != "bot_on" {
+		t.Errorf("filter echo = %v", body.Filter)
+	}
+	h.clerk.listErr = errors.New("clerk down")
+	if rec := h.do(http.MethodGet, "/v1/admin/users?filter=bot_on", ""); rec.Code != http.StatusBadGateway {
+		t.Errorf("filtered list with clerk down = %d, want 502", rec.Code)
+	}
+}
+
+func TestOverview(t *testing.T) {
+	h := newHarness(t, adminID, false)
+	h.store.totals = store.AdminOverviewTotals{BotsEnabled: 2, OpenBotPositions: 2, TelegramLinked: 3, BotTrades: 4,
+		BotNetPnl: decimal.RequireFromString("1.25")}
+	var body OverviewResponse
+	decodeOK(t, h.do(http.MethodGet, "/v1/admin/overview", ""), &body)
+	if body.Users == nil || *body.Users != 7 || body.Banned == nil || *body.Banned != 1 || body.BotsEnabled != 2 ||
+		body.OpenBotPositions != 2 || body.TelegramLinked != 3 || body.BotNetPnl != "1.25" {
+		t.Errorf("overview = %+v", body)
+	}
+
+	h.clerk.listErr = errors.New("clerk down")
+	body = OverviewResponse{}
+	decodeOK(t, h.do(http.MethodGet, "/v1/admin/overview", ""), &body)
+	if body.Users != nil || body.Banned != nil || body.TelegramLinked != 3 {
+		t.Errorf("overview with clerk down = %+v, want null Clerk counts and the Postgres totals", body)
+	}
+}
+
+func decodeOK(t *testing.T, rec *httptest.ResponseRecorder, v any) {
+	t.Helper()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), v); err != nil {
+		t.Fatal(err)
 	}
 }
