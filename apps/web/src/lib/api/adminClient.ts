@@ -1,7 +1,9 @@
 import type {
   AdminAuditResponse,
   AdminBanResponse,
+  AdminOverview,
   AdminUser,
+  AdminUserFilter,
   AdminUserListResponse,
 } from '@trade-for-life/contracts';
 import { ApiError, API_BASE_URL, type TokenSource } from './marketData';
@@ -52,14 +54,24 @@ export class AdminClient {
   }
 
   listUsers(
-    params: { offset?: number; limit?: number; query?: string } = {},
+    params: {
+      offset?: number;
+      limit?: number;
+      query?: string;
+      filter?: AdminUserFilter | null;
+    } = {},
   ): Promise<AdminUserListResponse> {
     const q = new URLSearchParams();
     if (params.offset) q.set('offset', String(params.offset));
     if (params.limit) q.set('limit', String(params.limit));
     if (params.query) q.set('query', params.query);
+    if (params.filter) q.set('filter', params.filter);
     const suffix = q.size > 0 ? `?${q}` : '';
     return this.request(`/users${suffix}`);
+  }
+
+  getOverview(): Promise<AdminOverview> {
+    return this.request('/overview');
   }
 
   getUser(userId: string): Promise<AdminUser> {

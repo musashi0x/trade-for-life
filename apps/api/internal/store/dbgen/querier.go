@@ -21,6 +21,13 @@ type Querier interface {
 	// itself are unchanged either way; only the timestamp moves, which is why the add stays a
 	// no-op from the caller's point of view.
 	AddWatchlistSymbol(ctx context.Context, arg AddWatchlistSymbolParams) error
+	// How many users AdminFilteredUserIDs matches in all; same predicates.
+	AdminFilteredUserCount(ctx context.Context, filter string) (int32, error)
+	// One page of the users a filter matches (bot_on, bot_open, telegram), newest settings row
+	// first. Each predicate is the AdminUserSummaries expression for the same flag.
+	AdminFilteredUserIDs(ctx context.Context, arg AdminFilteredUserIDsParams) ([]string, error)
+	// Totals across every user with a settings row, using the AdminUserSummaries definitions.
+	AdminOverviewTotals(ctx context.Context) (AdminOverviewTotalsRow, error)
 	// Whether the owner has a spot paper account and a futures wallet. The admin reads check
 	// this first, because the paper handlers create both on first use.
 	AdminPaperPresence(ctx context.Context, clerkUserID string) (AdminPaperPresenceRow, error)

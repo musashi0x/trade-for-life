@@ -27,7 +27,12 @@ type Profile struct {
 
 // Directory is the slice of the Clerk Backend API the admin handlers use.
 type Directory interface {
-	List(ctx context.Context, query string, offset, limit int) ([]Profile, int, error)
+	// List pages users newest first; banned narrows to banned users.
+	List(ctx context.Context, query string, banned bool, offset, limit int) ([]Profile, int, error)
+	// ListByIDs returns the profiles of ids (at most 100) that exist, in no particular order.
+	ListByIDs(ctx context.Context, ids []string) ([]Profile, error)
+	// Count counts all users, or only banned ones.
+	Count(ctx context.Context, banned bool) (int, error)
 	Get(ctx context.Context, id string) (Profile, error)
 	Ban(ctx context.Context, id string) (Profile, error)
 	Unban(ctx context.Context, id string) (Profile, error)
@@ -36,22 +41,54 @@ type Directory interface {
 // ClerkDirectory calls Clerk with the process key set by clerk.SetKey.
 type ClerkDirectory struct{}
 
-func (ClerkDirectory) List(ctx context.Context, query string, offset, limit int) ([]Profile, int, error) {
+func (ClerkDirectory) List(ctx context.Context, query string, banned bool, offset, limit int) ([]Profile, int, error) {
 	params := &user.ListParams{OrderBy: clerk.String("-created_at")}
 	params.Limit = clerk.Int64(int64(limit))
 	params.Offset = clerk.Int64(int64(offset))
 	if query != "" {
 		params.Query = clerk.String(query)
 	}
+	if banned {
+		params.Banned = clerk.Bool(true)
+	}
 	list, err := user.List(ctx, params)
 	if err != nil {
 		return nil, 0, err
 	}
-	out := make([]Profile, 0, len(list.Users))
-	for _, u := range list.Users {
+	return profilesFrom(list.Users), int(list.TotalCount), nil
+}
+
+func (ClerkDirectory) ListByIDs(ctx context.Context, ids []string) ([]Profile, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	params := &user.ListParams{UserIDs: ids}
+	params.Limit = clerk.Int64(int64(len(ids)))
+	list, err := user.List(ctx, params)
+	if err != nil {
+		return nil, err
+	}
+	return profilesFrom(list.Users), nil
+}
+
+func (ClerkDirectory) Count(ctx context.Context, banned bool) (int, error) {
+	params := &user.ListParams{}
+	if banned {
+		params.Banned = clerk.Bool(true)
+	}
+	n, err := user.Count(ctx, params)
+	if err != nil {
+		return 0, err
+	}
+	return int(n.TotalCount), nil
+}
+
+func profilesFrom(users []*clerk.User) []Profile {
+	out := make([]Profile, 0, len(users))
+	for _, u := range users {
 		out = append(out, profileFrom(u))
 	}
-	return out, int(list.TotalCount), nil
+	return out
 }
 
 func (ClerkDirectory) Get(ctx context.Context, id string) (Profile, error) {

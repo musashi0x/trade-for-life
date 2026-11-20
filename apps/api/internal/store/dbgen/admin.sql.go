@@ -11,6 +11,124 @@ import (
 	"github.com/shopspring/decimal"
 )
 
+const adminFilteredUserCount = `-- name: AdminFilteredUserCount :one
+SELECT COUNT(*)::int
+FROM user_settings us
+LEFT JOIN signal_bot_config bc ON bc.clerk_user_id = us.clerk_user_id
+LEFT JOIN telegram_link tl ON tl.clerk_user_id = us.clerk_user_id
+WHERE CASE $1::text
+    WHEN 'bot_on' THEN COALESCE(bc.enabled, FALSE)
+    WHEN 'telegram' THEN (tl.chat_id IS NOT NULL AND tl.revoked_at IS NULL)
+    WHEN 'bot_open' THEN EXISTS (SELECT 1 FROM signal_bot_decisions d
+        JOIN paper_futures_positions p ON p.id = d.position_id AND p.closed_at IS NULL
+        WHERE d.clerk_user_id = us.clerk_user_id AND d.status IN ('OPENED', 'REVERSED'))
+    ELSE FALSE
+END
+`
+
+// How many users AdminFilteredUserIDs matches in all; same predicates.
+func (q *Queries) AdminFilteredUserCount(ctx context.Context, filter string) (int32, error) {
+	row := q.db.QueryRow(ctx, adminFilteredUserCount, filter)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const adminFilteredUserIDs = `-- name: AdminFilteredUserIDs :many
+SELECT us.clerk_user_id
+FROM user_settings us
+LEFT JOIN signal_bot_config bc ON bc.clerk_user_id = us.clerk_user_id
+LEFT JOIN telegram_link tl ON tl.clerk_user_id = us.clerk_user_id
+WHERE CASE $1::text
+    WHEN 'bot_on' THEN COALESCE(bc.enabled, FALSE)
+    WHEN 'telegram' THEN (tl.chat_id IS NOT NULL AND tl.revoked_at IS NULL)
+    WHEN 'bot_open' THEN EXISTS (SELECT 1 FROM signal_bot_decisions d
+        JOIN paper_futures_positions p ON p.id = d.position_id AND p.closed_at IS NULL
+        WHERE d.clerk_user_id = us.clerk_user_id AND d.status IN ('OPENED', 'REVERSED'))
+    ELSE FALSE
+END
+ORDER BY us.created_at DESC, us.clerk_user_id
+OFFSET $2::int
+LIMIT $3::int
+`
+
+type AdminFilteredUserIDsParams struct {
+	Filter    string
+	RowOffset int32
+	RowLimit  int32
+}
+
+// One page of the users a filter matches (bot_on, bot_open, telegram), newest settings row
+// first. Each predicate is the AdminUserSummaries expression for the same flag.
+func (q *Queries) AdminFilteredUserIDs(ctx context.Context, arg AdminFilteredUserIDsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, adminFilteredUserIDs, arg.Filter, arg.RowOffset, arg.RowLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var clerk_user_id string
+		if err := rows.Scan(&clerk_user_id); err != nil {
+			return nil, err
+		}
+		items = append(items, clerk_user_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const adminOverviewTotals = `-- name: AdminOverviewTotals :one
+SELECT
+    (SELECT COUNT(*) FROM user_settings)::int AS with_settings,
+    (SELECT COUNT(*) FROM user_settings us
+        JOIN signal_bot_config bc ON bc.clerk_user_id = us.clerk_user_id
+        WHERE bc.enabled)::int AS bots_enabled,
+    (SELECT COUNT(*) FROM user_settings us
+        JOIN signal_bot_decisions d ON d.clerk_user_id = us.clerk_user_id
+        JOIN paper_futures_positions p ON p.id = d.position_id AND p.closed_at IS NULL
+        WHERE d.status IN ('OPENED', 'REVERSED'))::int AS open_bot_positions,
+    (SELECT COUNT(*) FROM user_settings us
+        JOIN telegram_link tl ON tl.clerk_user_id = us.clerk_user_id
+        WHERE tl.chat_id IS NOT NULL AND tl.revoked_at IS NULL)::int AS telegram_linked,
+    (SELECT COUNT(*) FROM user_settings us
+        JOIN signal_bot_decisions d ON d.clerk_user_id = us.clerk_user_id
+        JOIN paper_futures_positions p ON p.id = d.position_id AND p.closed_at IS NOT NULL
+        WHERE d.status IN ('OPENED', 'REVERSED') AND p.close_reason <> 'RESET')::int AS bot_trades,
+    (SELECT COALESCE(SUM(p.realized_pnl - COALESCE((SELECT SUM(f.fee) FROM paper_futures_fills f
+                                                    WHERE f.position_id = p.id), 0)), 0)
+        FROM user_settings us
+        JOIN signal_bot_decisions d ON d.clerk_user_id = us.clerk_user_id
+        JOIN paper_futures_positions p ON p.id = d.position_id AND p.closed_at IS NOT NULL
+        WHERE d.status IN ('OPENED', 'REVERSED') AND p.close_reason <> 'RESET')::numeric AS bot_net_pnl
+`
+
+type AdminOverviewTotalsRow struct {
+	WithSettings     int32
+	BotsEnabled      int32
+	OpenBotPositions int32
+	TelegramLinked   int32
+	BotTrades        int32
+	BotNetPnl        decimal.Decimal
+}
+
+// Totals across every user with a settings row, using the AdminUserSummaries definitions.
+func (q *Queries) AdminOverviewTotals(ctx context.Context) (AdminOverviewTotalsRow, error) {
+	row := q.db.QueryRow(ctx, adminOverviewTotals)
+	var i AdminOverviewTotalsRow
+	err := row.Scan(
+		&i.WithSettings,
+		&i.BotsEnabled,
+		&i.OpenBotPositions,
+		&i.TelegramLinked,
+		&i.BotTrades,
+		&i.BotNetPnl,
+	)
+	return i, err
+}
+
 const adminPaperPresence = `-- name: AdminPaperPresence :one
 SELECT
     EXISTS (SELECT 1 FROM paper_accounts pa WHERE pa.clerk_user_id = $1)::boolean AS has_spot,
@@ -42,12 +160,30 @@ SELECT
         WHERE p.account_id = pa.id AND p.closed_at IS NULL)::int AS open_futures_positions,
     COALESCE(bc.enabled, FALSE)::boolean AS bot_enabled,
     bc.timeframe AS bot_timeframe,
-    (tl.chat_id IS NOT NULL AND tl.revoked_at IS NULL)::boolean AS telegram_linked
+    (tl.chat_id IS NOT NULL AND tl.revoked_at IS NULL)::boolean AS telegram_linked,
+    -- A bot position is one a decision names (OPENED or REVERSED); bt is the user's
+    -- ListSignalBotTrades rows, net PnL = realized PnL - fees (0 when there are none). Keep
+    -- these, AdminFilteredUserIDs and AdminOverviewTotals in step.
+    (SELECT COUNT(*) FROM signal_bot_decisions d
+        JOIN paper_futures_positions p ON p.id = d.position_id AND p.closed_at IS NULL
+        WHERE d.clerk_user_id = us.clerk_user_id AND d.status IN ('OPENED', 'REVERSED'))::int AS open_bot_positions,
+    COALESCE(bt.trade_count, 0)::int AS bot_trade_count,
+    COALESCE(bt.net_pnl, 0)::numeric AS bot_net_pnl
 FROM user_settings us
 LEFT JOIN paper_accounts pa ON pa.clerk_user_id = us.clerk_user_id
 LEFT JOIN paper_futures_accounts fa ON fa.account_id = pa.id
 LEFT JOIN signal_bot_config bc ON bc.clerk_user_id = us.clerk_user_id
 LEFT JOIN telegram_link tl ON tl.clerk_user_id = us.clerk_user_id
+LEFT JOIN LATERAL (
+    SELECT COUNT(*) AS trade_count,
+           SUM(p.realized_pnl - COALESCE((SELECT SUM(f.fee) FROM paper_futures_fills f
+                                          WHERE f.position_id = p.id), 0))::numeric AS net_pnl
+    FROM signal_bot_decisions d
+    JOIN paper_futures_positions p ON p.id = d.position_id AND p.closed_at IS NOT NULL
+    WHERE d.clerk_user_id = us.clerk_user_id
+      AND d.status IN ('OPENED', 'REVERSED')
+      AND p.close_reason <> 'RESET'
+) bt ON TRUE
 WHERE us.clerk_user_id = ANY($1::text[])
 `
 
@@ -60,6 +196,9 @@ type AdminUserSummariesRow struct {
 	BotEnabled           bool
 	BotTimeframe         *string
 	TelegramLinked       bool
+	OpenBotPositions     int32
+	BotTradeCount        int32
+	BotNetPnl            decimal.Decimal
 }
 
 // One row per id that has a user_settings row; ids with no stored data are absent.
@@ -81,6 +220,9 @@ func (q *Queries) AdminUserSummaries(ctx context.Context, ids []string) ([]Admin
 			&i.BotEnabled,
 			&i.BotTimeframe,
 			&i.TelegramLinked,
+			&i.OpenBotPositions,
+			&i.BotTradeCount,
+			&i.BotNetPnl,
 		); err != nil {
 			return nil, err
 		}

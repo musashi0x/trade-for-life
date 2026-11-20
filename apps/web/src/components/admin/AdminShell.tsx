@@ -86,6 +86,38 @@ export function Section({
   );
 }
 
+/** One figure in a stat strip (`<dl>`); `title` explains it on hover. */
+export function Stat({
+  label,
+  value,
+  sub,
+  tone,
+  title,
+}: {
+  label: string;
+  value: string;
+  sub?: string;
+  tone?: 'good' | 'bad';
+  title?: string;
+}) {
+  const color =
+    tone === 'good'
+      ? 'text-[var(--color-bid)]'
+      : tone === 'bad'
+        ? 'text-[var(--color-ask)]'
+        : 'text-[var(--color-text-primary)]';
+  return (
+    <div
+      title={title}
+      className="rounded-xl border border-[var(--color-border-subtle)] bg-[var(--color-desk-panel)] px-3 py-2.5"
+    >
+      <dt className="text-[12px] text-[var(--color-text-dim)]">{label}</dt>
+      <dd className={`mt-0.5 text-[16px] font-semibold tabular-nums ${color}`}>{value}</dd>
+      {sub && <dd className="mt-0.5 truncate text-[12px] text-[var(--color-text-dim)]">{sub}</dd>}
+    </div>
+  );
+}
+
 export function errorMessage(err: unknown): string {
   if (err instanceof ApiError) return err.message || `Request failed (${err.status})`;
   return err instanceof Error ? err.message : 'Request failed';
