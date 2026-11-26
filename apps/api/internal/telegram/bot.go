@@ -129,6 +129,7 @@ type Bot struct {
 	tokens   *TokenStore
 	store    LinkStore
 	commands CommandSource
+	pending  *PendingStore
 	logger   *slog.Logger
 	botName  string
 }
@@ -141,8 +142,10 @@ type BotOptions struct {
 	Store  LinkStore
 	// Commands answers /pnl, /positions and /bot; nil leaves only /start and /help.
 	Commands CommandSource
-	Logger   *slog.Logger
-	BotName  string
+	// Pending holds trade previews awaiting Confirm; nil turns the trading commands off.
+	Pending *PendingStore
+	Logger  *slog.Logger
+	BotName string
 }
 
 // NewBot builds a Bot.
@@ -156,6 +159,7 @@ func NewBot(opts BotOptions) *Bot {
 		tokens:   opts.Tokens,
 		store:    opts.Store,
 		commands: opts.Commands,
+		pending:  opts.Pending,
 		logger:   logger,
 		botName:  opts.BotName,
 	}
@@ -169,6 +173,10 @@ func (b *Bot) BotName() string { return b.botName }
 // update. It handles /start <token> and the chat commands; every other
 // update is acknowledged and ignored, so the offset advances cleanly.
 func (b *Bot) HandleUpdate(ctx context.Context, u Update) {
+	if u.CallbackQuery != nil {
+		b.handleCallback(ctx, u.CallbackQuery)
+		return
+	}
 	if u.Message == nil || u.Message.Text == "" {
 		return
 	}

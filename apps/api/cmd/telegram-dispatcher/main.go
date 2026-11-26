@@ -37,6 +37,7 @@ import (
 	"github.com/musashi0x/trade-for-life/apps/api/internal/cache"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/config"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/logging"
+	"github.com/musashi0x/trade-for-life/apps/api/internal/paperapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/prices"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/store/dbgen"
@@ -132,12 +133,22 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	// The bot's LinkStore is the slice of TelegramStore the bot needs.
 	botLinkStore := &telegramLinkStoreAdapter{store: telegramStore}
 
+	futuresPrices := prices.NewFuturesStore(rdb, time.Now)
 	commands := &commandSource{
-		links: telegramStore, marks: prices.NewFuturesStore(rdb, time.Now),
+		links: telegramStore, marks: futuresPrices, defaultLeverage: cfg.PaperFuturesDefaultLeverage,
 		staleAfter: cfg.PaperPriceStaleAfter, now: time.Now,
 	}
 	if cfg.PaperFuturesEnabled {
 		commands.futures = store.NewPaperFuturesStore(db)
+		// The same order path as the API and the signal bot; the bus tells the worker's
+		// matcher about every order placed or amended from chat.
+		commands.trader = paperapi.NewFuturesTrader(paperapi.FuturesOptions{
+			Store:     commands.futures,
+			Prices:    futuresPrices,
+			Publisher: paperapi.NewFuturesBusPublisher(rdb),
+			Config:    paperapi.FuturesConfigFrom(cfg),
+			Logger:    logger,
+		})
 		if cfg.SignalBotEnabled {
 			commands.bots = store.NewSignalBotStore(db)
 		}
@@ -148,6 +159,7 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		Tokens:   tokens,
 		Store:    botLinkStore,
 		Commands: commands,
+		Pending:  telegram.NewPendingStore(rdb),
 		Logger:   logger,
 		BotName:  cfg.TelegramBotUsername,
 	})

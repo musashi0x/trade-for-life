@@ -21,6 +21,12 @@ type CommandSource interface {
 	PnL(ctx context.Context, userID string) (PnLReport, error)
 	Bot(ctx context.Context, userID string) (BotReport, error)
 	SetBotEnabled(ctx context.Context, userID string, enabled bool) (BotReport, error)
+	// PreviewTrade checks an action against the account now and describes it; it records the
+	// targeted position in a.PositionID and normalises a.Symbol. It changes nothing.
+	PreviewTrade(ctx context.Context, userID string, a *TradeAction) (TradePreview, error)
+	// ExecuteTrade carries out a confirmed action, placing any order under clientOrderID. A
+	// position that is no longer a.PositionID is a Refusal.
+	ExecuteTrade(ctx context.Context, userID string, a TradeAction, clientOrderID string) (TradeResult, error)
 }
 
 // PositionLine is one open futures position. Mark, UnrealizedPnl and ROE are "" when the
@@ -68,6 +74,11 @@ var Commands = []Command{
 	{"pnl", "PnL futures hôm nay, 7 ngày, 30 ngày và của bot"},
 	{"positions", "Các vị thế futures đang mở"},
 	{"bot", "Trạng thái bot; /bot on hoặc /bot off để bật/tắt"},
+	{"close", "Đóng vị thế: /close SYMBOL [phần trăm]"},
+	{"sl", "Cắt lỗ: /sl SYMBOL GIÁ hoặc off"},
+	{"tp", "Chốt lời: /tp SYMBOL GIÁ hoặc off"},
+	{"long", "Mở long: /long SYMBOL KÝ_QUỸ [ĐÒN_BẨY]"},
+	{"short", "Mở short: /short SYMBOL KÝ_QUỸ [ĐÒN_BẨY]"},
 	{"help", "Danh sách lệnh"},
 }
 
@@ -203,6 +214,8 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, private bool, tex
 	case "help":
 		b.reply(ctx, chatID, FormatHelp())
 		return true
+	case "close", "sl", "tp", "long", "short":
+		return b.handleTrade(ctx, chatID, private, name, args)
 	case "pnl", "positions", "bot":
 	default:
 		return false
@@ -210,23 +223,16 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, private bool, tex
 	if b.commands == nil {
 		return false
 	}
-	// Account data never goes to a group, where others could read it.
-	if !private {
-		b.reply(ctx, chatID, msgPrivate)
-		return true
-	}
-	userID, err := b.commands.UserForChat(ctx, chatID)
-	if err != nil {
-		b.logger.Warn("telegram.bot.command_failed", "command", name, "error", err.Error())
-		b.reply(ctx, chatID, msgFailed)
-		return true
-	}
-	if userID == "" {
-		b.reply(ctx, chatID, msgNotLinked)
+	userID, ok := b.owner(ctx, chatID, private, name)
+	if !ok {
 		return true
 	}
 
-	var text2 string
+	var (
+		text2 string
+		err   error
+		rows  [][]Button
+	)
 	switch name {
 	case "pnl":
 		var r PnLReport
@@ -237,6 +243,9 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, private bool, tex
 		var lines []PositionLine
 		if lines, err = b.commands.Positions(ctx, userID); err == nil {
 			text2 = FormatPositions(lines)
+			if b.pending != nil {
+				rows = closeButtons(lines)
+			}
 		}
 	case "bot":
 		var r BotReport
@@ -267,8 +276,51 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, private bool, tex
 		b.logger.Warn("telegram.bot.command_failed", "command", name, "user_id", userID, "error", err.Error())
 		text2 = msgFailed
 	}
+	if err == nil && len(rows) > 0 {
+		sendErr := b.client.SendMessageWithButtons(ctx, chatID, text2, rows)
+		if sendErr == nil {
+			return true
+		}
+		// The read command must not regress over its buttons: fall back to plain text.
+		b.logger.Warn("telegram.bot.send_failed", "reason", "positions_buttons", "error", sendErr.Error())
+	}
 	b.reply(ctx, chatID, text2)
 	return true
+}
+
+// owner returns the user a chat is linked to. Account data and actions never go to a group,
+// where others could read or press them; it replies and returns false when there is no owner.
+func (b *Bot) owner(ctx context.Context, chatID int64, private bool, command string) (string, bool) {
+	if !private {
+		b.reply(ctx, chatID, msgPrivate)
+		return "", false
+	}
+	userID, err := b.commands.UserForChat(ctx, chatID)
+	if err != nil {
+		b.logger.Warn("telegram.bot.command_failed", "command", command, "error", err.Error())
+		b.reply(ctx, chatID, msgFailed)
+		return "", false
+	}
+	if userID == "" {
+		b.reply(ctx, chatID, msgNotLinked)
+		return "", false
+	}
+	return userID, true
+}
+
+// closeButtons puts "close 25% / 50% / 100%" under each position of /positions.
+func closeButtons(lines []PositionLine) [][]Button {
+	rows := make([][]Button, len(lines))
+	for i, p := range lines {
+		for _, pct := range []int{25, 50, 100} {
+			text := fmt.Sprintf("%d%%", pct)
+			if pct == 25 {
+				text = "Đóng " + p.Symbol + " 25%"
+			}
+			rows[i] = append(rows[i], Button{Text: text, Data: fmt.Sprintf("k:%d:%s", pct, p.Symbol)})
+		}
+	}
+	return rows
 }
 
 func (b *Bot) reply(ctx context.Context, chatID int64, text string) {

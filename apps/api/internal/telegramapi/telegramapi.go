@@ -167,23 +167,27 @@ func (h *Handlers) RevokeLink(c echo.Context) error {
 	if err != nil {
 		return err
 	}
-
-	// Drop the Redis token before the database write, not after. A
-	// consume now clears revoked_at, so an outstanding token is a live
-	// re-link path: if this ran second and failed, the row would read as
-	// revoked while a token that could undo the revoke was still valid.
-	// In this order every failure is safe — a failed token delete leaves
-	// the link active and the caller retries, and a failed row update
-	// leaves only a dead token behind.
-	if h.tokens != nil {
-		if err := h.tokens.Revoke(c.Request().Context(), owner); err != nil {
-			return httpx.Internal(err)
-		}
-	}
-	if err := h.store.RevokeLink(c.Request().Context(), owner); err != nil {
+	if err := h.Revoke(c.Request().Context(), owner); err != nil {
 		return httpx.Internal(err)
 	}
 	return c.NoContent(http.StatusNoContent)
+}
+
+// Revoke unlinks the owner's chat and drops any outstanding link token. The admin ban calls
+// it too, whatever TELEGRAM_ENABLED says, because a linked chat can trade.
+//
+// The Redis token goes before the database write, not after. A consume clears revoked_at,
+// so an outstanding token is a live re-link path: if this ran second and failed, the row
+// would read as revoked while a token that could undo the revoke was still valid. In this
+// order every failure is safe: a failed token delete leaves the link active and the caller
+// retries, and a failed row update leaves only a dead token behind.
+func (h *Handlers) Revoke(ctx context.Context, owner string) error {
+	if h.tokens != nil {
+		if err := h.tokens.Revoke(ctx, owner); err != nil {
+			return err
+		}
+	}
+	return h.store.RevokeLink(ctx, owner)
 }
 
 // Status reports the link state, opt-out count, and watchlist direction

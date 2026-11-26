@@ -330,9 +330,10 @@ func (h *Handlers) GetUser(c echo.Context) error {
 	return c.JSON(http.StatusOK, UserResponse{Profile: p, IsAdmin: h.isAdmin(p.ID)})
 }
 
-// Ban turns the target's signal bot off, then bans them in Clerk. The bot goes first
-// because the worker never asks Clerk: a banned user's bot would otherwise keep trading. If
-// Clerk fails the bot stays off, and repeating the request is safe.
+// Ban turns the target's signal bot off and unlinks their Telegram chat, then bans them in
+// Clerk. Those go first because neither the worker nor the Telegram dispatcher asks Clerk: a
+// banned user's bot would keep trading, and a linked chat could still place orders. If Clerk
+// fails both stay off, and repeating the request is safe.
 func (h *Handlers) Ban(c echo.Context) error {
 	ctx := c.Request().Context()
 	target, _ := auth.OwnerFromContext(ctx)
@@ -342,6 +343,11 @@ func (h *Handlers) Ban(c echo.Context) error {
 	stopped, err := h.store.DisableSignalBot(ctx, target)
 	if err != nil {
 		return httpx.Internal(err)
+	}
+	if h.reused.Telegram != nil {
+		if err := h.reused.Telegram.Revoke(ctx, target); err != nil {
+			return httpx.Internal(err)
+		}
 	}
 	p, err := h.clerk.Ban(ctx, target)
 	if err != nil {
