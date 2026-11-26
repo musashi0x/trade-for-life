@@ -624,3 +624,52 @@ func decodeOK(t *testing.T, rec *httptest.ResponseRecorder, v any) {
 		t.Fatal(err)
 	}
 }
+
+// fakeTelegramLinks records link revokes in the shared call log; the rest of the store
+// interface is never called by a ban.
+type fakeTelegramLinks struct {
+	telegramapi.Store
+	calls *calls
+	err   error
+}
+
+func (f *fakeTelegramLinks) RevokeLink(_ context.Context, userID string) error {
+	if f.err != nil {
+		return f.err
+	}
+	f.calls.add("tg-revoke:" + userID)
+	return nil
+}
+
+// newBanHarness is newHarness with the Telegram handlers mounted over fake links.
+func newBanHarness(t *testing.T, revokeErr error) *harness {
+	t.Helper()
+	h := newHarness(t, adminID, false)
+	h.e = httpx.NewEcho(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	tg := telegramapi.New(telegramapi.Options{Store: &fakeTelegramLinks{calls: h.calls, err: revokeErr}})
+	g := httpx.V1(h.e).Group("", authtest.OwnerMiddleware(adminID))
+	New(Options{AdminIDs: []string{adminID, otherAdm}, Store: h.store, Clerk: h.clerk, Reused: Reused{Telegram: tg}}).Register(g)
+	return h
+}
+
+func TestBanRevokesTelegramBeforeClerk(t *testing.T) {
+	h := newBanHarness(t, nil)
+	if rec := h.do(http.MethodPost, "/v1/admin/users/"+targetID+"/ban", ""); rec.Code != http.StatusOK {
+		t.Fatalf("ban = %d %s", rec.Code, rec.Body.String())
+	}
+	want := []string{"audit:user.ban", "bot-off:" + targetID, "tg-revoke:" + targetID, "clerk-ban:" + targetID}
+	if got := h.calls.all(); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("calls = %v, want %v", got, want)
+	}
+}
+
+func TestBanRevokeFailureSkipsClerk(t *testing.T) {
+	h := newBanHarness(t, errors.New("db down"))
+	if rec := h.do(http.MethodPost, "/v1/admin/users/"+targetID+"/ban", ""); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("ban with revoke failing = %d %s, want 500", rec.Code, rec.Body.String())
+	}
+	want := []string{"audit:user.ban", "bot-off:" + targetID}
+	if got := h.calls.all(); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("calls = %v, want %v (bot off, Clerk not asked)", got, want)
+	}
+}

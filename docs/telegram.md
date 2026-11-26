@@ -73,6 +73,34 @@ the candle that **confirmed** the cross, not the candle where the cross was
 first visible. A cross that appears for the first time on the latest closed
 candle does not fire — the single-candle-fakeout filter rejects it.
 
+### Managing paper futures positions from chat
+
+With `PAPER_FUTURES_ENABLED` on in the dispatcher, a linked private chat can
+change its paper futures positions (simulated only; nothing reaches Binance):
+
+| Command | Does |
+| --- | --- |
+| `/close SYMBOL [PERCENT]` | Reduce-only market close of the whole position, or a share of it |
+| `/sl SYMBOL PRICE\|off`, `/tp SYMBOL PRICE\|off` | Place, move or cancel the `closePosition` stop-loss / take-profit on mark price |
+| `/long SYMBOL MARGIN [LEVERAGE]`, `/short …` | Market open of margin × leverage / last on a symbol with no position and no open orders |
+
+`/positions` also shows "close 25% / 50% / 100%" buttons under each position.
+
+No command trades by itself. Each one replies with a preview and **Xác nhận /
+Huỷ** buttons. The action waits in Redis at `tfl:tg:pending:<token>` for 2
+minutes, and Confirm takes it with `GETDEL`, so a second press, a redelivered
+update after a restart, or a late press places nothing. On Confirm the bot
+checks again that the chat is still linked to the same user and that the
+position is the one the preview showed. Orders carry the client order id
+`tg-<token>-c|s|t|o`.
+
+On a signal-bot position, `/sl` and `/tp` only move or cancel the bot's own
+exit orders, never adding an order without the `bot-` prefix, so the bot keeps
+managing the position. `/close` works on any position; the bot's close notice
+reports it as manual.
+
+An admin ban unlinks the chat, so a banned user cannot keep trading here.
+
 ## How it works (architecture)
 
 ```

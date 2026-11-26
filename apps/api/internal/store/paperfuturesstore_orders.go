@@ -468,8 +468,8 @@ func (s *PaperFuturesStore) CancelOrder(ctx context.Context, clerkUserID string,
 	return out, err
 }
 
-// AmendStopPrice moves the trigger price of the owner's open STOP_MARKET order, the signal
-// bot's trailing stop. working is a fresh sample of the order's working price: a stop that
+// AmendStopPrice moves the trigger price of the owner's open STOP_MARKET or
+// TAKE_PROFIT_MARKET order: the signal bot's trailing stop and the Telegram /sl and /tp. working is a fresh sample of the order's working price: a stop that
 // would trigger against it at once is ErrWouldTriggerImmediately and nothing changes. A
 // non-open order is ErrOrderNotOpen; another user's is ErrPaperOrderNotFound.
 //
@@ -493,7 +493,7 @@ func (s *PaperFuturesStore) AmendStopPrice(
 			return fmt.Errorf("read futures order: %w", err)
 		}
 		typ := paperfutures.OrderType(row.Type)
-		if row.Status != FuturesStatusNew || typ != paperfutures.TypeStopMarket {
+		if row.Status != FuturesStatusNew || !typ.IsStop() {
 			return paperfutures.ErrOrderNotOpen
 		}
 		if !stop.IsPositive() {

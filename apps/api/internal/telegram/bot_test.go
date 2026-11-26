@@ -42,8 +42,11 @@ func (f *fakeLinkStore) ConsumeLinkToken(_ context.Context, userID, token string
 // sentMessages captures the text of every sendMessage call the bot makes,
 // so a test can assert which Vietnamese reply the user actually got.
 type sentMessages struct {
-	mu   sync.Mutex
-	text []string
+	mu      sync.Mutex
+	text    []string
+	markups []string // reply_markup of each sendMessage, "" for plain text
+	edits   []string // text of each editMessageText
+	answers int      // answerCallbackQuery calls
 }
 
 func (s *sentMessages) add(t string) {
@@ -74,8 +77,20 @@ func newTestBot(t *testing.T) (*Bot, *TokenStore, *fakeLinkStore, *sentMessages)
 	sent := &sentMessages{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
-		if strings.HasSuffix(r.URL.Path, "/sendMessage") {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/sendMessage"):
 			sent.add(r.PostForm.Get("text"))
+			sent.mu.Lock()
+			sent.markups = append(sent.markups, r.PostForm.Get("reply_markup"))
+			sent.mu.Unlock()
+		case strings.HasSuffix(r.URL.Path, "/editMessageText"):
+			sent.mu.Lock()
+			sent.edits = append(sent.edits, r.PostForm.Get("text"))
+			sent.mu.Unlock()
+		case strings.HasSuffix(r.URL.Path, "/answerCallbackQuery"):
+			sent.mu.Lock()
+			sent.answers++
+			sent.mu.Unlock()
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true,"result":{}}`))
@@ -88,6 +103,7 @@ func newTestBot(t *testing.T) (*Bot, *TokenStore, *fakeLinkStore, *sentMessages)
 		Client:  NewClient(ClientOptions{Token: "test-token", API: srv.URL, HTTP: srv.Client()}),
 		Tokens:  tokens,
 		Store:   store,
+		Pending: NewPendingStore(rdb),
 		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 		BotName: "TradeForLifeBot",
 	})

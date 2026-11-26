@@ -112,7 +112,28 @@ type Update struct {
 			FirstName string `json:"first_name"`
 		} `json:"from"`
 	} `json:"message,omitempty"`
+	CallbackQuery *CallbackQuery `json:"callback_query,omitempty"`
 }
+
+// CallbackQuery is a press of an inline keyboard button. Message is nil when the message
+// is too old for Telegram to include.
+type CallbackQuery struct {
+	ID      string           `json:"id"`
+	Message *CallbackMessage `json:"message,omitempty"`
+	Data    string           `json:"data"`
+}
+
+// CallbackMessage is the message whose button was pressed.
+type CallbackMessage struct {
+	MessageID int64 `json:"message_id"`
+	Chat      struct {
+		ID   int64  `json:"id"`
+		Type string `json:"type"`
+	} `json:"chat"`
+}
+
+// Button is one inline keyboard button; Data comes back in the CallbackQuery (≤ 64 bytes).
+type Button struct{ Text, Data string }
 
 // GetUpdates calls getUpdates with the given long-poll timeout. The
 // offset lets the caller ack previously processed updates; pass 0 to
@@ -123,7 +144,7 @@ func (c *Client) GetUpdates(ctx context.Context, offset int64, timeoutSec int) (
 	if offset > 0 {
 		q.Set("offset", strconv.FormatInt(offset, 10))
 	}
-	q.Set("allowed_updates", `["message"]`)
+	q.Set("allowed_updates", `["message","callback_query"]`)
 
 	var resp struct {
 		OK     bool     `json:"ok"`
@@ -145,6 +166,59 @@ func (c *Client) SendMessage(ctx context.Context, chatID int64, text string) err
 	form.Set("chat_id", strconv.FormatInt(chatID, 10))
 	form.Set("text", text)
 	return c.call(ctx, "sendMessage", nil, form, nil)
+}
+
+// SendMessageWithButtons posts a plain-text message with an inline keyboard, one slice per row.
+func (c *Client) SendMessageWithButtons(ctx context.Context, chatID int64, text string, rows [][]Button) error {
+	markup, err := inlineKeyboard(rows)
+	if err != nil {
+		return err
+	}
+	form := url.Values{}
+	form.Set("chat_id", strconv.FormatInt(chatID, 10))
+	form.Set("text", text)
+	form.Set("reply_markup", markup)
+	return c.call(ctx, "sendMessage", nil, form, nil)
+}
+
+// AnswerCallbackQuery acknowledges a button press, which stops the client's spinner; a
+// non-empty text shows as a short notice.
+func (c *Client) AnswerCallbackQuery(ctx context.Context, id, text string) error {
+	form := url.Values{}
+	form.Set("callback_query_id", id)
+	if text != "" {
+		form.Set("text", text)
+	}
+	return c.call(ctx, "answerCallbackQuery", nil, form, nil)
+}
+
+// EditMessageText replaces a message's text; without a reply_markup Telegram also drops its
+// inline keyboard, so a confirmed preview cannot be pressed again.
+func (c *Client) EditMessageText(ctx context.Context, chatID, messageID int64, text string) error {
+	form := url.Values{}
+	form.Set("chat_id", strconv.FormatInt(chatID, 10))
+	form.Set("message_id", strconv.FormatInt(messageID, 10))
+	form.Set("text", text)
+	return c.call(ctx, "editMessageText", nil, form, nil)
+}
+
+func inlineKeyboard(rows [][]Button) (string, error) {
+	type button struct {
+		Text string `json:"text"`
+		Data string `json:"callback_data"`
+	}
+	keyboard := make([][]button, len(rows))
+	for i, row := range rows {
+		keyboard[i] = make([]button, len(row))
+		for j, b := range row {
+			keyboard[i][j] = button{Text: b.Text, Data: b.Data}
+		}
+	}
+	raw, err := json.Marshal(map[string]any{"inline_keyboard": keyboard})
+	if err != nil {
+		return "", fmt.Errorf("encode inline keyboard: %w", err)
+	}
+	return string(raw), nil
 }
 
 // SetMyCommands replaces the bot's "/" menu.

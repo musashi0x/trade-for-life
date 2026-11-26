@@ -7,19 +7,40 @@ import (
 	"testing"
 )
 
-// fakeCommands answers for chat 555 only, as user_1, and records toggles.
+// fakeCommands answers for chat 555 only, as user_1, and records toggles and trades.
 type fakeCommands struct {
-	enabled bool
-	toggles []bool
-	pnlErr  error
-	asked   []string
+	enabled  bool
+	toggles  []bool
+	pnlErr   error
+	asked    []string
+	unlinked bool // chat 555 loses its link
+
+	previews   []TradeAction
+	previewErr error
+	executed   []TradeAction
+	orderIDs   []string
+	execErr    error
 }
 
 func (f *fakeCommands) UserForChat(_ context.Context, chatID int64) (string, error) {
-	if chatID == 555 {
+	if chatID == 555 && !f.unlinked {
 		return "user_1", nil
 	}
 	return "", nil
+}
+
+func (f *fakeCommands) PreviewTrade(_ context.Context, userID string, a *TradeAction) (TradePreview, error) {
+	a.PositionID = "pos-1"
+	f.previews = append(f.previews, *a)
+	return TradePreview{Side: "LONG", Leverage: 10, Quantity: "0.001", PositionQty: "0.002", Mark: "64000",
+		UnrealizedPnl: "1.5", Last: "64000", Notional: "448", Available: "1000"}, f.previewErr
+}
+
+func (f *fakeCommands) ExecuteTrade(_ context.Context, userID string, a TradeAction, clientOrderID string) (TradeResult, error) {
+	f.executed = append(f.executed, a)
+	f.orderIDs = append(f.orderIDs, clientOrderID)
+	return TradeResult{Side: "SELL", Quantity: "0.001", Price: "64010", NetPnl: "0.5", Remaining: "0.001",
+		Trigger: a.Price, Canceled: a.Off, Leverage: 10}, f.execErr
 }
 
 func (f *fakeCommands) Positions(_ context.Context, userID string) ([]PositionLine, error) {

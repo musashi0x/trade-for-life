@@ -472,4 +472,23 @@ func TestPaperFutures_AmendStopPrice(t *testing.T) {
 	if _, err := s.AmendStopPrice(ctx, user, id, dec("59500"), fsample("60000", 600)); !errors.Is(err, paperfutures.ErrOrderNotOpen) {
 		t.Errorf("amend of a cancelled stop = %v, want not open", err)
 	}
+
+	// A long's take-profit sells above the mark: moving it down to or under the mark would
+	// trigger at once.
+	tpParams := marketOrder(paperfutures.SideSell, "0", "60000", 700)
+	tpParams.Request = paperfutures.OrderRequest{
+		Symbol: futuresTestSymbol, Side: paperfutures.SideSell, Type: paperfutures.TypeTakeProfitMarket,
+		StopPrice: dec("65000"), WorkingType: paperfutures.MarkPrice, ClosePosition: true,
+	}
+	tp, err := s.PlaceOrder(ctx, user, tpParams)
+	if err != nil {
+		t.Fatalf("place take-profit: %v", err)
+	}
+	moved, err := s.AmendStopPrice(ctx, user, tp.Order.ID, dec("66000"), fsample("60000", 800))
+	if err != nil || !moved.StopPrice.Decimal.Equal(dec("66000")) {
+		t.Fatalf("amend take-profit to 66000 = %+v, %v", moved, err)
+	}
+	if _, err := s.AmendStopPrice(ctx, user, tp.Order.ID, dec("59000"), fsample("60000", 900)); !errors.Is(err, paperfutures.ErrWouldTriggerImmediately) {
+		t.Errorf("take-profit below the mark = %v, want would-trigger", err)
+	}
 }

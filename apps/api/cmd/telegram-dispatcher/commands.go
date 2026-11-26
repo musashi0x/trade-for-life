@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 
+	"github.com/musashi0x/trade-for-life/apps/api/internal/paperapi"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/paperfutures"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/prices"
 	"github.com/musashi0x/trade-for-life/apps/api/internal/signalbot"
@@ -20,14 +21,16 @@ import (
 const equitySlack = 2 * time.Hour
 
 // commandSource answers the bot's chat commands from the same stores the API reads. futures
-// is nil with PAPER_FUTURES_ENABLED off, bots with SIGNAL_BOT_ENABLED off.
+// and trader are nil with PAPER_FUTURES_ENABLED off, bots with SIGNAL_BOT_ENABLED off.
 type commandSource struct {
-	links      *store.TelegramStore
-	futures    *store.PaperFuturesStore
-	marks      *prices.FuturesStore
-	bots       *store.SignalBotStore
-	staleAfter time.Duration
-	now        func() time.Time
+	links           *store.TelegramStore
+	futures         *store.PaperFuturesStore
+	trader          *paperapi.FuturesTrader
+	marks           *prices.FuturesStore
+	bots            *store.SignalBotStore
+	defaultLeverage int
+	staleAfter      time.Duration
+	now             func() time.Time
 }
 
 var _ telegram.CommandSource = (*commandSource)(nil)
