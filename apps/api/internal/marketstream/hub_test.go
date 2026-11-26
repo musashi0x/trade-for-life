@@ -195,20 +195,23 @@ func TestHubCutsOffAClientThatFallsBehind(t *testing.T) {
 	}()
 	defer close(stopFast)
 
+	// Publish one kline at a time and let the fast client read it before the next, so it
+	// keeps up by construction. A burst could overrun its 2-slot buffer on a slow runner
+	// (-race in CI) and cut it off too, which is the behaviour under test, not a bug.
 	for id := range 5 {
 		publish(t, client, "BTCUSDT", marketstream.KindKline, "1h", marketstream.Kline{Symbol: "BTCUSDT", OpenTime: int64(id)})
+		want := id + 2 // the live status arrives with the first kline
+		eventually(t, "the fast client to read each event", func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return received == want
+		})
 	}
 	select {
 	case <-slow.Lagged():
 	case <-time.After(3 * time.Second):
 		t.Fatal("the stuck client was not marked lagged")
 	}
-	// The status plus five klines reached the client that kept up.
-	eventually(t, "the fast client to get everything", func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return received == 6
-	})
 	select {
 	case <-fast.Lagged():
 		t.Error("the client that kept up was cut off")
